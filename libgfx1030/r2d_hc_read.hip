@@ -694,10 +694,10 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
 #pragma unroll
     for (int i = 0; i < SPS; ++i) {
         const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
-        cw0[i] = *(const uint32_t*)(wrow0 + k);
-        cw1[i] = *(const uint32_t*)(wrow1 + k);
-        cs0[i] = wsc0[sub0 + i] * 256.0f;
-        cs1[i] = wsc1[sub0 + i] * 256.0f;
+        cw0[i] = __builtin_nontemporal_load((const uint32_t*)(wrow0 + k));
+        cw1[i] = __builtin_nontemporal_load((const uint32_t*)(wrow1 + k));
+        cs0[i] = __builtin_nontemporal_load(wsc0 + sub0 + i) * 256.0f;
+        cs1[i] = __builtin_nontemporal_load(wsc1 + sub0 + i) * 256.0f;
     }
 
     float acc0[MR], acc1[MR];
@@ -2436,7 +2436,7 @@ void hcf_upmix_f16_kernel(
 /* One quarter of a group's W_up rows into registers: thread t takes sixteen-code chunks t,
  * t+256, ... (an index past the last is clamped, so every load is issued) and the scales of
  * staged rows t and t+256. Staged row R is W_up row (R/128)*n + g*128 + R%128. */
-template <int LPT, int HC, int NTH = 256>
+template <int LPT, int HC, int NTH = 256, bool NT = false>
 __device__ __forceinline__ void hcf_up_load(r2d_u32x4 (&rc)[LPT], float (&rsv)[(HC * 128 + NTH - 1) / NTH],
                                             const uint8_t* __restrict__ up, long uld, int n, int g,
                                             int tid, int nur, int qch, int QB, int lr, int qq) {
@@ -2444,13 +2444,15 @@ __device__ __forceinline__ void hcf_up_load(r2d_u32x4 (&rc)[LPT], float (&rsv)[(
 #pragma unroll
     for (int i = 0; i < LPT; ++i) {
         const int qd = min(tid + NTH * i, last), R = qd / qch;
-        rc[i] = *(const r2d_u32x4*)(up + ((long)(R >> 7) * n + (long)g * 128 + (R & 127)) * uld +
-                                qq * QB + (qd - R * qch) * 16);
+        const r2d_u32x4* p = (const r2d_u32x4*)(up + ((long)(R >> 7) * n + (long)g * 128 + (R & 127)) * uld +
+                                                qq * QB + (qd - R * qch) * 16);
+        rc[i] = NT ? __builtin_nontemporal_load(p) : *p;
     }
 #pragma unroll
     for (int i = 0; i < (HC * 128 + NTH - 1) / NTH; ++i) {
         const int R = min(tid + NTH * i, nur - 1);
-        rsv[i] = ((const float*)(up + ((long)(R >> 7) * n + (long)g * 128 + (R & 127)) * uld + lr))[qq];
+        const float* sp = (const float*)(up + ((long)(R >> 7) * n + (long)g * 128 + (R & 127)) * uld + lr) + qq;
+        rsv[i] = NT ? __builtin_nontemporal_load(sp) : *sp;
     }
 }
 
@@ -2488,7 +2490,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
     if constexpr (!PLANE) {
 #pragma unroll
         for (int f = 0; f < PFD; ++f)
-            hcf_up_load<LPT, HC, NTH>(rc[f], rsv[f], up, uld, n, g, tid, nur, qch, QB, lr, f);
+            hcf_up_load<LPT, HC, NTH, (!PLANE && NW == 16)>(rc[f], rsv[f], up, uld, n, g, tid, nur, qch, QB, lr, f);
     }
 
     if constexpr (DSUM) {
@@ -2587,7 +2589,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
         for (int i = 0; i < SPT; ++i) sq[min(tid + NTH * i, nur - 1)] = rsv[qq % PFD][i] * 256.0f;
         __syncthreads();
         if (qq + PFD < 4)
-            hcf_up_load<LPT, HC, NTH>(rc[qq % PFD], rsv[qq % PFD], up, uld, n, g, tid, nur, qch, QB, lr,
+            hcf_up_load<LPT, HC, NTH, (!PLANE && NW == 16)>(rc[qq % PFD], rsv[qq % PFD], up, uld, n, g, tid, nur, qch, QB, lr,
                                       qq + PFD);
         if constexpr (!PLANE && NW == 16) {
             const float ws = sq[tid];
