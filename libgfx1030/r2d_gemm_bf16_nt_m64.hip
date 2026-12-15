@@ -80,7 +80,7 @@ __device__ __forceinline__ v8f bf_mma_f16(v16bf a, v16bf b, v8f c) {
 template <int MT, bool CHAIN>
 __device__ __forceinline__ void r2d_gemm_bf16_nt_m64_body(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK) {
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC) {
   if (CHAIN) r2d_chain_wait();
   R2D_DYN_LDS(float, red);              // WV*SK*256 floats: one 16x16 tile per (column, split)
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
@@ -100,7 +100,7 @@ __device__ __forceinline__ void r2d_gemm_bf16_nt_m64_body(
   unsigned aoff[MT];
 #pragma unroll
   for (int i = 0; i < MT; i++)
-    aoff[i] = rowGo((unsigned)K, (mt0 + i) * 16, M - 1, lane) + (unsigned)kbase;
+    aoff[i] = rowGo((unsigned)LDA, (mt0 + i) * 16, M - 1, lane) + (unsigned)kbase;
 
   // The k walk is a ring of D steps' fragments in registers: step s + D's loads issue as soon as
   // step s's WMMAs have consumed its slot, so D steps of loads are in flight under the WMMAs. With
@@ -190,7 +190,7 @@ __device__ __forceinline__ void r2d_gemm_bf16_nt_m64_body(
       const int m = (mt0 + i) * 16 + accRow(l, off >> 5);   // gfx11 D mapping (r2d_gdn_wmma.h)
       // The language's float-to-bf16 conversion on purpose; the header's f2bf rounds half away
       // from zero.
-      if (n < N && m < M) C[(size_t)m * N + n] = (__hip_bfloat16)v;
+      if (n < N && m < M) C[(size_t)m * LDC + n] = (__hip_bfloat16)v;
     }
   }
   if (CHAIN) r2d_chain_done();
@@ -199,33 +199,35 @@ __device__ __forceinline__ void r2d_gemm_bf16_nt_m64_body(
 template <int MT, int NT>
 __global__ __launch_bounds__(NT) void r2d_gemm_bf16_nt_m64_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK) {
-  r2d_gemm_bf16_nt_m64_body<MT, false>(A, W, C, M, K, N, WV, SK);
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC) {
+  r2d_gemm_bf16_nt_m64_body<MT, false>(A, W, C, M, K, N, WV, SK, LDA, LDC);
 }
 template <int MT, int NT>
 __global__ __launch_bounds__(NT) void r2d_r4dchain_gemm_bf16_nt_m64(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK) {
-  r2d_gemm_bf16_nt_m64_body<MT, true>(A, W, C, M, K, N, WV, SK);
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC) {
+  r2d_gemm_bf16_nt_m64_body<MT, true>(A, W, C, M, K, N, WV, SK, LDA, LDC);
 }
 
 // grid = ceil(ceil(N/16)/WV) x ceil(ceil(M/16)/MB) blocks; block = WV*SK waves. MT = MB is
 // compile-time so the accumulators are sized exactly.
 static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
-                                 int MB, long stream, bool chain);
+                                 int MB, long stream, bool chain, int lda = 0, int ldc = 0);
 void r2d_gemm_bf16_nt_m64(long a, long w, long c, int M, int K, int N, int WV, int SK, int MB,
                           long stream) {
   gemm_bf16_m64_launch(a, w, c, M, K, N, WV, SK, MB, stream, false);
 }
 /* `chain`: the chained form (r2d_rad_gemm_bf16_m64 passes the row's parameter; M <= 64 always). */
 static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
-                                 int MB, long stream, bool chain) {
+                                 int MB, long stream, bool chain, int lda, int ldc) {
   if (M < 1 || M > R2D_GEMM64_MAX_M) throw std::runtime_error("r4d gemm_bf16_nt_m64: M out of range");
   if (K % (SK * 16)) throw std::runtime_error("r4d gemm_bf16_nt_m64: K must be divisible by SK*16");
   if (WV * SK * WAVE32 > 1024) throw std::runtime_error("r4d gemm_bf16_nt_m64: threads/block > 1024");
+  if (!lda) lda = K;
+  if (!ldc) ldc = N;
   const int ntiles = (N + 15) / 16;
   if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_bf16_nt_m64: MB must be 1..4");
-  const int chunk = r2d_bf16_gemm_chunk_rows(M, N, K, MB * 16, WV * 16);
+  const int chunk = r2d_bf16_gemm_chunk_rows_lda(M, N, K, lda, MB * 16, WV * 16);
   if (!chunk) throw std::runtime_error("r4d gemm_bf16_nt_m64: geometry exceeds 32-bit offsets");
   dim3 block(WV * SK * WAVE32);
   size_t smem = (size_t)WV * SK * 256 * sizeof(float);
@@ -233,7 +235,7 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
   const int nthreads = WV * SK * WAVE32;
 #define LAUNCH_NT(MT, NT) hipLaunchKernelGGL((chain ? r2d_r4dchain_gemm_bf16_nt_m64<MT, NT> \
                                                     : r2d_gemm_bf16_nt_m64_kernel<MT, NT>),  \
-                                             grid, block, smem, st, Ap, Wp, Cp, mm, K, N, WV, SK)
+                                             grid, block, smem, st, Ap, Wp, Cp, mm, K, N, WV, SK, lda, ldc)
 #define LAUNCH(MT) do { \
   if (nthreads <= 256) LAUNCH_NT(MT, 256); \
   else if (nthreads <= 512) LAUNCH_NT(MT, 512); \
@@ -244,8 +246,8 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
     const int mm = (int)std::min<int64_t>(chunk, M - m0);
     const int mtiles = (mm + 15) / 16;
     dim3 grid((ntiles + WV - 1) / WV, (mtiles + MB - 1) / MB);
-    auto Ap = (const unsigned short*)a + m0 * K;
-    auto Cp = (__hip_bfloat16*)c + m0 * N;
+    auto Ap = (const unsigned short*)a + m0 * (int64_t)lda;
+    auto Cp = (__hip_bfloat16*)c + m0 * (int64_t)ldc;
     switch (MB) {
       case 1: LAUNCH(1); break;
       case 2: LAUNCH(2); break;
@@ -533,15 +535,16 @@ extern "C" int r2d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s);
 
 extern "C" int r2d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
     GemmOps g;
-    int rc = gemm_ops(a, &g, 0);
+    int rc = gemm_ops(a, &g, 0, 0, /*pitched=*/1);
     if (rc != RAD_OK) return rc;
+    if (g.lda % 8 || g.lda > INT_MAX || g.ldc > INT_MAX) return R2D_NO(RAD_E_STRIDE);
     if (g.M > r2d_gemm_bf16_nt_m64_max_m()) return R2D_NO(RAD_E_SHAPE);
-    if (!r2d_bf16_gemm_chunk_rows(g.M, g.N, g.K, 16, 16)) return R2D_NO(RAD_E_SHAPE);
+    if (!r2d_bf16_gemm_chunk_rows_lda(g.M, g.N, g.K, g.lda, 16, 16)) return R2D_NO(RAD_E_SHAPE);
     Cfg c;
     rc = cfg_for(a, g.K, g.M, 16, BR_FLAT, &c, (g.N + 15) / 16);  /* "K divisible by SK*16" */
     if (rc != RAD_OK) return rc;
     const bool chain = r2d_geti_or(a, "chain", 0) != 0;
-    if (chain && r2d_bf16_gemm_chunk_rows(g.M, g.N, g.K, c.mb * 16, c.wv * 16) < g.M)
+    if (chain && r2d_bf16_gemm_chunk_rows_lda(g.M, g.N, g.K, g.lda, c.mb * 16, c.wv * 16) < g.M)
       return R2D_NO(RAD_E_SHAPE);
     if (g.M >= 17 && g.M <= 64 && !chain && g.N >= 128 && (g.K % 64) == 0 &&
         r2d_geti_or(a, "mb", 0) <= 0 && r2d_geti_or(a, "sk", 0) <= 0 &&
@@ -549,7 +552,8 @@ extern "C" int r2d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
         r2d_geti_or(a, "nt", 0) <= 0) {
       return r2d_rad_gemm_bf16_tiled(a, s);
     }
-    if (g.M > 64 && g.N <= 32 && !chain && g.K >= 64 && (g.K % 64) == 0 &&
+    if (g.lda == g.K && g.ldc == g.N &&
+        g.M > 64 && g.N <= 32 && !chain && g.K >= 64 && (g.K % 64) == 0 &&
         (g.K % (c.sk * 16)) == 0 &&
         (long long)g.N * g.K < (1ll << 32) && r2d_aligned(g.a->data, 16) &&
         r2d_aligned(g.b->data, 16)) {
@@ -593,7 +597,7 @@ extern "C" int r2d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
     R2D_TRY("gemm_bf16_nt_m64",
         gemm_bf16_m64_launch(r2d_addr(g.a), r2d_addr(g.b), r2d_addr(g.y),
                              (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb,
-                             (long)(uintptr_t)s, chain));
+                             (long)(uintptr_t)s, chain, (int)g.lda, (int)g.ldc));
     return RAD_OK;
 }
 

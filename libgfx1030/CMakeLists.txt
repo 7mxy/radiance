@@ -30,6 +30,7 @@ set(R2D_UNITS
   "r2d_ar_gather_2rank|"
   "r2d_ar_gather_Nrank|"
   "r2d_ar_ln_had_quant_i8|"
+  "r2d_ar_mhc_pcn|"
   "r2d_ar_oneshot_2rank_exact|"
   "r2d_ar_oneshot_2rank_wht6|"
   "r2d_ar_oneshot_Nrank_exact|"
@@ -64,6 +65,11 @@ set(R2D_UNITS
   "r2d_conv2d_nhwc|"
   "r2d_conv_t1d|"
   "r2d_dflash_conv_fused|"
+  "r2d_ds41_elem|"
+  "r2d_ds41_ggml|"
+  "r2d_ds41_ggml_mr|"
+  "r2d_ds41_sparse|"
+  "r2d_ds41_walk|"
   "r2d_dsa|"
   "r2d_fused_quant_fp8|"
   "r2d_gdn_chunk_scan|"
@@ -101,7 +107,6 @@ set(R2D_UNITS
   "r2d_logits_gemm|"
   "r2d_logits_vocab|"
   "r2d_lora_bf16|"
-  "r2d_ming3_elem|"
   "r2d_mla|"
   "r2d_model_bf16|"
   "r2d_moe|"
@@ -162,11 +167,25 @@ rad_simd_level_objects(r2d_hsimd ${CMAKE_CURRENT_SOURCE_DIR}/r2d_hsimd_kernels.c
                        DEFINE R2D_HSIMD_LEVEL INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND R2D_DECLARATION ${R2D_HSIMD_OBJS})
 
+# The native-block GEMMs' layout (planes -> llama.cpp's blocks) uses libquant's one definition of the
+# blocks, compiled in when libquant's sources are beside libgfx1030 (in radiance's tree).
+set(R2D_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
+if(EXISTS ${R2D_GGML_DIR}/lq_ggml_planes.cpp)
+  list(APPEND R2D_DECLARATION r2d_ds41_ggml_layout.cpp ${R2D_GGML_DIR}/lq_ggml_planes.cpp
+       ${R2D_GGML_DIR}/lq_ggml_dequant.cpp ${R2D_GGML_DIR}/lq_ggml_tables.cpp)
+  set(R2D_HAVE_GGML 1)
+endif()
+
 rad_add_plugin(libgfx1030 kernels
   SOURCES     ${R2D_DECLARATION}
   HIP_SOURCES ${R2D_SRC}
   GPU_TARGETS ${R2D_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
+
+if(R2D_HAVE_GGML)
+  target_compile_definitions(libgfx1030 PRIVATE R2D_HAVE_GGML=1)
+  target_include_directories(libgfx1030 PRIVATE ${R2D_GGML_DIR})
+endif()
 
 # rad_plugin_info's build_target is this build's own target list, spelled as the device reports its
 # arch, because the loader warns when a plugin claims a card the running device is not

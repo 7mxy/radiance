@@ -2918,6 +2918,7 @@ struct PrefillRig {
             f.prog.meta.n_layers = layers - 1;
         }
         Config cfg = make_config("expert_tiered", vram_mib, host_mib);
+        if (with_serial_drafter) cfg.draft_expert_placement = "host";
         CHECK_OK(run_plan(f.prog, cfg, &plan));
         REQUIRE(plan.dynamic);
         CHECK_OK(rig.init(f.prog, plan));
@@ -4622,6 +4623,47 @@ TEST(draft_placement_auto_leaves_the_head_to_the_strategy) {
     for (const MoveUnit& mu : p.units)
         if (mu.expert >= 0 && mu.layer >= 2) CHECK(!mu.host_forced);
     CHECK_EQ(p.draft_host_bytes, (int64_t)0);
+}
+
+TEST(draft_placement_auto_ranks_draft_stage_experts_ahead_of_trunk) {
+    Fixture f;
+    build_drafted(f, 2, 1, 4, 1 * MiB);
+
+    /* Profile only ranks trunk experts; draft-stage experts at layer >= meta.n_layers
+     * carry 0 share (as in a DSpark blk.{n_layer}.. checkpoint without MTP stats). */
+    std::vector<RadFileProfile> prof;
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 4; ++e) {
+            RadFileProfile r{};
+            r.layer = l;
+            r.expert = e;
+            r.share = (float)(10 - (l * 4 + e));
+            prof.push_back(r);
+        }
+
+    /* 7 MiB VRAM holds 1 MiB static + 6 of 12 experts; all 4 draft experts must win VRAM
+     * slots while 6 trunk experts spill to host. */
+    Config c = make_config("expert_tiered", 7, 16, /*deterministic=*/true);
+
+    Plan p;
+    CHECK_OK(run_plan(f.prog, c, &p, prof.data(), (int64_t)prof.size()));
+
+    int draft_vram = 0, draft_host = 0, trunk_vram = 0, trunk_host = 0;
+    for (const MoveUnit& mu : p.units) {
+        if (mu.expert < 0) continue;
+        if (mu.layer >= 2) {
+            CHECK(mu.draft_head);
+            if (mu.tier == Tier::VRAM) ++draft_vram;
+            else if (mu.tier == Tier::HostPinned) ++draft_host;
+        } else {
+            if (mu.tier == Tier::VRAM) ++trunk_vram;
+            else if (mu.tier == Tier::HostPinned) ++trunk_host;
+        }
+    }
+    CHECK_EQ(draft_vram, 4);
+    CHECK_EQ(draft_host, 0);
+    CHECK_EQ(trunk_vram, 2);
+    CHECK_EQ(trunk_host, 6);
 }
 
 TEST(draft_placement_host_refuses_a_model_with_no_drafter) {

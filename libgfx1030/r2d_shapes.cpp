@@ -72,6 +72,7 @@
 #include <cstring>
 #include <algorithm>
 #include "r2d_plugin.h"
+#include "rad_kv_fp8.h"
 
 namespace {
 
@@ -1680,27 +1681,23 @@ extern "C" int r2d_shape_dflash_conv_add_rmsnorm(const RadParam* p, int n_p, int
     R2D_PICK(list);
 }
 
-extern "C" int r2d_shape_token_map(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), nv = pi(p, n_p, "n_vocab");
-    if (M <= 0 || nv < 1) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {
-        opd_idx(M, 0, nv),                 /* ids */
-        opd_idx(nv, 0, nv),                /* table */
-        opd((uint32_t)RAD_I32, M),         /* mapped */
-    };
+extern "C" int r2d_shape_mhc_post(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n), opd(D, M, hc * n), opd((uint32_t)RAD_F32, M, hc),
+        opd((uint32_t)RAD_F32, M, hc * hc), opd(D, M, hc * n) };
     R2D_PICK(l);
 }
 
-extern "C" int r2d_shape_rope_rows(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M"), nh = pi(p, n_p, "n_head"), hd = pi(p, n_p, "head_dim");
-    const int64_t rot = pi(p, n_p, "rot"), off = pi(p, n_p, "off", -1);
-    if (M <= 0 || nh < 1 || rot < 2 || (rot & 1) || off < 0 || off + rot > hd)
+#include "r2d_ds41_elem_shapes.inc"
+#include "r2d_ds41_sparse_shapes.inc"
+#include "r2d_ds41_ggml_shapes.inc"
+#include "r2d_ds41_walk_shapes.inc"
+
+extern "C" int r2d_shape_ar_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, int operand,
+                                                      RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1), n = pi(p, n_p, "n"), ws = pi(p, n_p, "world_size", 4);
+    if ((ws != 3 && ws != 4) || M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) != 0)
         return RAD_E_UNSUPPORTED;
-    const uint32_t D = dt_act(p, n_p, "dtype");
-    const RadOpdDesc l[] = {
-        opd(D, M, nh * hd),                /* x, rotated in place */
-        opd((uint32_t)RAD_F32, M, rot),    /* cos_sin: a rope_table plane of M rows */
-        opd_idx(M, 0, M),                  /* positions */
-    };
-    R2D_PICK(l);
+    return r2d_shape_mhc_post_collapse_rmsnorm(p, n_p, operand, out);
 }

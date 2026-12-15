@@ -22,6 +22,7 @@
 #include "r2d_common.h"
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
+#include <climits>
 #include <cstdint>
 
 #define WAVE 32
@@ -34,7 +35,7 @@ typedef __bf16 bf162  __attribute__((ext_vector_type(2)));   // v_dot2_f32_bf16 
 template <int MT, int TEMPORAL>
 __device__ __forceinline__ void r2d_gemm_bf16_nt_m16_kernel_body(
         const __hip_bfloat16* __restrict__ A, const __hip_bfloat16* __restrict__ W,
-        __hip_bfloat16* __restrict__ C, int K, int N, int WV, int SK) {
+        __hip_bfloat16* __restrict__ C, int K, int N, int WV, int SK, int LDA, int LDC) {
     extern __shared__ float red[];                      // WV*SK*MT split-K scratch
     const int tid = threadIdx.x, wave = tid / WAVE, lane = tid % WAVE;
     const int col_local = wave / SK, ksplit = wave % SK;
@@ -64,7 +65,7 @@ __device__ __forceinline__ void r2d_gemm_bf16_nt_m16_kernel_body(
             const int kk = kbase + lane * VEC + t * WAVE * VEC;
 #pragma unroll
             for (int i = 0; i < MT; ++i) {
-                int4 av = *(const int4*)(A + (size_t)i * K + kk);
+                int4 av = *(const int4*)(A + (size_t)i * LDA + kk);
                 const bf162* ap = (const bf162*)&av;
 #pragma unroll
                 for (int p = 0; p < VEC / 2; ++p)
@@ -76,7 +77,7 @@ __device__ __forceinline__ void r2d_gemm_bf16_nt_m16_kernel_body(
             const int kk = kbase + lane * VEC + niter * WAVE * VEC;
 #pragma unroll
             for (int i = 0; i < MT; ++i) {
-                int4 av = *(const int4*)(A + (size_t)i * K + kk);
+                int4 av = *(const int4*)(A + (size_t)i * LDA + kk);
                 const bf162* ap = (const bf162*)&av;
 #pragma unroll
                 for (int p = 0; p < VEC / 2; ++p)
@@ -94,7 +95,7 @@ __device__ __forceinline__ void r2d_gemm_bf16_nt_m16_kernel_body(
     if (ksplit == 0 && j < N && lane < MT) {            // split-K reduce, one column of C
         float v = 0.f;
         for (int s = 0; s < SK; ++s) v += red[(col_local * SK + s) * MT + lane];
-        C[(size_t)lane * N + j] = (__hip_bfloat16)v;
+        C[(size_t)lane * LDC + j] = (__hip_bfloat16)v;
     }
 }
 
@@ -103,9 +104,9 @@ template <int MT, int TEMPORAL, class CH = R2dUnchained>
 __global__ __launch_bounds__(1024)
 void r2d_gemm_bf16_nt_m16_kernel(
         const __hip_bfloat16* __restrict__ A, const __hip_bfloat16* __restrict__ W,
-        __hip_bfloat16* __restrict__ C, int K, int N, int WV, int SK) {
+        __hip_bfloat16* __restrict__ C, int K, int N, int WV, int SK, int LDA, int LDC) {
     if (CH::on) r2d_chain_wait();
-    r2d_gemm_bf16_nt_m16_kernel_body<MT, TEMPORAL>(A, W, C, K, N, WV, SK);
+    r2d_gemm_bf16_nt_m16_kernel_body<MT, TEMPORAL>(A, W, C, K, N, WV, SK, LDA, LDC);
     if (CH::on) r2d_chain_done();
 }
 
@@ -135,7 +136,7 @@ void r2d_gemm_bf16_nt_m16_kernel(
 template <int MT, int CPW, int KT>
 __device__ __forceinline__ void r2d_gemv_bf16_body(
         const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
-        __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int G) {
+        __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int G, int LDA, int LDC) {
     __shared__ float red[512];                          /* G * SK * MT * CPW <= 512 */
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int g = wave / SK, s = wave % SK;
@@ -164,7 +165,7 @@ __device__ __forceinline__ void r2d_gemv_bf16_body(
 #pragma unroll
             for (int i = 0; i < MT; ++i) {
                 const int ir = i < M ? i : M - 1;
-                const int4v av = *(const int4v*)(A + (size_t)ir * K + kb + kk);
+                const int4v av = *(const int4v*)(A + (size_t)ir * LDA + kb + kk);
                 const bf162* a2 = (const bf162*)&av;
 #pragma unroll
                 for (int c = 0; c < CPW; ++c) {
@@ -192,7 +193,7 @@ __device__ __forceinline__ void r2d_gemv_bf16_body(
                 if (lane == ((i * CPW + c) & (WAVE - 1)) && i < M && j0 + c < N) {
                     float v = 0.f;                      /* the split sum's fold, as above */
                     v += acc[i][c];
-                    C[(size_t)i * N + j0 + c] = (__hip_bfloat16)v;
+                    C[(size_t)i * LDC + j0 + c] = (__hip_bfloat16)v;
                 }
         return;
     }
@@ -208,16 +209,17 @@ __device__ __forceinline__ void r2d_gemv_bf16_body(
             const int i = e / CPW, c = e % CPW;
             float v = 0.f;
             for (int q = 0; q < SK; ++q) v += red[((g * SK + q) * MT + i) * CPW + c];
-            if (i < M && j0 + c < N) C[(size_t)i * N + j0 + c] = (__hip_bfloat16)v;
+            if (i < M && j0 + c < N) C[(size_t)i * LDC + j0 + c] = (__hip_bfloat16)v;
         }
 }
 
 template <int MT, int CPW, int KT, int NT, class CH = R2dUnchained>
 __global__ __launch_bounds__(NT)
 void r2d_gemv_bf16_kernel(const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
-                           __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int G) {
+                           __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int G,
+                           int LDA, int LDC) {
     if (CH::on) r2d_chain_wait();
-    r2d_gemv_bf16_body<MT, CPW, KT>(A, W, C, M, K, N, SK, G);
+    r2d_gemv_bf16_body<MT, CPW, KT>(A, W, C, M, K, N, SK, G, LDA, LDC);
     if (CH::on) r2d_chain_done();
 }
 
@@ -226,8 +228,10 @@ void r2d_gemv_bf16_kernel(const uint16_t* __restrict__ A, const uint16_t* __rest
  * eight waves where the split divides eight, else one column group of up to 32 waves. -1: a shape
  * it does not take (a slice past eight tiles), which the caller serves as before. */
 static int gemv_bf16_launch(long a, long w, long c, int M, int K, int N, int sk, long stream,
-                            bool chain) {
+                            bool chain, int lda = 0, int ldc = 0) {
     if (M < 1 || M > 32 || N < 1 || K < VEC || K % VEC) return -1;
+    if (!lda) lda = K;
+    if (!ldc) ldc = N;
     int cpw = 1;
     if (M <= 16) {
         if (sk < 1 || sk > 32 || K % sk || (K / sk) % VEC) return -1;
@@ -251,9 +255,9 @@ static int gemv_bf16_launch(long a, long w, long c, int M, int K, int N, int sk,
     auto st = (hipStream_t)stream;
 #define GV1(MT, CPW, KT, NT)                                                                       \
     do { if (chain) hipLaunchKernelGGL((r2d_gemv_bf16_kernel<MT, CPW, KT, NT, r4dchain>), grid,   \
-                                       block, 0, st, A, Wp, Cp, M, K, N, sk, G);                   \
+                                       block, 0, st, A, Wp, Cp, M, K, N, sk, G, lda, ldc);         \
          else       hipLaunchKernelGGL((r2d_gemv_bf16_kernel<MT, CPW, KT, NT>), grid, block, 0,   \
-                                       st, A, Wp, Cp, M, K, N, sk, G); } while (0)
+                                       st, A, Wp, Cp, M, K, N, sk, G, lda, ldc); } while (0)
 #define GV(MT, CPW, KT) do { if (big) GV1(MT, CPW, KT, 1024); else GV1(MT, CPW, KT, 256); } while (0)
 #define GV_KT(MT)                                                                                  \
     switch (kt) { case 1: GV(MT, 1, 1); break; case 2: GV(MT, 1, 2); break;                        \
@@ -272,22 +276,24 @@ static int gemv_bf16_launch(long a, long w, long c, int M, int K, int N, int sk,
 }
 
 static int gemm_bf16_m16_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
-                                int nt, long stream, bool chain = false) {
+                                int nt, long stream, bool chain = false, int lda = 0, int ldc = 0) {
     if (M < 1 || M > R2D_GEMM16_MAX_M) return -1;
     if (K % SK != 0 || (K / SK) % VEC != 0) return -2;
     if (WV * SK * WAVE > 1024) return -3;
     if ((K / SK) / (WAVE * VEC) > 8) return -4;          // wbuf holds 8 tiles
+    if (!lda) lda = K;
+    if (!ldc) ldc = N;
     dim3 grid((N + WV - 1) / WV), block(WV * SK * WAVE);
     size_t smem = (size_t)WV * SK * M * sizeof(float);
     auto A = (const __hip_bfloat16*)a; auto Wp = (const __hip_bfloat16*)w;
     auto Cp = (__hip_bfloat16*)c; auto st = (hipStream_t)stream;
 #define LAUNCH(MT)                                                                    \
     do { if (chain) {                                                                              \
-             if (nt) hipLaunchKernelGGL((r2d_gemm_bf16_nt_m16_kernel<MT, 0, r4dchain>), grid, block, smem, st, A, Wp, Cp, K, N, WV, SK); \
-             else    hipLaunchKernelGGL((r2d_gemm_bf16_nt_m16_kernel<MT, 1, r4dchain>), grid, block, smem, st, A, Wp, Cp, K, N, WV, SK); \
+             if (nt) hipLaunchKernelGGL((r2d_gemm_bf16_nt_m16_kernel<MT, 0, r4dchain>), grid, block, smem, st, A, Wp, Cp, K, N, WV, SK, lda, ldc); \
+             else    hipLaunchKernelGGL((r2d_gemm_bf16_nt_m16_kernel<MT, 1, r4dchain>), grid, block, smem, st, A, Wp, Cp, K, N, WV, SK, lda, ldc); \
          } else {                                                                                   \
-             if (nt) hipLaunchKernelGGL((r2d_gemm_bf16_nt_m16_kernel<MT, 0>), grid, block, smem, st, A, Wp, Cp, K, N, WV, SK); \
-             else    hipLaunchKernelGGL((r2d_gemm_bf16_nt_m16_kernel<MT, 1>), grid, block, smem, st, A, Wp, Cp, K, N, WV, SK); \
+             if (nt) hipLaunchKernelGGL((r2d_gemm_bf16_nt_m16_kernel<MT, 0>), grid, block, smem, st, A, Wp, Cp, K, N, WV, SK, lda, ldc); \
+             else    hipLaunchKernelGGL((r2d_gemm_bf16_nt_m16_kernel<MT, 1>), grid, block, smem, st, A, Wp, Cp, K, N, WV, SK, lda, ldc); \
          } } while (0)
     switch (M) {
       case 1: LAUNCH(1); break;   case 2: LAUNCH(2); break;   case 3: LAUNCH(3); break;
@@ -323,8 +329,9 @@ static bool m16_legal(int K, int WV, int SK) {
 
 extern "C" int r2d_rad_gemm_bf16_m16(const RadArgs* a, RadStream s) {
     GemmOps g;
-    int rc = gemm_ops(a, &g, 0);
+    int rc = gemm_ops(a, &g, 0, 0, /*pitched=*/1);
     if (rc != RAD_OK) return rc;
+    if (g.lda % 8 || g.lda > INT_MAX || g.ldc > INT_MAX) return R2D_NO(RAD_E_STRIDE);
     if (g.M < 1) return R2D_NO(RAD_E_SHAPE);
     const bool chain = r2d_geti_or(a, "chain", 0) != 0;
     /* More rows than the kernel below takes: the streaming form's column pairs where it takes the
@@ -332,7 +339,7 @@ extern "C" int r2d_rad_gemm_bf16_m16(const RadArgs* a, RadStream s) {
      * band), else the WMMA row, as libr4d's m16 row hands every M on. */
     if (g.M > R2D_GEMM16_MAX_M) {
         if (gemv_bf16_launch(r2d_addr(g.a), r2d_addr(g.b), r2d_addr(g.y), (int)g.M, (int)g.K,
-                             (int)g.N, 0, (long)(uintptr_t)s, chain) == 0)
+                             (int)g.N, 0, (long)(uintptr_t)s, chain, (int)g.lda, (int)g.ldc) == 0)
             return RAD_OK;
         return r2d_rad_gemm_bf16_m64(a, s);
     }
@@ -361,11 +368,11 @@ extern "C" int r2d_rad_gemm_bf16_m16(const RadArgs* a, RadStream s) {
     /* The streaming form at this split, bit for bit this kernel's (above); the kernel itself for a
      * slice past eight tiles. */
     if (gemv_bf16_launch(r2d_addr(g.a), r2d_addr(g.b), r2d_addr(g.y), (int)g.M, (int)g.K,
-                         (int)g.N, sk, (long)(uintptr_t)s, chain) == 0)
+                         (int)g.N, sk, (long)(uintptr_t)s, chain, (int)g.lda, (int)g.ldc) == 0)
         return RAD_OK;
     rc = gemm_bf16_m16_launch(r2d_addr(g.a), r2d_addr(g.b), r2d_addr(g.y),
                               (int)g.M, (int)g.K, (int)g.N, wv, sk, cv.nt,
-                              (long)(uintptr_t)s, chain);
+                              (long)(uintptr_t)s, chain, (int)g.lda, (int)g.ldc);
     if (rc != 0) return r2d_rad_gemm_bf16_m64(a, s);
     return RAD_OK;
 }

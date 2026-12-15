@@ -160,3 +160,7 @@ __device__ __forceinline__ void r2d_chain_done() {
         __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 #endif  /* __HIP__ */
+
+/* Upper bound on token rows for a chained launch (mirrors libr4d's r4d_chain_rows_ok). */
+constexpr long long kR2dChainMaxRows = 64;
+inline bool r2d_chain_rows_ok(long long rows) { return rows <= kR2dChainMaxRows; }

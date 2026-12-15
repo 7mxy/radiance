@@ -175,8 +175,22 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
         wn[q] = part * fc[q] + within;
         cok[q] = col_in && within < fc[q];
     }
-    /* The expert whose run holds this block's first row: the last e with begin(e) <= r0, as
-     * libref's routing search, which puts a row past the last offset in the last expert. */
+    /* Live rows stop at off[m.experts]; trailing rows [live, m.T) are dropped slots that belong
+     * to no expert on this rank and must be zeroed without dereferencing expert m.experts - 1
+     * (which FileStager points at its 8 MiB zero_region_ when unrouted). Rows below off[0] belong
+     * to an earlier cohort and must be left untouched. */
+    const int live = max(0, min(off[m.experts], m.T));
+    const int lrend = min(rend, live);
+    if (col_in && rend > lrend) {
+#pragma unroll
+        for (int ee = 0; ee < 8; ++ee) {
+            const int r = r0 + 2 * ee + h;
+            if (r >= lrend && r < rend) y[(long)r * m.yr + n] = (uint16_t)0;
+        }
+    }
+    const int first_live = max(0, min(off[0], live));
+    if (lrend <= first_live) return;
+    /* The expert whose run holds this block's first live row: the last e with off[e] <= r0. */
     int lo = 0, hi = m.experts;
     while (lo + 1 < hi) {
         const int mid = (lo + hi) >> 1;
@@ -184,10 +198,10 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
     }
     for (int e = lo; e < m.experts; ++e) {
         const int s = off[e];
-        const int end = e + 1 < m.experts ? off[e + 1] : m.T;
-        if (s >= rend) break;
+        const int end = min(off[e + 1], live);
+        if (s >= lrend) break;
         if (end <= r0) continue;
-        const int rs = max(s, r0), re = min(end, rend);
+        const int rs = max(s, r0), re = min(end, lrend);
         if (re <= rs) continue;
         const int cls = e & 1, kc = m.k[cls];
         /* The A fragment's row is (lane & 15) of the tile; a row outside this run, a dropped slot
@@ -381,6 +395,7 @@ int mx_body(const RadArgs* a, RadStream stream) {
                        st, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
                        (const int*)off->data, (uint16_t*)y->data, m);
+    if (hipGetLastError() != hipSuccess) return R2D_NO(RAD_E_DEVICE);
     return RAD_OK;
 }
 

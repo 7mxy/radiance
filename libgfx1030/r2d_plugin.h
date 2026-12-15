@@ -1072,11 +1072,21 @@ int r2d_rad_rope_rows       (const RadArgs*, RadStream);
 
 int     r2d_rad_attn_dense_rope_h64   (const RadArgs*, RadStream);
 int     r2d_rad_attn_window_small_h64_gqa7_bf16(const RadArgs*, RadStream);
-int     r2d_rad_token_map             (const RadArgs*, RadStream);
-int     r2d_rad_ds41_rope_rows        (const RadArgs*, RadStream);
-int     r2d_shape_token_map           (const RadParam*, int, int, RadOpdDesc*);
-int     r2d_shape_rope_rows           (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_rad_ngram_ids             (const RadArgs*, RadStream);
+
+int     r2d_rad_ar_mhc_wide_init      (const RadParam*, int, int rank, int world, void** out);
+int     r2d_rad_ar_mhc_wide_host_init (const RadParam*, int, int rank, int world, void** out);
+int     r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs*, RadStream);
+int     r2d_rad_ar_mhc_post_3rank     (const RadArgs*, RadStream);
+int     r2d_rad_ar_mhc_post_4rank     (const RadArgs*, RadStream);
+int     r2d_shape_mhc_post            (const RadParam*, int, int operand, RadOpdDesc*);
+int     r2d_shape_ar_mhc_post_collapse_rmsnorm(const RadParam*, int, int operand, RadOpdDesc*);
+int     r2d_fuse_ar_mhc_post_collapse_rmsnorm (const RadParam*, int, uint64_t, int, RadFuseStep*);
+
+#include "r2d_ds41_elem.h"
+#include "r2d_ds41_sparse.h"
+#include "r2d_ds41_ggml.h"
+#include "r2d_ds41_walk.h"
 }  /* extern "C" */
 
 #endif /* RAD_R2D_PLUGIN_H */

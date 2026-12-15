@@ -828,3 +828,111 @@ extern "C" int r2d_fuse_ar_rmsnorm_quant_fp8(const RadParam* p, int n_p, uint64_
         return RAD_E_NOTFOUND;
     }
 }
+
+namespace {
+void mirror_rope(Step& s, const RadParam* p, int n_p) {
+    s.mirror(p, n_p, "M").mirror(p, n_p, "n_head").mirror(p, n_p, "head_dim")
+     .mirror(p, n_p, "rot").mirror(p, n_p, "off").mirror(p, n_p, "mode")
+     .mirror(p, n_p, "inverse").mirror(p, n_p, "dtype");
+}
+void mirror_quant(Step& s, const RadParam* p, int n_p, int64_t n) {
+    s.mirror(p, n_p, "M").pint("n", (long long)n).mirror(p, n_p, "block")
+     .mirror(p, n_p, "format").mirror(p, n_p, "scale").mirror(p, n_p, "dtype");
+}
+void mirror_norm(Step& s, const RadParam* p, int n_p) {
+    s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "eps").mirror(p, n_p, "dtype")
+     .mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "mult");
+}
+}  /* namespace */
+
+extern "C" int r2d_fuse_rmsnorm_rope_roundtrip(const RadParam* p, int n_p, uint64_t present,
+                                               int step, RadFuseStep* out) {
+    (void)present;
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+    if (M <= 0 || n <= 0 || n != pi(p, n_p, "n_head") * pi(p, n_p, "head_dim"))
+        return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: { Step s(out, "rmsnorm"); mirror_norm(s, p, n_p); return s.wire({ 0, 1, 2 }); }
+    case 1: { Step s(out, "ds41_rope_rows"); mirror_rope(s, p, n_p); return s.wire({ 2, 3, 4 }); }
+    case 2: { Step s(out, "quant_roundtrip"); mirror_quant(s, p, n_p, n); return s.wire({ 2 }); }
+    default: return RAD_E_NOTFOUND;
+    }
+}
+
+extern "C" int r2d_fuse_rope_rows_roundtrip(const RadParam* p, int n_p, uint64_t present, int step,
+                                            RadFuseStep* out) {
+    (void)present;
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n_head") * pi(p, n_p, "head_dim");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: { Step s(out, "ds41_rope_rows"); mirror_rope(s, p, n_p); return s.wire({ 0, 1, 2 }); }
+    case 1: { Step s(out, "quant_roundtrip"); mirror_quant(s, p, n_p, n); return s.wire({ 0 }); }
+    default: return RAD_E_NOTFOUND;
+    }
+}
+
+extern "C" int r2d_fuse_mhc_collapse_rmsnorm(const RadParam* p, int n_p, uint64_t present,
+                                             int step, RadFuseStep* out) {
+    (void)present;
+    if (!out) return RAD_E_INVAL;
+    if (pi(p, n_p, "M") <= 0 || pi(p, n_p, "n") <= 0) return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: {
+        Step s(out, "mhc_collapse");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc").mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, 2 });                 /* h, pre, x */
+    }
+    case 1: { Step s(out, "rmsnorm"); mirror_norm(s, p, n_p); return s.wire({ 2, 3, 4 }); }
+    default: return RAD_E_NOTFOUND;
+    }
+}
+
+extern "C" int r2d_fuse_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, uint64_t present,
+                                                  int step, RadFuseStep* out) {
+    (void)present;
+    if (!out) return RAD_E_INVAL;
+    if (pi(p, n_p, "M") <= 0 || pi(p, n_p, "n") <= 0) return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: {
+        Step s(out, "mhc_post");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc").mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, 2, 3, 4 });           /* x, h, post, comb, out */
+    }
+    case 1: {
+        Step s(out, "mhc_collapse");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc").mirror(p, n_p, "dtype");
+        return s.wire({ 4, 5, 6 });                 /* out, pre, xc */
+    }
+    case 2: { Step s(out, "rmsnorm"); mirror_norm(s, p, n_p); return s.wire({ 6, 7, 8 }); }
+    default: return RAD_E_NOTFOUND;
+    }
+}
+
+extern "C" int r2d_fuse_ar_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, uint64_t present,
+                                                     int step, RadFuseStep* out) {
+    (void)present;
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t world = pi(p, n_p, "world_size");
+    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8 ||
+        (world != 3 && world != 4))
+        return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: {
+        Step s(out, "all_reduce");
+        s.mirror(p, n_p, "world_size").pint("numel", (long long)(M * n))
+         .mirror(p, n_p, "dtype").pint("exact", 1);
+        return s.wire({ 0, RAD_FUSE_NONE });        /* x (inout), y */
+    }
+    case 1: {
+        Step s(out, "mhc_post_collapse_rmsnorm");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "hc")
+         .mirror(p, n_p, "eps").mirror(p, n_p, "dtype")
+         .mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "mult");
+        return s.wire({ 0, 1, 2, 3, 4, 5, 6, 7, 8 });
+    }
+    default: return RAD_E_NOTFOUND;
+    }
+}

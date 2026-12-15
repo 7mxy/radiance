@@ -629,6 +629,38 @@ extern "C" int r2d_rad_ar_hc_wide_host_init(const RadParam* p, int n_p, int rank
     return ar_hc_wide_init(p, n_p, rank, world, 1, out);
 }
 
+/* The four-rank mHC collectives (`ar_mhc_post` and `ar_mhc_post_collapse_rmsnorm`): accept wire 0
+ * (exact, device or host) and wire 6 (ti8, device P2P only with n >= 128 and n % 32 == 0). Shares
+ * the ArInst cache key with r2d_rad_ar_hc_wide_init and r2d_rad_ar_init, freeing via
+ * r2d_rad_ar_fini. */
+static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int host,
+                            void** out) {
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+
+    const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
+    if (ws_param != world) return RAD_E_SHAPE;
+    if (world != 3 && world != 4) return RAD_E_SHAPE;
+    const long long wire = pgeti_hi(p, n_p, "wire", 0);
+    if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
+    if (wire == 6) {
+        if (world != 4 || host) return RAD_E_UNSUPPORTED;
+        const long long n = pgeti_hi(p, n_p, "n", 0);
+        if (n < 128 || (n % 32) != 0) return RAD_E_SHAPE;
+    }
+
+    return ar_mn_acquire(p, n_p, rank, world, host, out);
+}
+
+extern "C" int r2d_rad_ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world,
+                                        void** out) {
+    return ar_mhc_wide_init(p, n_p, rank, world, 0, out);
+}
+extern "C" int r2d_rad_ar_mhc_wide_host_init(const RadParam* p, int n_p, int rank, int world,
+                                             void** out) {
+    return ar_mhc_wide_init(p, n_p, rank, world, 1, out);
+}
+
 extern "C" void r2d_rad_ar_fini(void* instance) {
     /* One fini per successful init; the instance is shared, so the last release frees it. */
     release((ArInst*)instance);
@@ -2066,4 +2098,274 @@ extern "C" int r2d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
                               cfgv.drain, cfgv.acq, cfgv.pub, early,
                               early ? in->gate_ctr : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+/* Launchers compiled in r2d_ar_mhc_pcn.hip (not in r2d.h since this shim is their only caller). */
+extern "C" int r2d_ar_mhc_pcn_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                        long peer_flags0, long peer_flags1, long peer_flags2,
+                                        long my_scratch, long my_flags, long seq_ctrs,
+                                        long slot_bytes, long x, long h, long hp, long post,
+                                        long ptp, long comb, long cbp, long out, long op,
+                                        long pre, long pp, long pst, long xc, long xc_ld,
+                                        long w, int w_f32, long y, long y_ld, int M, int n,
+                                        int hc, float eps, float wadd, float mult, int rank,
+                                        long stream, int nbt, int drain, int acq, int pub,
+                                        long gate, long gate_ctr, long tail_ctr, int chain);
+extern "C" int r2d_ar_mhc_post_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                     long peer_flags0, long peer_flags1, long peer_flags2,
+                                     long my_scratch, long my_flags, long seq_ctrs,
+                                     long slot_stride16, long x, long h, long hp, long post,
+                                     long ptp, long comb, long cbp, long out, long op, int M,
+                                     int n, int hc, int rank, long stream, int nblocks,
+                                     int drain, int acq, int pub, long gate, long gate_ctr,
+                                     long tail_ctr, int tail_nbt, int chain);
+extern "C" int r2d_ar_mhc_post_3rank(long peer_scratch0, long peer_scratch1, long peer_flags0,
+                                     long peer_flags1, long my_scratch, long my_flags,
+                                     long seq_ctrs, long slot_stride16, long x, long h, long hp,
+                                     long post, long ptp, long comb, long cbp, long out, long op,
+                                     int M, int n, int hc, int rank, long stream, int nblocks,
+                                     int drain, int acq, int pub, long gate, long gate_ctr,
+                                     long tail_ctr, int tail_nbt, int chain);
+extern "C" int r2d_ar_mhc_post_4rank_ti8(long peer_scratch0, long peer_scratch1,
+                                         long peer_scratch2, long peer_flags0,
+                                         long peer_flags1, long peer_flags2, long my_scratch,
+                                         long my_flags, long seq_ctrs, long slot_bytes, long x,
+                                         long h, long hp, long post, long ptp, long comb,
+                                         long cbp, long out, long op, int M, int n, int hc,
+                                         int rank, long stream, int nbt, int drain, int acq,
+                                         int pub, long gate, long gate_ctr, long tail_ctr,
+                                         int chain);
+
+static int mhc_ti8_nbt(const R2dArCfg& cfgv, const ArInst* in, long numel, long n, long rows,
+                       int* nbt_out) {
+    if (in->host) return RAD_E_UNSUPPORTED;
+    if (n < 128 || (n % 32) != 0) return RAD_E_SHAPE;
+    int group = 0, group_bytes = 0;
+    r2d_ar_ti8_dims(&group, &group_bytes);
+    if (group <= 0) return RAD_E_DEVICE;
+    const long n_groups = numel / group;
+    const long sg = (n_groups + in->world - 1) / in->world;
+    const long b_off = (sg * group_bytes + 15L) & ~15L;
+    if (2L * b_off > in->slot_bytes) return RAD_E_SCRATCH;
+    const long words16 = numel / 8L;
+    int nbt = cfgv.nblocks > 0 ? cfgv.nblocks
+                               : nb_for_shard(words16 / in->world,
+                                              in->nb_cap > 24 ? 24 : in->nb_cap);
+    const int max_nbt = in->max_blocks - (int)rows;
+    if (max_nbt < 1) return RAD_E_SHAPE;
+    if (nbt > max_nbt) nbt = max_nbt;
+    if (sg > 0 && (long)nbt > sg) nbt = (int)sg;
+    if (nbt < 1) nbt = 1;
+    *nbt_out = nbt;
+    return RAD_OK;
+}
+
+static int mhc_tail_nbt(const RadArgs* a, const R2dArCfg& cfgv, const ArInst* in, long rows,
+                        long n) {
+    if (!r2d_cfg_ar_tail(a) || rows < 5 || rows > 32 || in->host) return 0;
+    const long words16 = rows * n / 8;
+    int nbt = cfgv.nblocks > 0 ? cfgv.nblocks
+                               : nb_for_shard(words16 / in->world,
+                                              in->nb_cap > 24 ? 24 : in->nb_cap);
+    const int max_nbt = in->max_blocks - (int)rows;
+    if (nbt > max_nbt) nbt = max_nbt;
+    return nbt < 1 ? 0 : nbt;
+}
+
+/* Four ranks, wire 0 exact or wire 6 tiered-int8, or three ranks, wire 0: `all_reduce` of `x`
+ * fused with `mhc_post_collapse_rmsnorm` (r2d_ar_mhc_pcn.hip) on an instance from
+ * r2d_rad_ar_mhc_wide_init. */
+extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 3 && in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+    if (!a || a->n_t < 9 || !a->t) return RAD_E_INVAL;
+
+    const long n = (long)r2d_geti_or(a, "n", 0), hc = (long)r2d_geti_or(a, "hc", 0);
+    if (n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    if ((long)r2d_geti_or(a, "world_size", in->world) != in->world) return RAD_E_SHAPE;
+    const long wire = (long)r2d_geti_or(a, "wire", 0);
+    if (wire != 0 && wire != 6) return RAD_E_INVAL;
+    if (const char* dt = r2d_gets(a, "dtype"))
+        if (std::strcmp(dt, "bf16") != 0) return RAD_E_DTYPE;
+
+    const RadTensor &xi = a->t[0], &h = a->t[1], &po = a->t[2], &cb = a->t[3], &o = a->t[4];
+    const RadTensor &pre = a->t[5], &xc = a->t[6], &w = a->t[7], &y = a->t[8];
+    if (!xi.data || !h.data || !po.data || !cb.data || !o.data || !pre.data || !xc.data ||
+        !w.data || !y.data)
+        return RAD_E_INVAL;
+    if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
+        o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || xc.dtype != RAD_BF16 || y.dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
+    const long rows = xi.shape[0];
+    if (rows * n > in->max_numel) return RAD_E_SHAPE;
+
+    auto mat = [](const RadTensor& t, uint32_t dt, long r, long c) {
+        return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == r && t.shape[1] == c &&
+               t.stride[1] == 1 && t.stride[0] >= c;
+    };
+    auto mat_s = [](const RadTensor& t, uint32_t dt, long r, long c) {
+        return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == r && t.shape[1] == c;
+    };
+    if (!mat(xi, RAD_BF16, rows, n) || !mat(h, RAD_BF16, rows, hc * n) ||
+        !mat(po, RAD_F32, rows, hc) || !mat(cb, RAD_F32, rows, hc * hc) ||
+        !mat(o, RAD_BF16, rows, hc * n) || o.data == h.data || !mat_s(pre, RAD_F32, rows, hc) ||
+        !mat(xc, RAD_BF16, rows, n))
+        return RAD_E_SHAPE;
+    if (xi.stride[0] != n) return RAD_E_STRIDE;   /* x is the message: tight [M, n] */
+    if (!r2d_aligned(xi.data, 16)) return RAD_E_ALIGN;
+    if (!r2d_contig(&w)) return RAD_E_STRIDE;
+    if (w.dtype != RAD_F32 && w.dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (r2d_numel(&w) < n) return RAD_E_SHAPE;
+    long long My = 0;
+    const long long y_ld = r2d_rows_pitch(&y, n, &My);
+    if (y_ld < 0) return RAD_E_STRIDE;
+    if (My < rows) return RAD_E_SHAPE;
+
+    R2dArCfg cfgv;
+    r2d_cfg_ar(a, &cfgv);
+    const long tail_ctr = in->gate_ctr + 8L * 4;
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const int chain = r2d_geti_or(a, "chain", 0) != 0 && r2d_chain_rows_ok(rows) ? 1 : 0;
+
+    if (wire == 6) {
+        if (in->world != 4) return RAD_E_UNSUPPORTED;
+        int nbt = 0;
+        const int chk = mhc_ti8_nbt(cfgv, in, rows * n, n, rows, &nbt);
+        if (chk != RAD_OK) return chk;
+        const int e = r2d_ar_mhc_pcn_4rank_ti8(
+            in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2], in->peer_flags[0],
+            in->peer_flags[1], in->peer_flags[2], in->my_scratch, in->my_flags, in->my_seq,
+            in->slot_bytes, r2d_addr(&xi), r2d_addr(&h), (long)h.stride[0], r2d_addr(&po),
+            (long)po.stride[0], r2d_addr(&cb), (long)cb.stride[0], r2d_addr(&o), (long)o.stride[0],
+            r2d_addr(&pre), (long)pre.stride[0], (long)pre.stride[1], r2d_addr(&xc),
+            (long)xc.stride[0], r2d_addr(&w), w.dtype == RAD_F32 ? 1 : 0, r2d_addr(&y),
+            (long)y_ld, (int)rows, (int)n, (int)hc, (float)r2d_getf(a, "eps", 1e-6),
+            (float)r2d_getf(a, "wadd", 0.0), (float)r2d_getf(a, "mult", 1.0), (int)in->rank,
+            (long)(uintptr_t)s, nbt, cfgv.drain, cfgv.acq, cfgv.pub, early,
+            early ? in->gate_ctr : 0L, tail_ctr, chain);
+        if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
+        return early ? RAD_LINK_ENDED : RAD_OK;
+    }
+
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)rows;
+    if (nblocks > (int)rows) nblocks = (int)rows;
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    if (nblocks < 1) nblocks = 1;
+    const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
+#define R2D_AMP_REST                                                                               \
+        in->my_scratch, in->my_flags, in->my_seq,                                                  \
+        in->slot16, r2d_addr(&xi), r2d_addr(&h), (long)h.stride[0],                                \
+        r2d_addr(&po), (long)po.stride[0], r2d_addr(&cb), (long)cb.stride[0],                      \
+        r2d_addr(&o), (long)o.stride[0], r2d_addr(&pre), (long)pre.stride[0],                      \
+        (long)pre.stride[1], r2d_addr(&xc), (long)xc.stride[0], r2d_addr(&w),                      \
+        w.dtype == RAD_F32 ? 1 : 0, r2d_addr(&y), (long)y_ld,                                      \
+        (int)rows, (int)n, (int)hc, (float)r2d_getf(a, "eps", 1e-6),                              \
+        (float)r2d_getf(a, "wadd", 0.0), (float)r2d_getf(a, "mult", 1.0),                          \
+        (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early,         \
+        early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain
+    const int e = in->world == 3
+        ? r2d_ar_mhc_pcn_3rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0],
+                               in->peer_flags[1], R2D_AMP_REST)
+        : r2d_ar_mhc_pcn_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                               in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                               R2D_AMP_REST);
+#undef R2D_AMP_REST
+    if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+/* Three or four ranks, wire 0 exact (or 4-rank wire 6 tiered-int8): `all_reduce` of `x` fused
+ * with `mhc_post` (r2d_ar_mhc_pcn.hip) on the shared ArInst from r2d_rad_ar_mhc_wide_init. */
+static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_world) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != expect_world) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+    if (!a || a->n_t < 5 || !a->t) return RAD_E_INVAL;
+
+    const long n = (long)r2d_geti_or(a, "n", 0), hc = (long)r2d_geti_or(a, "hc", 0);
+    if (n <= 0 || n > 16384 || (n % 16) != 0 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    if ((long)r2d_geti_or(a, "world_size", in->world) != in->world) return RAD_E_SHAPE;
+    const long wire = (long)r2d_geti_or(a, "wire", 0);
+    if (wire != 0 && (wire != 6 || expect_world != 4)) return RAD_E_INVAL;
+    if (const char* dt = r2d_gets(a, "dtype"))
+        if (std::strcmp(dt, "bf16") != 0) return RAD_E_DTYPE;
+
+    const RadTensor &xi = a->t[0], &h = a->t[1], &po = a->t[2], &cb = a->t[3], &o = a->t[4];
+    if (!xi.data || !h.data || !po.data || !cb.data || !o.data) return RAD_E_INVAL;
+    if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 ||
+        cb.dtype != RAD_F32 || o.dtype != RAD_BF16)
+        return RAD_E_DTYPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
+    const long rows = xi.shape[0];
+    if (rows * n > in->max_numel) return RAD_E_SHAPE;
+
+    auto mat = [](const RadTensor& t, uint32_t dt, long r, long c) {
+        return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == r && t.shape[1] == c &&
+               t.stride[1] == 1 && t.stride[0] >= c;
+    };
+    if (!mat(xi, RAD_BF16, rows, n) || !mat(h, RAD_BF16, rows, hc * n) ||
+        !mat(po, RAD_F32, rows, hc) || !mat(cb, RAD_F32, rows, hc * hc) ||
+        !mat(o, RAD_BF16, rows, hc * n) || o.data == h.data)
+        return RAD_E_SHAPE;
+    if (xi.stride[0] != n) return RAD_E_STRIDE;
+    if (!r2d_aligned(xi.data, 16)) return RAD_E_ALIGN;
+
+    R2dArCfg cfgv;
+    r2d_cfg_ar(a, &cfgv);
+    const long tail_ctr = in->gate_ctr + 8L * 4;
+    const long gate = link_gate(a), early = (in->host || expect_world != 4) ? 0L : gate;
+    const int chain = r2d_geti_or(a, "chain", 0) != 0 && r2d_chain_rows_ok(rows) ? 1 : 0;
+
+    if (wire == 6) {
+        int nbt = 0;
+        const int chk = mhc_ti8_nbt(cfgv, in, rows * n, n, rows, &nbt);
+        if (chk != RAD_OK) return chk;
+        const int e = r2d_ar_mhc_post_4rank_ti8(
+            in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2], in->peer_flags[0],
+            in->peer_flags[1], in->peer_flags[2], in->my_scratch, in->my_flags, in->my_seq,
+            in->slot_bytes, r2d_addr(&xi), r2d_addr(&h), (long)h.stride[0], r2d_addr(&po),
+            (long)po.stride[0], r2d_addr(&cb), (long)cb.stride[0], r2d_addr(&o), (long)o.stride[0],
+            (int)rows, (int)n, (int)hc, (int)in->rank, (long)(uintptr_t)s, nbt, cfgv.drain,
+            cfgv.acq, cfgv.pub, early, early ? in->gate_ctr : 0L, tail_ctr, chain);
+        if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
+        return early ? RAD_LINK_ENDED : RAD_OK;
+    }
+
+    int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : (int)rows;
+    if (nblocks > (int)rows) nblocks = (int)rows;
+    if (nblocks > in->max_blocks) nblocks = in->max_blocks;
+    if (nblocks < 1) nblocks = 1;
+    const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
+    const int e =
+        expect_world == 4
+            ? r2d_ar_mhc_post_4rank(
+                  in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2], in->peer_flags[0],
+                  in->peer_flags[1], in->peer_flags[2], in->my_scratch, in->my_flags, in->my_seq,
+                  in->slot16, r2d_addr(&xi), r2d_addr(&h), (long)h.stride[0],
+                  r2d_addr(&po), (long)po.stride[0], r2d_addr(&cb),
+                  (long)cb.stride[0], r2d_addr(&o), (long)o.stride[0], (int)rows, (int)n,
+                  (int)hc, (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq,
+                  cfgv.pub, early, early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain)
+            : r2d_ar_mhc_post_3rank(
+                  in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0], in->peer_flags[1],
+                  in->my_scratch, in->my_flags, in->my_seq, in->slot16, r2d_addr(&xi),
+                  r2d_addr(&h), (long)h.stride[0], r2d_addr(&po), (long)po.stride[0],
+                  r2d_addr(&cb), (long)cb.stride[0], r2d_addr(&o), (long)o.stride[0],
+                  (int)rows, (int)n, (int)hc, (int)in->rank, (long)(uintptr_t)s, nblocks,
+                  cfgv.drain, cfgv.acq, cfgv.pub, early, early ? in->gate_ctr : 0L, tail_ctr,
+                  tail_nbt, chain);
+    if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
+    return early ? RAD_LINK_ENDED : RAD_OK;
+}
+
+extern "C" int r2d_rad_ar_mhc_post_3rank(const RadArgs* a, RadStream s) {
+    return ar_mhc_post_wide_launch(a, s, 3);
+}
+
+extern "C" int r2d_rad_ar_mhc_post_4rank(const RadArgs* a, RadStream s) {
+    return ar_mhc_post_wide_launch(a, s, 4);
 }
