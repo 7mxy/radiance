@@ -1347,6 +1347,8 @@ static int embed_planes_impl(const RadArgs* a) {
     const int64_t ss = laststride(sc);
 #if AVX_LEVEL >= 3
     const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
+#elif AVX_LEVEL >= 2
+    const bool vec = cdt == RAD_U4 && tab && E % 8 == 0 && G % 8 == 0;
 #endif
 
 #ifdef _OPENMP
@@ -1355,7 +1357,7 @@ static int embed_planes_impl(const RadArgs* a) {
 #else
     const int ep_team = 1;
 #endif
-    const bool par_decode = M >= 192 && M * E >= 30720 && ep_team > 1;
+    const bool par_decode = M >= 32 && M * E >= 8192 && ep_team > 1;
 #if AVX_LEVEL >= 1
     const int64_t sb_bytes = ss > 0
         ? ((E / G - 1) * ss + 1) * std::max<int64_t>(1, rad_dtype_bits(sc->dtype) / 8)
@@ -1407,6 +1409,31 @@ static int embed_planes_impl(const RadArgs* a) {
                 const __m512 v = _mm512_permutexvar_ps(ix, tv);
                 const __m512 sv = _mm512_set1_ps(ldt(sc, sb + (i / G) * ss));
                 _mm512_storeu_ps(s + i, _mm512_mul_ps(_mm512_mul_ps(v, sv), mv));
+            }
+            out_row(x, xb, E, s);
+            continue;
+        }
+#elif AVX_LEVEL >= 2
+        if (vec) {
+            const __m256 lut_lo = _mm256_loadu_ps(lut);
+            const __m256 lut_hi = _mm256_loadu_ps(lut + 8);
+            const __m256 mv = _mm256_set1_ps(mult);
+            const __m256i lo4 = _mm256_set1_epi32(15);
+            const __m256i odd = _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4);
+            for (int64_t g = 0; g < E; g += G) {
+                const __m256 sv = _mm256_set1_ps(ldt(sc, sb + (g / G) * ss));
+                for (int64_t i = g; i < g + G; i += 8) {
+                    uint32_t w;
+                    std::memcpy(&w, row + i / 2, sizeof w);
+                    const __m128i b = _mm_cvtsi32_si128((int)w);
+                    const __m256i d = _mm256_cvtepu8_epi32(_mm_unpacklo_epi8(b, b));
+                    const __m256i ix = _mm256_and_si256(_mm256_srlv_epi32(d, odd), lo4);
+                    const __m256 lo = _mm256_permutevar8x32_ps(lut_lo, ix);
+                    const __m256 hi = _mm256_permutevar8x32_ps(lut_hi, ix);
+                    const __m256 mask = _mm256_castsi256_ps(_mm256_slli_epi32(ix, 28));
+                    const __m256 v = _mm256_blendv_ps(lo, hi, mask);
+                    _mm256_storeu_ps(s + i, _mm256_mul_ps(_mm256_mul_ps(v, sv), mv));
+                }
             }
             out_row(x, xb, E, s);
             continue;
