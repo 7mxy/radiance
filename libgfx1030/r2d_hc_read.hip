@@ -3201,7 +3201,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
     }
     if (hipGetLastError() != hipSuccess) return R2D_NO(RAD_E_DEVICE);
 
-    const int RTu = (dec1 || rows <= 16) ? 1 : 2, BM = 16 * RTu;
+    const int RTu = (dec1 || dec2 || rows <= 16) ? 1 : 2, BM = 16 * RTu;
     const size_t stage = (size_t)BM * (lr + 8) * 2 + (size_t)hc * 128 * (lr / 4 + 4);
     const size_t smem = std::max(stage, (size_t)(BM * hc * 128 * 2));
     const dim3 ugrid((unsigned)((rows + BM - 1) / BM), (unsigned)(n / 128));
@@ -3237,12 +3237,16 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                 else       HCF_UP_DEC(1, 256, R2dUnchained);
             }
         } else {
-            if (lr == 320) {
-                if (chain) HCF_UP_DEC_EX(2, 320, r4dchain, 0, 1);
-                else       HCF_UP_DEC_EX(2, 320, R2dUnchained, 0, 1);
+            if (lr == 320 && rows <= 32) {
+                const dim3 ug2((unsigned)((rows + 7) / 8), (unsigned)(n / 128));
+                if (chain) hcf_upmix_kernel<1, 4, 320, false, 16, true, r4dchain, 8, 1><<<ug2, 512, smem, st>>>(nullptr, P, pslice, pw, S, upp, uld, Wup, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8);
+                else       hcf_upmix_kernel<1, 4, 320, false, 16, true, R2dUnchained, 8, 1><<<ug2, 512, smem, st>>>(nullptr, P, pslice, pw, S, upp, uld, Wup, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8);
+            } else if (lr == 320) {
+                if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 0, 1);
+                else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 0, 1);
             } else {
-                if (chain) HCF_UP_DEC_EX(2, 256, r4dchain, 0, 1);
-                else       HCF_UP_DEC_EX(2, 256, R2dUnchained, 0, 1);
+                if (chain) HCF_UP_DEC_EX(1, 256, r4dchain, 0, 1);
+                else       HCF_UP_DEC_EX(1, 256, R2dUnchained, 0, 1);
             }
         }
 #undef HCF_UP_DEC

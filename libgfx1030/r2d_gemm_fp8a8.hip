@@ -1212,7 +1212,7 @@ static int i8_nt_m16(long a, long ascale, long wq, long ws, long c,
         auto C = (__hip_bfloat16*)c;
         hipStream_t st = (hipStream_t)stream;
         if (!chain && M > 16 && (N % 128) == 0 &&
-            ((M > 32 && N >= 8192) || (K >= 4096 && N >= 2560))) {
+            ((M > 32 && N >= 8192) || (M > 64 && K >= 4096 && N >= 2560))) {
             const dim3 grid((unsigned)(N / 128), (unsigned)((M + 63) / 64));
             if (sb == 256)
                 hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<256>), grid, dim3(256), 0, st,
