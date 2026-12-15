@@ -51,8 +51,26 @@ struct Cls {
  * bits the index and its bit 3 the sign. */
 struct Lv { uint32_t v[4]; };
 
-__device__ __forceinline__ const uint8_t* tab_at(const void* const* t, uint64_t s0, uint32_t i) {
-    return s0 == 0 ? (const uint8_t*)t[i] : (const uint8_t*)t + (size_t)i * s0;
+#if defined(__HIP_DEVICE_COMPILE__)
+#define R2D_GADDR __attribute__((address_space(1)))
+#else
+#define R2D_GADDR
+#endif
+template <class T>
+using r2d_gptr_t = const T R2D_GADDR*;
+
+template <class T>
+__device__ __forceinline__ r2d_gptr_t<T> uniform_gptr(const void* p) {
+    const uint64_t u = (uint64_t)p;
+    const uint64_t lo = (uint32_t)__builtin_amdgcn_readfirstlane((uint32_t)u);
+    const uint64_t hi = (uint32_t)__builtin_amdgcn_readfirstlane((uint32_t)(u >> 32));
+    return (r2d_gptr_t<T>)(uintptr_t)(hi << 32 | lo);
+}
+
+__device__ __forceinline__ r2d_gptr_t<uint8_t> tab_at(const void* const* t, uint64_t s0, uint32_t i) {
+    const uint32_t ui = (uint32_t)__builtin_amdgcn_readfirstlane((int)i);
+    const void* p = s0 == 0 ? t[ui] : (const void*)((const uint8_t*)t + (size_t)ui * s0);
+    return uniform_gptr<uint8_t>(p);
 }
 /* Field by field: indexing a Cls[4] by the expert's class would put all four in scratch. */
 __device__ __forceinline__ Cls pick(const Cls& c0, const Cls& c1, const Cls& c2, const Cls& c3,
@@ -126,11 +144,13 @@ __device__ __forceinline__ void levels(uint32_t nib, const Lv& t, h2& l01, h2& l
 }
 
 /* Shared GEMV prologue: locates the expert run, fast-skips narrow-class padding blocks,
- * stages the run's int8 activations and scales into LDS, and returns true if this wave is live. */
+ * stages the run's int8 activations and scales into LDS (when ROWS > 1), and returns true if
+ * this wave is live. */
+template <uint32_t ROWS>
 __device__ __forceinline__ bool moe_gemv_prologue(
     const Route& R, const Cls& c0, const Cls& c1, const Cls& c2, const Cls& c3,
     int8_t* sa, float* ss, uint32_t& y, uint32_t& n0, uint32_t& ex, uint32_t& cnt,
-    Cls& c, uint32_t& wn0, uint32_t& nsc, int32_t (&srow)[kRows]) {
+    Cls& c, uint32_t& wn0, uint32_t& nsc, int32_t (&srow)[ROWS]) {
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u);
     y = blockIdx.y;
     n0 = blockIdx.x * (16u * kWaves) + (tid / kWave) * 16u;
@@ -144,9 +164,11 @@ __device__ __forceinline__ bool moe_gemv_prologue(
     ex = (uint32_t)__builtin_amdgcn_readfirstlane((int)expert_of(R.off, R.n_expert, y));
     const uint32_t r0 = (uint32_t)__builtin_amdgcn_readfirstlane(R.off[ex]);
     const uint32_t r1 = (uint32_t)__builtin_amdgcn_readfirstlane(R.off[ex + 1u]);
-    if (((y - r0) & (kRows - 1u)) != 0u) return false;
+    if constexpr (ROWS > 1u) {
+        if (((y - r0) & (ROWS - 1u)) != 0u) return false;
+    }
     const uint32_t rem = r1 - y;
-    cnt = rem < kRows ? rem : kRows;
+    cnt = rem < ROWS ? rem : ROWS;
     c = pick(c0, c1, c2, c3, ex, R.cshift);
     const uint32_t fy = R.N / R.parts, fc = c.n / R.parts;
     const uint32_t bn0 = blockIdx.x * (16u * kWaves);
@@ -157,7 +179,7 @@ __device__ __forceinline__ bool moe_gemv_prologue(
         return false;
     }
 #pragma unroll
-    for (uint32_t r = 0; r < kRows; ++r) {
+    for (uint32_t r = 0; r < ROWS; ++r) {
         if (r < cnt) {
             const int32_t f = R.sorted[y + r];
             srow[r] = (f < 0) ? -1 : (R.a_sorted ? (int32_t)(y + r) : (int32_t)((uint32_t)f / R.top_k));
@@ -167,20 +189,22 @@ __device__ __forceinline__ bool moe_gemv_prologue(
     }
     const uint32_t K = c.k;
     nsc = (K + R.a_group - 1u) >> R.agsh >> 7;
-    for (uint32_t i = tid; i < cnt * (K / 16u); i += kWaves * kWave) {
-        const uint32_t r = i / (K / 16u), o = i % (K / 16u);
-        const int32_t sr = srow[r];
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (sr >= 0)
-            v = *(const uint4*)(R.A + (size_t)sr * R.a_ld + o * 16u);
-        *(uint4*)(sa + r * K + o * 16u) = v;
+    if constexpr (ROWS > 1u) {
+        for (uint32_t i = tid; i < cnt * (K / 16u); i += kWaves * kWave) {
+            const uint32_t r = i / (K / 16u), o = i % (K / 16u);
+            const int32_t sr = srow[r];
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (sr >= 0)
+                v = *(const uint4*)(R.A + (size_t)sr * R.a_ld + o * 16u);
+            *(uint4*)(sa + r * K + o * 16u) = v;
+        }
+        for (uint32_t i = tid; i < cnt * nsc; i += kWaves * kWave) {
+            const uint32_t r = i / nsc, j = i % nsc;
+            const int32_t sr = srow[r];
+            ss[i] = sr >= 0 ? R.As[(size_t)sr * R.as_ld + j] : 0.f;
+        }
+        __syncthreads();
     }
-    for (uint32_t i = tid; i < cnt * nsc; i += kWaves * kWave) {
-        const uint32_t r = i / nsc, j = i % nsc;
-        const int32_t sr = srow[r];
-        ss[i] = sr >= 0 ? R.As[(size_t)sr * R.as_ld + j] : 0.f;
-    }
-    __syncthreads();
     if (n0 >= R.N) return false;
     const uint32_t part = n0 / fy, j0 = n0 - part * fy;
     if (j0 >= fc) {
@@ -193,54 +217,61 @@ __device__ __forceinline__ bool moe_gemv_prologue(
 
 /* Block (x, y): columns 128x.., sorted row y, which serves only where it opens its expert's
  * run; the block at y == live zeroes the rows past the live ones. */
+template <uint32_t ROWS>
 __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, const Cls& c1,
                                                const Cls& c2, const Cls& c3, const Lv& lv) {
-    __shared__ __attribute__((aligned(16))) int8_t sa[kRows * kMaxK];
-    __shared__ float ss[kRows * (kMaxK / 128)];
     uint32_t y, n0, ex, cnt, wn0, nsc;
     Cls c;
-    int32_t srow[kRows];
-    if (!moe_gemv_prologue(R, c0, c1, c2, c3, sa, ss, y, n0, ex, cnt, c, wn0, nsc, srow)) return;
-    const uint32_t lane = threadIdx.x & (kWave - 1u), K = c.k;
-    /* After four halving steps lanes 0-15 hold the first scale group's sums and lane l, l ^ 16
-     * one column's pair. */
-    const uint32_t col = ((lane >> 3) & 1u) * 8u + ((lane >> 2) & 1u) * 4u + ((lane >> 1) & 1u) * 2u + (lane & 1u);
-    const uint8_t* w = tab_at(c.w, c.w_s0, ex >> R.cshift);
-    const uint8_t* s = tab_at(c.s, c.s_s0, ex >> R.cshift);
-    const uint8_t* wl = w + (size_t)wn0 * c.w_ld + (lane >> 1) * 4u;
-    const uint8_t* sl = s + (size_t)(wn0 + col) * c.s_ld;
-    const uint32_t nkb = K / 128u;
-    auto fetch = [&](uint32_t kb, uint32_t (&d)[16]) {
-#pragma unroll
-        for (uint32_t q = 0; q < 16; ++q) d[q] = *(const uint32_t*)(wl + (size_t)q * c.w_ld + kb * 64u);
-    };
-    /* the scales' E4M3 times kW4G64Scale * kMoeF16Fix (2^-13 * 2^16), as the WMMA form folds */
-    auto scale = [&](uint32_t kb, float& w0, float& w1) {
-        w0 = r2d_fp8::e4m3(sl[2u * kb]) * 8.0f;
-        w1 = r2d_fp8::e4m3(sl[2u * kb + 1u]) * 8.0f;
-    };
-    float acc[kRows];
-#pragma unroll
-    for (uint32_t r = 0; r < kRows; ++r) acc[r] = 0.f;
-    uint32_t cur[16];
-    fetch(0, cur);
-    float ws0, ws1;
-    scale(0, ws0, ws1);
-    for (uint32_t kb = 0; kb < nkb; ++kb) {
-        uint32_t nxt[16];
-        float wn0s = 0.f, wn1s = 0.f;
-        if (kb + 1u < nkb) {
-            fetch(kb + 1u, nxt);
-            scale(kb + 1u, wn0s, wn1s);
+    int32_t srow[ROWS];
+    if constexpr (ROWS == 1u) {
+        if (!moe_gemv_prologue<1u>(R, c0, c1, c2, c3, nullptr, nullptr, y, n0, ex, cnt, c, wn0, nsc, srow)) return;
+        const int32_t sr0 = srow[0];
+        const uint32_t lane = threadIdx.x & (kWave - 1u), K = c.k;
+        const uint32_t col = ((lane >> 3) & 1u) * 8u + ((lane >> 2) & 1u) * 4u + ((lane >> 1) & 1u) * 2u + (lane & 1u);
+        if (sr0 < 0) {
+            if (lane < 16u) R.Y[(size_t)y * R.y_ld + n0 + col] = 0;
+            return;
         }
-        h2 l01[16], l23[16];
+        r2d_gptr_t<uint8_t> w = tab_at(c.w, c.w_s0, ex >> R.cshift);
+        r2d_gptr_t<uint8_t> s = tab_at(c.s, c.s_s0, ex >> R.cshift);
+        const uint32_t w_ld = (uint32_t)__builtin_amdgcn_readfirstlane((int)c.w_ld);
+        const uint32_t s_ld = (uint32_t)__builtin_amdgcn_readfirstlane((int)c.s_ld);
+        r2d_gptr_t<uint8_t> wb = w + (size_t)wn0 * w_ld;
+        r2d_gptr_t<uint8_t> sb = s + (size_t)wn0 * s_ld;
+        const uint32_t voff = (lane >> 1) * 4u;
+        const uint32_t nkb = K / 128u;
+        auto fetch = [&](uint32_t kb, uint32_t (&d)[16]) {
+            r2d_gptr_t<uint8_t> wk = wb + (size_t)kb * 64u;
+            if (w_ld == 128u) {
 #pragma unroll
-        for (uint32_t q = 0; q < 16; ++q)
-            levels((lane & 1u) ? (cur[q] >> 4) & 0x0F0F0F0Fu : cur[q] & 0x0F0F0F0Fu, lv, l01[q], l23[q]);
+                for (uint32_t q = 0; q < 16; ++q) d[q] = *(r2d_gptr_t<uint32_t>)(wk + voff + q * 128u);
+            } else {
 #pragma unroll
-        for (uint32_t r = 0; r < kRows; ++r) {
-            if (srow[r] < 0) continue;
-            const int32_t av = *(const int32_t*)(sa + r * K + kb * 128u + 4u * lane);
+                for (uint32_t q = 0; q < 16; ++q) d[q] = *(r2d_gptr_t<uint32_t>)(wk + (uint32_t)(voff + q * w_ld));
+            }
+        };
+        auto scale = [&](uint32_t kb, float& w0, float& w1) {
+            const uint32_t soff = col * s_ld + 2u * kb;
+            w0 = r2d_fp8::e4m3(*(sb + soff)) * 8.0f;
+            w1 = r2d_fp8::e4m3(*(sb + soff + 1u)) * 8.0f;
+        };
+        float acc = 0.f;
+        uint32_t cur[16];
+        fetch(0, cur);
+        float ws0, ws1;
+        scale(0, ws0, ws1);
+        for (uint32_t kb = 0; kb < nkb; ++kb) {
+            uint32_t nxt[16];
+            float wn0s = 0.f, wn1s = 0.f;
+            if (kb + 1u < nkb) {
+                fetch(kb + 1u, nxt);
+                scale(kb + 1u, wn0s, wn1s);
+            }
+            h2 l01[16], l23[16];
+#pragma unroll
+            for (uint32_t q = 0; q < 16; ++q)
+                levels((lane & 1u) ? (cur[q] >> 4) & 0x0F0F0F0Fu : cur[q] & 0x0F0F0F0Fu, lv, l01[q], l23[q]);
+            const int32_t av = *(const int32_t*)(R.A + (size_t)sr0 * R.a_ld + kb * 128u + 4u * lane);
             const h2 a01 = { (_Float16)(float)((av << 24) >> 24), (_Float16)(float)((av << 16) >> 24) };
             const h2 a23 = { (_Float16)(float)((av << 8) >> 24), (_Float16)(float)(av >> 24) };
             float v[16];
@@ -252,19 +283,95 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
             const float raw0 = ((lane & 16u) ? o : v[0]) * 0x1p-16f, raw1 = ((lane & 16u) ? v[0] : o) * 0x1p-16f;
             float t = raw0 * ws0;
             t += raw1 * ws1;
-            acc[r] += t * ss[r * nsc + (kb >> R.agsh)];
-        }
-        if (kb + 1u < nkb) {
+            acc += t * R.As[(size_t)sr0 * R.as_ld + (kb >> R.agsh)];
+            if (kb + 1u < nkb) {
 #pragma unroll
-            for (uint32_t q = 0; q < 16; ++q) cur[q] = nxt[q];
-            ws0 = wn0s;
-            ws1 = wn1s;
+                for (uint32_t q = 0; q < 16; ++q) cur[q] = nxt[q];
+                ws0 = wn0s;
+                ws1 = wn1s;
+            }
         }
+        if (lane >= 16u) return;
+        R.Y[(size_t)y * R.y_ld + n0 + col] = r2d::f32_to_bf16(acc);
+    } else {
+        __shared__ __attribute__((aligned(16))) int8_t sa[ROWS * kMaxK];
+        __shared__ float ss[ROWS * (kMaxK / 128)];
+        if (!moe_gemv_prologue<ROWS>(R, c0, c1, c2, c3, sa, ss, y, n0, ex, cnt, c, wn0, nsc, srow)) return;
+        const uint32_t lane = threadIdx.x & (kWave - 1u), K = c.k;
+        /* After four halving steps lanes 0-15 hold the first scale group's sums and lane l, l ^ 16
+         * one column's pair. */
+        const uint32_t col = ((lane >> 3) & 1u) * 8u + ((lane >> 2) & 1u) * 4u + ((lane >> 1) & 1u) * 2u + (lane & 1u);
+        r2d_gptr_t<uint8_t> w = tab_at(c.w, c.w_s0, ex >> R.cshift);
+        r2d_gptr_t<uint8_t> s = tab_at(c.s, c.s_s0, ex >> R.cshift);
+        const uint32_t w_ld = (uint32_t)__builtin_amdgcn_readfirstlane((int)c.w_ld);
+        const uint32_t s_ld = (uint32_t)__builtin_amdgcn_readfirstlane((int)c.s_ld);
+        r2d_gptr_t<uint8_t> wb = w + (size_t)wn0 * w_ld;
+        r2d_gptr_t<uint8_t> sb = s + (size_t)wn0 * s_ld;
+        const uint32_t voff = (lane >> 1) * 4u;
+        const uint32_t nkb = K / 128u;
+        auto fetch = [&](uint32_t kb, uint32_t (&d)[16]) {
+            r2d_gptr_t<uint8_t> wk = wb + (size_t)kb * 64u;
+            if (w_ld == 128u) {
+#pragma unroll
+                for (uint32_t q = 0; q < 16; ++q) d[q] = *(r2d_gptr_t<uint32_t>)(wk + voff + q * 128u);
+            } else {
+#pragma unroll
+                for (uint32_t q = 0; q < 16; ++q) d[q] = *(r2d_gptr_t<uint32_t>)(wk + (uint32_t)(voff + q * w_ld));
+            }
+        };
+        /* the scales' E4M3 times kW4G64Scale * kMoeF16Fix (2^-13 * 2^16), as the WMMA form folds */
+        auto scale = [&](uint32_t kb, float& w0, float& w1) {
+            const uint32_t soff = col * s_ld + 2u * kb;
+            w0 = r2d_fp8::e4m3(*(sb + soff)) * 8.0f;
+            w1 = r2d_fp8::e4m3(*(sb + soff + 1u)) * 8.0f;
+        };
+        float acc[ROWS];
+#pragma unroll
+        for (uint32_t r = 0; r < ROWS; ++r) acc[r] = 0.f;
+        uint32_t cur[16];
+        fetch(0, cur);
+        float ws0, ws1;
+        scale(0, ws0, ws1);
+        for (uint32_t kb = 0; kb < nkb; ++kb) {
+            uint32_t nxt[16];
+            float wn0s = 0.f, wn1s = 0.f;
+            if (kb + 1u < nkb) {
+                fetch(kb + 1u, nxt);
+                scale(kb + 1u, wn0s, wn1s);
+            }
+            h2 l01[16], l23[16];
+#pragma unroll
+            for (uint32_t q = 0; q < 16; ++q)
+                levels((lane & 1u) ? (cur[q] >> 4) & 0x0F0F0F0Fu : cur[q] & 0x0F0F0F0Fu, lv, l01[q], l23[q]);
+#pragma unroll
+            for (uint32_t r = 0; r < ROWS; ++r) {
+                if (srow[r] < 0) continue;
+                const int32_t av = *(const int32_t*)(sa + r * K + kb * 128u + 4u * lane);
+                const h2 a01 = { (_Float16)(float)((av << 24) >> 24), (_Float16)(float)((av << 16) >> 24) };
+                const h2 a23 = { (_Float16)(float)((av << 8) >> 24), (_Float16)(float)(av >> 24) };
+                float v[16];
+#pragma unroll
+                for (uint32_t q = 0; q < 16; ++q)
+                    v[q] = __builtin_amdgcn_fdot2(l23[q], a23, __builtin_amdgcn_fdot2(l01[q], a01, 0.0f, false), false);
+                halve<16, 8>(v, lane); halve<8, 4>(v, lane); halve<4, 2>(v, lane); halve<2, 1>(v, lane);
+                const float o = xor_lane<16>(v[0]);
+                const float raw0 = ((lane & 16u) ? o : v[0]) * 0x1p-16f, raw1 = ((lane & 16u) ? v[0] : o) * 0x1p-16f;
+                float t = raw0 * ws0;
+                t += raw1 * ws1;
+                acc[r] += t * ss[r * nsc + (kb >> R.agsh)];
+            }
+            if (kb + 1u < nkb) {
+#pragma unroll
+                for (uint32_t q = 0; q < 16; ++q) cur[q] = nxt[q];
+                ws0 = wn0s;
+                ws1 = wn1s;
+            }
+        }
+        if (lane >= 16u) return;
+#pragma unroll
+        for (uint32_t r = 0; r < ROWS; ++r)
+            if (r < cnt) R.Y[(size_t)(y + r) * R.y_ld + n0 + col] = r2d::f32_to_bf16(acc[r]);
     }
-    if (lane >= 16u) return;
-#pragma unroll
-    for (uint32_t r = 0; r < kRows; ++r)
-        if (r < cnt) R.Y[(size_t)(y + r) * R.y_ld + n0 + col] = r2d::f32_to_bf16(acc[r]);
 }
 
 /* Native v_dot4_i32_i8 GEMV for i8a8 / i8a8h: 32 lanes x 4 bytes = 128-wide K block per pass. */
@@ -275,29 +382,33 @@ __device__ __forceinline__ void i8a8_gemv_body(const Route& R, const Cls& c0, co
     uint32_t y, n0, ex, cnt, wn0, nsc;
     Cls c;
     int32_t srow[kRows];
-    if (!moe_gemv_prologue(R, c0, c1, c2, c3, sa, ss, y, n0, ex, cnt, c, wn0, nsc, srow)) return;
+    if (!moe_gemv_prologue<kRows>(R, c0, c1, c2, c3, sa, ss, y, n0, ex, cnt, c, wn0, nsc, srow)) return;
     const uint32_t lane = threadIdx.x & (kWave - 1u), K = c.k, col = lane & 15u;
-    const uint8_t* w = tab_at(c.w, c.w_s0, ex >> R.cshift);
-    const uint16_t* s = (const uint16_t*)tab_at(c.s, c.s_s0, ex >> R.cshift);
-    const uint8_t* wl = w + (size_t)wn0 * c.w_ld + lane * 4u;
-    const uint16_t* sl = s + (size_t)(wn0 + col) * c.s_ld;
+    r2d_gptr_t<uint8_t> w = tab_at(c.w, c.w_s0, ex >> R.cshift);
+    r2d_gptr_t<uint16_t> s = (r2d_gptr_t<uint16_t>)tab_at(c.s, c.s_s0, ex >> R.cshift);
+    const uint32_t w_ld = (uint32_t)__builtin_amdgcn_readfirstlane((int)c.w_ld);
+    const uint32_t s_ld = (uint32_t)__builtin_amdgcn_readfirstlane((int)c.s_ld);
+    r2d_gptr_t<uint8_t> wb = w + (size_t)wn0 * w_ld;
+    r2d_gptr_t<uint16_t> sb = s + (size_t)(wn0 + col) * s_ld;
+    const uint32_t voff = lane * 4u;
     const uint32_t nkb = K / 128u;
     auto fetch = [&](uint32_t kb, uint32_t (&d)[16]) {
+        r2d_gptr_t<uint8_t> wk = wb + (size_t)kb * 128u;
 #pragma unroll
-        for (uint32_t q = 0; q < 16; ++q) d[q] = *(const uint32_t*)(wl + (size_t)q * c.w_ld + kb * 128u);
+        for (uint32_t q = 0; q < 16; ++q) d[q] = *(r2d_gptr_t<uint32_t>)(wk + (uint32_t)(voff + q * w_ld));
     };
     float acc[kRows];
 #pragma unroll
     for (uint32_t r = 0; r < kRows; ++r) acc[r] = 0.f;
     uint32_t cur[16];
     fetch(0, cur);
-    float ws = r2d_fp8::bscale(sl[0]);
+    float ws = r2d_fp8::bscale(sb[0]);
     for (uint32_t kb = 0; kb < nkb; ++kb) {
         uint32_t nxt[16];
         float wn = 0.f;
         if (kb + 1u < nkb) {
             fetch(kb + 1u, nxt);
-            wn = r2d_fp8::bscale(sl[kb + 1u]);
+            wn = r2d_fp8::bscale(sb[kb + 1u]);
         }
 #pragma unroll
         for (uint32_t r = 0; r < kRows; ++r) {
@@ -322,11 +433,11 @@ __device__ __forceinline__ void i8a8_gemv_body(const Route& R, const Cls& c0, co
         if (r < cnt) R.Y[(size_t)(y + r) * R.y_ld + n0 + col] = r2d::f32_to_bf16(acc[r]);
 }
 
-template <class CH>
+template <uint32_t ROWS, class CH>
 __global__ __launch_bounds__(kWaves * kWave) void moe_w4nl_gemv_kernel(
     Route R, Cls c0, Cls c1, Cls c2, Cls c3, Lv lv) {
     if (CH::on) r2d_chain_wait();
-    w4nl_gemv_body(R, c0, c1, c2, c3, lv);
+    w4nl_gemv_body<ROWS>(R, c0, c1, c2, c3, lv);
     if (CH::on) r2d_chain_done();
 }
 
@@ -472,8 +583,12 @@ int r2d_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain, int ncls) 
     const int s = moe_gemv_setup(a, ncls, false, &R, cl);
     if (s != RAD_OK) return s;
     const dim3 grid((unsigned)((R.N + 16 * kWaves - 1) / (16 * kWaves)), (unsigned)R.T), block(kWaves * kWave);
-    const int rc = chain ? R2D_EMIT(stream, moe_w4nl_gemv_kernel<r4dchain>, grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv)
-                         : R2D_EMIT(stream, moe_w4nl_gemv_kernel<R2dUnchained>, grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv);
+    const bool r1 = (R.T <= R.top_k);
+    const int rc = r1
+        ? (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_kernel<1u, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv)
+                 : R2D_EMIT(stream, (moe_w4nl_gemv_kernel<1u, R2dUnchained>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv))
+        : (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_kernel<kRows, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv)
+                 : R2D_EMIT(stream, (moe_w4nl_gemv_kernel<kRows, R2dUnchained>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv));
     if (rc != RAD_OK) return rc;
     return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
 }

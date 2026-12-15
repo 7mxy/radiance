@@ -156,8 +156,8 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                                         float (&v)[kDotRows]) {
     using D = Dec<F>;
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-    const uint32_t* ab = (const uint32_t*)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
-    const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
+    const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
+    const float R2D_IQR_GADDR* cf = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
     const uint32_t A = ab[0], Bc = ab[1];
     float acc[NR][16], fsum[NR];
 #pragma unroll
@@ -781,9 +781,9 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
     c.run_tiles = run_tiles;
 
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-    const uint32_t* ab = (const uint32_t*)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
+    const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
     const uint32_t A_mad = ab[0], B_mad = ab[1];
-    const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
+    const float R2D_IQR_GADDR* cf = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
 
     if (tid < 16u) {
         int32_t tk = -1;
@@ -1043,9 +1043,9 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
     c.run_tiles = run_tiles;
 
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-    const uint32_t* ab = (const uint32_t*)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
+    const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
     const uint32_t A_mad = ab[0], B_mad = ab[1];
-    const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
+    const float R2D_IQR_GADDR* cf = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
 
     if (tid < 32u) {
         int32_t tk = -1;
@@ -1309,9 +1309,9 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     c.run_tiles = run_tiles;
 
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
-    const uint32_t* ab = (const uint32_t*)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
+    const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
     const uint32_t A_mad = ab[0], B_mad = ab[1];
-    const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
+    const float R2D_IQR_GADDR* cf = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
 
     if (tid < 64u) {
         int32_t tk = -1;
