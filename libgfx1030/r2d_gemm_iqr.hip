@@ -140,50 +140,70 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
             cur = nxt;
             continue;
         } else {
-        uint32_t h[16][4];
-        D::hashes(cur, c, h);
+        constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+        const uint32_t* ab = (const uint32_t*)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
+        const uint32_t A_c = ab[0], Bc = ab[1];
+        uint32_t cw[4][D::NW], mw[4][D::NW];
+        D::columns(cur, cw);
+        D::mids(cw, mw);
         if constexpr (!ROWF) {
             /* A bf16 scale a (row, 128) (libr4d's UNS form): each row's sum folded with its own
              * scale, the activation's bias sum taken off in the dot. */
             const uint16_t* sp = (const uint16_t*)c.S + ((size_t)rt * c.nkb + kb) * 16u;
-            float wsq[16];
-#pragma unroll
-            for (uint32_t q = 0; q < 16; ++q) wsq[q] = bscale(sp[q]);
+            uint32_t xs[MT][4];
+            int xsum[MT];
 #pragma unroll
             for (uint32_t m = 0; m < MT; ++m) {
-                uint32_t xs[4];
 #pragma unroll
-                for (uint32_t e = 0; e < 4; ++e) xs[e] = __builtin_amdgcn_perm(0u, xv[m], e * 0x01010101u);
-                const int xsum = r2d_sudot4<true, false>((int)xv[m], 0x7E7E7E7E, 0);
-                const float asm_ = as[m];
+                for (uint32_t e = 0; e < 4; ++e) xs[m][e] = __builtin_amdgcn_perm(0u, xv[m], e * 0x01010101u);
+                xsum[m] = r2d_sudot4<true, false>((int)xv[m], 0x7E7E7E7E, 0);
+            }
 #pragma unroll
-                for (uint32_t q = 0; q < 16; ++q) {
-                    int d = -xsum;
+            for (uint32_t q = 0; q < 16; ++q) {
+                const uint32_t row = 15u - q;
+                const float wsq = bscale(sp[row]);
+                uint32_t h[4];
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e)
+                    h[e] = (__umul24(D::state(cw, mw, q, e), A_c) + Bc) & 0x3F3F3F3Fu;
+#pragma unroll
+                for (uint32_t m = 0; m < MT; ++m) {
+                    int d = -xsum[m];
 #pragma unroll
                     for (uint32_t e = 0; e < 4; ++e)
-                        d = r2d_sdot4_u7((int)h[q][e], (int)xs[e], d);
-                    acc[q][m] = fmaf((float)d, wsq[q] * asm_, acc[q][m]);
+                        d = r2d_sdot4_u7((int)h[e], (int)xs[m][e], d);
+                    acc[row][m] = fmaf((float)d, wsq * as[m], acc[row][m]);
                 }
             }
             cur = nxt;
             continue;
         }
         const float fs = fold_f32<F>(c, 0u, kb);
+        uint32_t xs[MT][4];
+        float s[MT];
+        int b0[MT];
 #pragma unroll
         for (uint32_t m = 0; m < MT; ++m) {
-            uint32_t xs[4];
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) xs[e] = __builtin_amdgcn_perm(0u, xv[m], e * 0x01010101u);
-            const float s = fs * as[m];
-            fsum[m] += s;
-            const int b0 = kRbBias - r2d_sudot4<true, false>((int)xv[m], 0x7E7E7E7E, 0);
+            for (uint32_t e = 0; e < 4; ++e) xs[m][e] = __builtin_amdgcn_perm(0u, xv[m], e * 0x01010101u);
+            s[m] = fs * as[m];
+            fsum[m] += s[m];
+            b0[m] = kRbBias - r2d_sudot4<true, false>((int)xv[m], 0x7E7E7E7E, 0);
+        }
 #pragma unroll
-            for (uint32_t q = 0; q < 16; ++q) {
-                int d = b0;
+        for (uint32_t q = 0; q < 16; ++q) {
+            const uint32_t row = 15u - q;
+            uint32_t h[4];
+#pragma unroll
+            for (uint32_t e = 0; e < 4; ++e)
+                h[e] = (__umul24(D::state(cw, mw, q, e), A_c) + Bc) & 0x3F3F3F3Fu;
+#pragma unroll
+            for (uint32_t m = 0; m < MT; ++m) {
+                int d = b0[m];
 #pragma unroll
                 for (uint32_t e = 0; e < 4; ++e)
-                    d = r2d_sdot4_u7((int)h[q][e], (int)xs[e], d);
-                acc[q][m] = fmaf(__int_as_float(d), s, acc[q][m]);
+                    d = r2d_sdot4_u7((int)h[e], (int)xs[m][e], d);
+                acc[row][m] = fmaf(__int_as_float(d), s[m], acc[row][m]);
             }
         }
         if (++nflush == kRbFlush) {
