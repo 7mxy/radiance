@@ -543,6 +543,8 @@ struct MoeQ {
     std::vector<rad_weight> xp_parts;
     std::vector<int32_t>    xp_count_at;
     int64_t                 n_reg = 0;
+    /* Expert-parallel ranks skip dead tail rows past eoff[n_expert] in moe_gemm_q. */
+    bool                    ep_compact = false;
     /* How many weight-table classes the quantised GEMMs take: 2 by parity (`moe_gemm_q`), or 4 by
      * number mod 4 (`moe_gemm_q_mod4`, Config::ff_lo4). */
     int                     ncls = 2;
@@ -1943,6 +1945,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         /* `a_group` is stated to the int8 rows alone: last, and cut off otherwise, so an E4M3
          * graph is the one it was. */
+        ep_compact = ep && g.world > 1 && !c.calib && !c.calib_exp_hook.fn;
         const RadParam p4[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * wq[0]),
                                 RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),
                                 RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
@@ -1950,13 +1953,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_INT("N_1", gu * wq[1]), RAD_INT("K_1", g.n_embd),
                                 RAD_INT("N_2", gu * wq[2]), RAD_INT("K_2", g.n_embd),
                                 RAD_INT("N_3", gu * wq[3]), RAD_INT("K_3", g.n_embd),
-                                RAD_INT("parts", gu), RAD_INT("a_group", gin_g) };
+                                RAD_INT("parts", gu), RAD_INT("skip_tail", ep_compact ? 1 : 0),
+                                RAD_INT("a_group", gin_g) };
         const RadParam p2[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", gu * wq[0]),
                                 RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),
                                 RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
                                 RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
                                 RAD_INT("N_odd", gu * wq[1]), RAD_INT("K_odd", g.n_embd),
-                                RAD_INT("parts", gu), RAD_INT("a_group", gin_g) };
+                                RAD_INT("parts", gu), RAD_INT("skip_tail", ep_compact ? 1 : 0),
+                                RAD_INT("a_group", gin_g) };
         const int cut = a8 || gin_g != RAD_SCALE_GROUP ? 0 : 1;
         rad_op h = ncls == 4
             ? decl_q("moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut, tab)
@@ -1996,13 +2001,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 RAD_INT("N_1", g.n_embd), RAD_INT("K_1", wq[1]),
                                 RAD_INT("N_2", g.n_embd), RAD_INT("K_2", wq[2]),
                                 RAD_INT("N_3", g.n_embd), RAD_INT("K_3", wq[3]),
-                                RAD_INT("parts", 1), RAD_INT("a_group", dn_g) };
+                                RAD_INT("parts", 1), RAD_INT("skip_tail", ep_compact ? 1 : 0),
+                                RAD_INT("a_group", dn_g) };
         const RadParam p2[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
                                 RAD_INT("K", wq[0]), RAD_INT("n_expert", co.len),
                                 RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
                                 RAD_STR("a_order", "sorted"), RAD_STR("dtype", dtype),
                                 RAD_INT("N_odd", g.n_embd), RAD_INT("K_odd", wq[1]),
-                                RAD_INT("parts", 1), RAD_INT("a_group", dn_g) };
+                                RAD_INT("parts", 1), RAD_INT("skip_tail", ep_compact ? 1 : 0),
+                                RAD_INT("a_group", dn_g) };
         const int cut = (a8 && !down_codebook_fp8) || dn_g != RAD_SCALE_GROUP ? 0 : 1;
         rad_op h = ncls == 4
             ? decl_q("moe_gemm_q_mod4", p4, (int)(sizeof p4 / sizeof *p4) - cut, tab)
