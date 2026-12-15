@@ -274,7 +274,7 @@ struct RgGeom {
 };
 
 /* `lg` is neither const nor __restrict__: every block writes it and the last one reads it back. */
-template <uint32_t MAXOWN, uint32_t NW, bool M16>
+template <uint32_t MAXOWN, uint32_t NW, bool M16, int MT_FIXED = 0>
 __device__ __forceinline__ void router_gemm_topk_scatter_kernel_body(
     const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
     const uint16_t* __restrict__ Wg, uint16_t* lg, uint16_t* __restrict__ gate,
@@ -305,17 +305,9 @@ __device__ __forceinline__ void router_gemm_topk_scatter_kernel_body(
          * 1..15 would be work above N plus SK * MT floats of `red` nobody reserved. */
         const int c0 = gb ? 0 : (int)(blockIdx.x * g.cpb), ncol = gb ? 1 : (int)g.cpb;
         uint16_t* const dst = gb ? gate : lg;
-#define RG_M16(MT)                                                                          \
-        rg_m16_phase<MT>(A, Wb, (int)g.M, (int)g.K, N, c0, ncol, SK, red, dst, (int)g.lg_ld,    \
-                         m0, gb, tid, wave, lane, NW)
-        switch (g.mt) {
-          case 1:  RG_M16(1);  break;
-          case 2:  RG_M16(2);  break;
-          case 4:  RG_M16(4);  break;
-          case 8:  RG_M16(8);  break;
-          default: RG_M16(16); break;
-        }
-#undef RG_M16
+        constexpr int MT_VAL = MT_FIXED > 0 ? MT_FIXED : 16;
+        rg_m16_phase<MT_VAL>(A, Wb, (int)g.M, (int)g.K, N, c0, ncol, SK, red, dst, (int)g.lg_ld,
+                             m0, gb, tid, wave, lane, NW);
     } else {
     const uint32_t items = nti * (uint32_t)SK;
     for (uint32_t it = wave; it < items; it += NW) {
@@ -370,7 +362,7 @@ __device__ __forceinline__ void router_gemm_topk_scatter_kernel_body(
 }
 
 /* router_gemm_topk_scatter_kernel's chained form (r2d_chain.h): the body above, bracketed so every block waits once and adds once. */
-template <uint32_t MAXOWN, uint32_t NW, bool M16, class CH = R2dUnchained>
+template <uint32_t MAXOWN, uint32_t NW, bool M16, class CH = R2dUnchained, int MT_FIXED = 0>
 __global__ __launch_bounds__(NW * kWave)
 void router_gemm_topk_scatter_kernel(
     const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
@@ -379,7 +371,8 @@ void router_gemm_topk_scatter_kernel(
     int32_t* __restrict__ off, int32_t* __restrict__ cnt, unsigned int* __restrict__ ctr,
     RgGeom g, Protect prot) {
     if (CH::on) r2d_chain_wait();
-    router_gemm_topk_scatter_kernel_body<MAXOWN, NW, M16>(A, W, Wg, lg, gate, ids, w, sorted, off, cnt, ctr, g, prot);
+    router_gemm_topk_scatter_kernel_body<MAXOWN, NW, M16, MT_FIXED>(
+        A, W, Wg, lg, gate, ids, w, sorted, off, cnt, ctr, g, prot);
     if (CH::on) r2d_chain_done();
 }
 
@@ -661,33 +654,43 @@ extern "C" int r2d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
     const bool chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;   /* decode heights */
 
 /* The chained form (r2d_chain.h) where the row resolved with `chain`. */
-#define R2D_RG_L(OWN, NWV, IS_M16)                                                             \
-    (chain ? R2D_RG_C(OWN, NWV, IS_M16, r4dchain) : R2D_RG_C(OWN, NWV, IS_M16, R2dUnchained))
-#define R2D_RG_C(OWN, NWV, IS_M16, CH)                                                         \
-    R2D_EMIT(s, (router_gemm_topk_scatter_kernel<OWN, NWV, IS_M16, CH>), grid,                 \
-              dim3((NWV) * kWave), (unsigned)lds,                                              \
-              (const uint16_t*)x->data, (const uint16_t*)wr->data,                             \
-              wg ? (const uint16_t*)wg->data : (const uint16_t*)nullptr, (uint16_t*)lg->data,   \
-              gate ? (uint16_t*)gate->data : (uint16_t*)nullptr, (int32_t*)ids->data,          \
-              (uint16_t*)w->data, (int32_t*)sorted->data, (int32_t*)off->data,                 \
+#define R2D_RG_L(OWN, NWV, IS_M16, MTF)                                                            \
+    (chain ? R2D_RG_C(OWN, NWV, IS_M16, r4dchain, MTF) : R2D_RG_C(OWN, NWV, IS_M16, R2dUnchained, MTF))
+#define R2D_RG_C(OWN, NWV, IS_M16, CH, MTF)                                                        \
+    R2D_EMIT(s, (router_gemm_topk_scatter_kernel<OWN, NWV, IS_M16, CH, MTF>), grid,                \
+              dim3((NWV) * kWave), (unsigned)lds,                                                  \
+              (const uint16_t*)x->data, (const uint16_t*)wr->data,                                 \
+              wg ? (const uint16_t*)wg->data : (const uint16_t*)nullptr, (uint16_t*)lg->data,       \
+              gate ? (uint16_t*)gate->data : (uint16_t*)nullptr, (int32_t*)ids->data,              \
+              (uint16_t*)w->data, (int32_t*)sorted->data, (int32_t*)off->data,                     \
               (int32_t*)cnt->data, ctr, g, prot)
+#define R2D_RG_M16(OWN) do {                                                                       \
+    if (nw == 8) {                                                                                 \
+        switch (mt) {                                                                              \
+          case 1: rc = R2D_RG_L(OWN, 8, true, 1); break;                                           \
+          case 2: rc = R2D_RG_L(OWN, 8, true, 2); break;                                           \
+          case 4: rc = R2D_RG_L(OWN, 8, true, 4); break;                                           \
+          default: rc = R2D_RG_L(OWN, 8, true, 8); break;                                          \
+        }                                                                                          \
+    } else {                                                                                       \
+        rc = R2D_RG_L(OWN, 16, true, 16);                                                          \
+    } } while (0)
     if (n_expert <= (long long)(8 * kWave)) {
         if (m16) {
-            if (nw == 8) rc = R2D_RG_L(8, 8, true);
-            else         rc = R2D_RG_L(8, 16, true);
+            R2D_RG_M16(8);
         } else {
-            if (nw == 4) rc = R2D_RG_L(8, 4, false);
-            else         rc = R2D_RG_L(8, 8, false);
+            if (nw == 4) rc = R2D_RG_L(8, 4, false, 0);
+            else         rc = R2D_RG_L(8, 8, false, 0);
         }
     } else {
         if (m16) {
-            if (nw == 8) rc = R2D_RG_L(16, 8, true);
-            else         rc = R2D_RG_L(16, 16, true);
+            R2D_RG_M16(16);
         } else {
-            if (nw == 4) rc = R2D_RG_L(16, 4, false);
-            else         rc = R2D_RG_L(16, 8, false);
+            if (nw == 4) rc = R2D_RG_L(16, 4, false, 0);
+            else         rc = R2D_RG_L(16, 8, false, 0);
         }
     }
+#undef R2D_RG_M16
 #undef R2D_RG_L
 #undef R2D_RG_C
     if (rc != RAD_OK) return rc;
