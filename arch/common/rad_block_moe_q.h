@@ -154,6 +154,8 @@ struct MoeQ {
          * expert_base + e and checkpoint expert expert_ids[e]. Null: expert_base + e for both. It
          * names the weights only; the scatter, offsets and counts stay in router labels. */
         const int32_t* expert_ids = nullptr;
+        /* Full [n_expert_all] permutation for GlmRouter when expert_ids is this rank's slice. */
+        const int32_t* router_order = nullptr;
         int64_t top_k        = 0;
         int64_t n_ff_exp     = 0;   /* one expert's intermediate width, per rank */
         /* This rank's slice of each routed expert when the width does not halve into whole fp8
@@ -770,7 +772,7 @@ struct MoeQ {
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t /*rows*/) const {
-        if (ar_out && T <= ar_out_rows) return false;
+        if (ar_out && ar_out_rows > 0) return op_ar && T > ar_out_rows;
         return op_ar && !ar_taken(g, T, ar_out, ar_out_take);
     }
     /* `beside` false: the collective runs on its own (a pass that owns it), so it takes the
@@ -1272,14 +1274,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     groups.size(), c.expert_ggml ? "GGUF-block" : "plain bf16");
             return RAD_E_UNSUPPORTED;
         }
-        if (c.ext_router || c.sigmoid_router) {
+        if (c.ext_router) {
             /* Not the block's to relabel: without Config::expert_ids the architecture reads its
              * own router in the checkpoint's numbering, and a mixed layer needs both routers and
              * the counts in one order. ErnieMoe passes the order; these must do the same. */
             fprintf(stderr, "radiance: layer %d's experts are at %zu rates, which needs its router "
                             "read in that order; this layer's router is declared by the "
-                            "architecture (%s), which would have to reorder it.\n",
-                    l, groups.size(), c.sigmoid_router ? "the sigmoid router" : "an external one");
+                            "architecture (an external one), which would have to reorder it.\n",
+                    l, groups.size());
             return RAD_E_UNSUPPORTED;
         }
         if (c.calib) {
@@ -1391,6 +1393,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         rc.groups = c.n_group;
         rc.topk_groups = c.topk_group;
         rc.vl = src.router_bias_vl != nullptr ? 1 : 0;
+        if (c.router_order) {
+            rc.row_order = c.router_order;
+        } else if (!label_ids.empty()) {
+            if ((int64_t)label_ids.size() != c.n_expert_all) return RAD_E_INVAL;
+            rc.row_order = label_ids.data();
+        }
         const GlmRouter::Wire wire{ c.router_k ? w.route : w.h.x, w.logits, w.ids, w.ew };
         const GlmRouter::Src rs{ src.router, src.router_bias, src.router_bias_vl };
         Geom rg = g;
