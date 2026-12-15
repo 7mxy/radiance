@@ -113,8 +113,8 @@ __device__ __forceinline__ void r2d_ar_handshake(const R2dArWidePeers<S, NPEERS>
         : &my_flags[(size_t)b * WS + peers.rank[tid]];
     unsigned long long z = 0;
     while ((int)(r2d_ar_load_sys_rlx(f) - val) < 0) {
-      if (shared_mb) __builtin_amdgcn_s_sleep(1);
-      else __builtin_amdgcn_s_sleep(2);
+      if (!shared_mb) __builtin_amdgcn_s_sleep(2);
+      else if (z >= 16) __builtin_amdgcn_s_sleep(1);
       if (++z > R2D_AR_SPIN_MAX) __builtin_trap();  // lockstep violation
     }
   }

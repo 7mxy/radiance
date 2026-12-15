@@ -2472,9 +2472,10 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
     constexpr int PFD = PFD_OVR > 0 ? PFD_OVR : (PLANE ? 1 : (NW > 8 ? 2 : 1)); /* quarters in flight */
     constexpr int QU = PFD > 1 ? 4 : 1;              /* the quarter loop unrolled when it alternates */
     constexpr int ACC_N = FIXED_ROWS > 0 ? FIXED_ROWS : BM;
+    constexpr int BM_STEP = (FIXED_ROWS > 0 && NW == 16) ? FIXED_ROWS : BM;
     static_assert(!(PLANE && (NW != 8 || DSUM)), "the prefill form is eight waves over a stored d");
     extern __shared__ __attribute__((aligned(16))) unsigned char hcf_lds[];
-    const int m0 = blockIdx.x * BM, g = blockIdx.y;
+    const int m0 = blockIdx.x * BM_STEP, g = blockIdx.y;
     const int tid = threadIdx.x, lane = tid & 31, col = lane & 15;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     constexpr int dp = LR + 8, QB = LR / 4, qch = QCH, nur = HC * 128;
@@ -3227,8 +3228,9 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 8, 1);
                     else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 8, 1);
                 } else {
-                    if (chain) HCF_UP_DEC(1, 320, r4dchain);
-                    else       HCF_UP_DEC(1, 320, R2dUnchained);
+                    const dim3 ug2((unsigned)((rows + 7) / 8), (unsigned)(n / 128));
+                    if (chain) hcf_upmix_kernel<1, 4, 320, false, 16, true, r4dchain, 8, 1><<<ug2, 512, smem, st>>>(nullptr, P, pslice, pw, S, upp, uld, Wup, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8);
+                    else       hcf_upmix_kernel<1, 4, 320, false, 16, true, R2dUnchained, 8, 1><<<ug2, 512, smem, st>>>(nullptr, P, pslice, pw, S, upp, uld, Wup, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8);
                 }
             } else {
                 if (chain) HCF_UP_DEC(1, 256, r4dchain);
