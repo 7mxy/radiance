@@ -2179,27 +2179,27 @@ static const RadConstraint cNemotronAttn64[] = { C_IN("dtype", "bf16"), C_GE("M"
 static const RadConstraint cNemotronAttn128[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",128), C_EQ("causal",0) };
 
 static const RadConstraint cArMhcPcn4[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
 };
 /* Three ranks: the exact wire only. */
 static const RadConstraint cArMhcPcn3[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
     C_EQ("wire", 0),
 };
 static const RadConstraint cArMhcPcn4Ti8[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
     C_EQ("wire", 6), C_DIV("n", 32), C_GE("n", 128),
 };
 static const RadConstraint cArMhcPost3Exact[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
     C_EQ("wire", 0),
 };
 static const RadConstraint cArMhcPost4Exact[] = {
-    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
     C_EQ("wire", 0),
 };

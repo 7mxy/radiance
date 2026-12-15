@@ -1234,15 +1234,17 @@ extern "C" int r2d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
      * beside them. `coded` 0, a launch parameter no declaration carries, keeps the plain wire:
      * r2d_selftest's plain arm. */
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
-    if (lane && r2d_geti_or(a, "coded", 1) != 0 &&
+    const bool host_coded = in->host != 0 && c.numel * in->esize >= 65536;
+    if ((lane || host_coded) && r2d_geti_or(a, "coded", 1) != 0 &&
         r2d_ar_twoshot_coded_ok(c.numel, in->dtype, 4, in->slot16)) {
         const long gate = link_gate(a), early = in->host ? 0L : gate;
+        const long nb_c = lane ? 4L : (c.nblocks > 0 ? (long)c.nblocks : 16L);
         R2D_TRY("ar_twoshot_4rank_exact (coded)",
             r2d_ar_twoshot_4rank_exact_coded(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                              in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                              in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                              c.inp, c.out, c.numel, in->rank, (long)(uintptr_t)s,
-                                             4, 1024, c.drain, c.acq, c.pub, early,
+                                             nb_c, 1024, c.drain, c.acq, c.pub, early,
                                              early ? in->gate_ctr : 0L, ar_chain(a, c.numel)));
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
@@ -2198,7 +2200,7 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
         o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || xc.dtype != RAD_BF16 || y.dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 96) return RAD_E_SHAPE;
     const long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
 
@@ -2299,7 +2301,7 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 ||
         cb.dtype != RAD_F32 || o.dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 96) return RAD_E_SHAPE;
     const long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
 

@@ -851,9 +851,9 @@ static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, ra
                  { out, x, y });
 }
 
-/* Row cap of libr4d's ar_mhc_post_collapse_rmsnorm. Declaration and the row the MoE block hands
- * off share this bound, so a prefill wider than it keeps the separate all-reduce. */
-static constexpr int64_t kArPcnMaxRows = 32;
+/* Row cap of the fused ar_mhc_post_collapse_rmsnorm collective. Declaration and the row the MoE
+ * block hands off share this bound, so a prefill wider than it keeps the separate all-reduce. */
+static constexpr int64_t kArPcnMaxRows = 96;
 
 /* The worlds the fused form below runs at: four, and three where opted in on the exact wire (the
  * three-rank row has no lossy form, and its fold is the three-rank all_reduce's). */

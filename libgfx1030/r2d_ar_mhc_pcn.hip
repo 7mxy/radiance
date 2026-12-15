@@ -575,7 +575,7 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R2D_AMP_REST_DECL) 
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     if (gate && !gate_ctr) return -1;
     if (rank < 0 || rank >= WS) return -1;
-    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || hc < 2 || hc > 8) return -2;
+    if (M <= 0 || M > 96 || n <= 0 || n > 16384 || hc < 2 || hc > 8) return -2;
     if (n % 16) return -3;
     if ((long)M * n / 8 > slot_stride16) return -7;
     if (!xc_ld) xc_ld = n;
@@ -611,8 +611,11 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R2D_AMP_REST_DECL) 
     const int thr = r2d_act_threads(M, n);
     const long n16 = ((long)M * n) >> 3;
     const long sh_max = n16 / WS + (n16 % WS ? 1 : 0);
-    if (tail_nbt > 0 && tail_ctr && thr == 1024 && M <= 32 &&
-        tail_nbt + M <= R2D_AR_WIDE_MAX_BLOCKS && 2L * sh_max <= slot_stride16) {
+    if (tail_nbt > 0 && tail_ctr && thr == 1024 && M >= 5 && M <= 96 &&
+        tail_nbt < R2D_AR_WIDE_MAX_BLOCKS && 2L * sh_max <= slot_stride16) {
+        const int ep = (tail_nbt + M <= R2D_AR_WIDE_MAX_BLOCKS) ? M
+                                                                 : (R2D_AR_WIDE_MAX_BLOCKS - tail_nbt);
+        if (ep < 1) return -2;
         try {
             r2d_ar_check_extent(my_flags, (long)tail_nbt * WS * (long)sizeof(unsigned int),
                                 "ar_mhc_post_collapse_rmsnorm", "my_flags");
@@ -626,7 +629,7 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R2D_AMP_REST_DECL) 
         }
 #define R2D_AMPT_L(FN)                                                                             \
         hipLaunchKernelGGL(FN,                                                                     \
-                           dim3((uint32_t)(tail_nbt + M)), dim3(1024), 0, (hipStream_t)stream,     \
+                           dim3((uint32_t)(tail_nbt + ep)), dim3(1024), 0, (hipStream_t)stream,    \
                            (uint16_t*)x, (const uint16_t*)h, hp, (const float*)post, ptp,          \
                            (const float*)comb, cbp, (uint16_t*)out, op, (const float*)pre, pp,     \
                            pst, (uint16_t*)xc, (uint32_t)xc_ld, (const void*)w, (uint16_t*)y,      \
@@ -1111,7 +1114,7 @@ static int ar_mhc_post_wide_impl(const long* ps, const long* pf, long my_scratch
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     if (gate && !gate_ctr) return -1;
     if (rank < 0 || rank >= WS) return -1;
-    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) != 0 || hc < 2 || hc > 8) return -2;
+    if (M <= 0 || M > 96 || n <= 0 || n > 16384 || (n % 16) != 0 || hc < 2 || hc > 8) return -2;
     if ((long)M * n / 8 > slot_stride16) return -7;
 
     R2dArWidePeers<int4, NPEERS> peers{};
@@ -1143,7 +1146,7 @@ static int ar_mhc_post_wide_impl(const long* ps, const long* pf, long my_scratch
     const bool chain_ok = chain != 0 && r2d_chain_rows_ok(M);
     const long words16 = ((long)M * n) >> 3;
     const long sh_max = words16 / WS + (words16 % WS ? 1L : 0L);
-    if (tail_nbt > 0 && tail_ctr && M >= 5 && M <= 32 && tail_nbt < R2D_AR_WIDE_MAX_BLOCKS &&
+    if (tail_nbt > 0 && tail_ctr && M >= 5 && M <= 96 && tail_nbt < R2D_AR_WIDE_MAX_BLOCKS &&
         2L * sh_max <= slot_stride16) {
         const int ep = (tail_nbt + M <= R2D_AR_WIDE_MAX_BLOCKS) ? M
                                                                  : (R2D_AR_WIDE_MAX_BLOCKS - tail_nbt);
@@ -1244,7 +1247,7 @@ extern "C" int r2d_ar_mhc_post_4rank_ti8(long peer_scratch0, long peer_scratch1,
     if (!my_scratch || !my_flags || !seq_ctrs || !tail_ctr) return -1;
     if (gate && !gate_ctr) return -1;
     if (rank < 0 || rank >= WS) return -1;
-    if (M <= 0 || M > 32 || n < 128 || n > 16384 || (n % 32) != 0 || hc < 2 || hc > 8)
+    if (M <= 0 || M > 96 || n < 128 || n > 16384 || (n % 32) != 0 || hc < 2 || hc > 8)
         return -2;
 
     R2dArWidePeers<int4, NPEERS> peers{};
