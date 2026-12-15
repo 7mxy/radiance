@@ -368,6 +368,39 @@ __device__ __forceinline__ int r2d_sdot4_u7(int a_u7, int b_i8, int c) {
     return r2d_sdot4(a_u7, b_i8, c);
 }
 
+// 3-operand non-destructive signed byte dot product: D = dot4(a, b) + c (RDNA2 v_dot4_i32_i8).
+__device__ __forceinline__ int r2d_sdot4_3op(int a, int b, int c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    int d;
+    asm("v_dot4_i32_i8 %0, %1, %2, %3" : "=v"(d) : "v"(a), "v"(b), "v"(c));
+    return d;
+#else
+    return r2d_sdot4(a, b, c);
+#endif
+}
+
+// 24-bit unsigned multiply-add with SGPR multiplier/addend: D = (st & 0xFFFFFF) * (a_s & 0xFFFFFF) + b_s.
+__device__ __forceinline__ uint32_t r2d_mad_u24_ss(uint32_t st, uint32_t a_s, uint32_t b_s) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t d;
+    asm("v_mad_u32_u24 %0, %1, %2, %3" : "=v"(d) : "v"(st), "s"(a_s), "s"(b_s));
+    return d;
+#else
+    return (st & 0xFFFFFFu) * (a_s & 0xFFFFFFu) + b_s;
+#endif
+}
+
+// Wave-uniform 0x3F3F3F3F mask held in an SGPR so v_and_b32 uses 4-byte encoding.
+__device__ __forceinline__ uint32_t r2d_mask_3f() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t s;
+    asm("s_mov_b32 %0, 0x3f3f3f3f" : "=s"(s));
+    return s;
+#else
+    return 0x3F3F3F3Fu;
+#endif
+}
+
 // Exact mixed-sign 4-byte dot product using native RDNA2 v_dot4c_i32_i8 / v_dot4_u32_u8.
 template <bool ASIGN, bool BSIGN>
 __device__ __forceinline__ int r2d_sudot4(int a, int b, int c) {

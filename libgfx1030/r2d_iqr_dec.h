@@ -154,7 +154,8 @@ __device__ __forceinline__ float fold_f32(const Ctx& c, uint32_t r, uint32_t kb)
     if constexpr (F::SC == kRowF32) {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         (void)r;
-        return r2d_gptr<float>(c.S + cf_off(f, c.N, (int64_t)c.nkb * 128))[kb];
+        const uint32_t kbu = (uint32_t)__builtin_amdgcn_readfirstlane(kb);
+        return r2d_gptr<float>(c.S + cf_off(f, c.N, (int64_t)c.nkb * 128))[kbu];
     } else {
         return bscale(fold_scale<F>(c, r, kb));
     }
@@ -323,11 +324,13 @@ struct Dec {
                  * 24-bit multiply is the full product mod 2^32 */
                 constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
                 const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
-                const uint32_t A = ab[0], Bc = ab[1];
+                const uint32_t A  = (uint32_t)__builtin_amdgcn_readfirstlane(ab[0]);
+                const uint32_t Bc = (uint32_t)__builtin_amdgcn_readfirstlane(ab[1]);
+                const uint32_t m3f = r2d_mask_3f();
 #pragma unroll
                 for (uint32_t i = 0; i < 64; ++i) {
                     /* the byte sum less the code's bias, in the dot's own accumulator */
-                    const uint32_t h = (__umul24(st[i], A) + Bc) & 0x3F3F3F3Fu;
+                    const uint32_t h = r2d_mad_u24_ss(st[i], A, Bc) & m3f;
                     t[i] = r2d_sudot4<false, false>((int)h, 0x01010101, UNS ? 0 : -126);
                 }
             } else {
@@ -400,14 +403,16 @@ struct Dec {
         static_assert(MAD, "hashes: a computed trellis");
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
-        const uint32_t A = ab[0], Bc = ab[1];
+        const uint32_t A  = (uint32_t)__builtin_amdgcn_readfirstlane(ab[0]);
+        const uint32_t Bc = (uint32_t)__builtin_amdgcn_readfirstlane(ab[1]);
+        const uint32_t m3f = r2d_mask_3f();
         uint32_t cw[4][NW], mw[4][NW];
         columns(r, cw);
         mids(cw, mw);
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q)
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) h[15u - q][e] = (__umul24(state(cw, mw, q, e), A) + Bc) & 0x3F3F3F3Fu;
+            for (uint32_t e = 0; e < 4; ++e) h[15u - q][e] = r2d_mad_u24_ss(state(cw, mw, q, e), A, Bc) & m3f;
     }
 
     /* Zero: the zero of row (rt*16 + q) for block kb is subtracted bytewise after `rows`. */

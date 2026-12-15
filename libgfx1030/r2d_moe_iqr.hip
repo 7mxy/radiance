@@ -158,7 +158,9 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
     const float R2D_IQR_GADDR* cf = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
-    const uint32_t A = ab[0], Bc = ab[1];
+    const uint32_t A  = (uint32_t)__builtin_amdgcn_readfirstlane(ab[0]);
+    const uint32_t Bc = (uint32_t)__builtin_amdgcn_readfirstlane(ab[1]);
+    const uint32_t m3f = r2d_mask_3f();
     float acc[NR][16], fsum[NR];
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
@@ -169,26 +171,37 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     uint32_t nflush = 0;
     typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
     uint32_t xc[NR], xn[NR];
+    float as_cur[NR], as_nxt[NR];
+    float fb_cur = 0.0f, fb_nxt = 0.0f;
+    if (kph < c.nkb) {
+        fb_cur = cf[kph];
 #pragma unroll
-    for (uint32_t m = 0; m < NR; ++m)
-        xc[m] = kph < c.nkb ? *(const uint32_t*)(xrow[m] + kph * kBlock + 4u * lane) : 0u;
+        for (uint32_t m = 0; m < NR; ++m) {
+            xc[m] = *r2d_gptr<uint32_t>(xrow[m] + kph * kBlock + 4u * lane);
+            as_cur[m] = r2d_gptr<float>(uniform(xsr[m]))[kph >> ash];
+        }
+    }
     for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
         if (kb + KW < c.nkb) {
             nxt = D::fetch(c, rt, kb + KW, lane, true);
+            const uint32_t kb_n = (uint32_t)__builtin_amdgcn_readfirstlane(kb + KW);
+            fb_nxt = cf[kb_n];
 #pragma unroll
-            for (uint32_t m = 0; m < NR; ++m)
-                xn[m] = *(const uint32_t*)(xrow[m] + (kb + KW) * kBlock + 4u * lane);
+            for (uint32_t m = 0; m < NR; ++m) {
+                xn[m] = *r2d_gptr<uint32_t>(xrow[m] + kb_n * kBlock + 4u * lane);
+                as_nxt[m] = r2d_gptr<float>(uniform(xsr[m]))[kb_n >> ash];
+            }
         }
         uint32_t xs[NR][4];
         float s[NR];
         int b0[NR];
-        const float fb = cf[kb];
+        const float fb = fb_cur;
 #pragma unroll
         for (uint32_t m = 0; m < NR; ++m) {
 #pragma unroll
             for (uint32_t e = 0; e < 4; ++e)
                 xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
-            s[m] = fb * xsr[m][kb >> ash];
+            s[m] = fb * as_cur[m];
             fsum[m] += s[m];
             b0[m] = kRbBias -
                     r2d_sudot4<true, false>((int)xc[m], 0x7E7E7E7E, 0);
@@ -199,11 +212,15 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q) {
             int d[NR];
+            {
+                const uint32_t h0 = r2d_mad_u24_ss(D::state(cw, mw, q, 0u), A, Bc) & m3f;
 #pragma unroll
-            for (uint32_t m = 0; m < NR; ++m) d[m] = b0[m];
+                for (uint32_t m = 0; m < NR; ++m)
+                    d[m] = r2d_sdot4_3op((int)h0, (int)xs[m][0], b0[m]);
+            }
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) {
-                const uint32_t h = (__umul24(D::state(cw, mw, q, e), A) + Bc) & 0x3F3F3F3Fu;
+            for (uint32_t e = 1; e < 4; ++e) {
+                const uint32_t h = r2d_mad_u24_ss(D::state(cw, mw, q, e), A, Bc) & m3f;
 #pragma unroll
                 for (uint32_t m = 0; m < NR; ++m)
                     d[m] = r2d_sdot4_u7((int)h, (int)xs[m][e], d[m]);
@@ -224,8 +241,12 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
             nflush = 0;
         }
         cur = nxt;
+        fb_cur = fb_nxt;
 #pragma unroll
-        for (uint32_t m = 0; m < NR; ++m) xc[m] = xn[m];
+        for (uint32_t m = 0; m < NR; ++m) {
+            xc[m] = xn[m];
+            as_cur[m] = as_nxt[m];
+        }
     }
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
