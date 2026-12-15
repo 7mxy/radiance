@@ -676,7 +676,7 @@ __global__ void hc_write_inplace_kernel(
     h[m * hrow + (long)c * n + k] = f32_to_bf16(hv + g * yv);
 }
 
-template <int SPS>
+template <int MR, int SPS>
 __device__ __forceinline__ void hcf_down_dec1_kernel_body(
     const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
     float* __restrict__ P, long pslice, int pw, int rows, int HN) {
@@ -689,49 +689,62 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
     const float* wsc0 = (const float*)(wrow0 + HN);
     const float* wsc1 = (const float*)(wrow1 + HN);
 
-    float acc0[16], acc1[16];
+    uint32_t cw0[SPS], cw1[SPS];
+    float cs0[SPS], cs1[SPS];
 #pragma unroll
-    for (int m = 0; m < 16; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+    for (int i = 0; i < SPS; ++i) {
+        const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
+        cw0[i] = *(const uint32_t*)(wrow0 + k);
+        cw1[i] = *(const uint32_t*)(wrow1 + k);
+        cs0[i] = wsc0[sub0 + i] * 256.0f;
+        cs1[i] = wsc1[sub0 + i] * 256.0f;
+    }
+
+    float acc0[MR], acc1[MR];
+#pragma unroll
+    for (int m = 0; m < MR; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
 
 #pragma unroll
     for (int i = 0; i < SPS; ++i) {
         const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
-        const uint32_t cw0 = *(const uint32_t*)(wrow0 + k);
-        const uint32_t cw1 = *(const uint32_t*)(wrow1 + k);
-        const float cs0 = wsc0[sub0 + i] * 256.0f;
-        const float cs1 = wsc1[sub0 + i] * 256.0f;
         uint32_t b00, b01, b10, b11;
-        r2d_hcf::e4m3x4(cw0, b00, b01);
-        r2d_hcf::e4m3x4(cw1, b10, b11);
-        for (int m = 0; m < rows; ++m) {
-            const uint2 a = *(const uint2*)(Nf + (long)m * HN + k);
-            acc0[m] = fmaf(cs0, r2d_hcf::fdot2(a.x, b00, r2d_hcf::fdot2(a.y, b01, 0.0f)), acc0[m]);
-            acc1[m] = fmaf(cs1, r2d_hcf::fdot2(a.x, b10, r2d_hcf::fdot2(a.y, b11, 0.0f)), acc1[m]);
+        r2d_hcf::e4m3x4(cw0[i], b00, b01);
+        r2d_hcf::e4m3x4(cw1[i], b10, b11);
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            if (MR == 1 || m < rows) {
+                const uint2 a = *(const uint2*)(Nf + (long)m * HN + k);
+                acc0[m] = fmaf(cs0[i], r2d_hcf::fdot2(a.x, b00, r2d_hcf::fdot2(a.y, b01, 0.0f)), acc0[m]);
+                acc1[m] = fmaf(cs1[i], r2d_hcf::fdot2(a.x, b10, r2d_hcf::fdot2(a.y, b11, 0.0f)), acc1[m]);
+            }
         }
     }
-    for (int m = 0; m < rows; ++m) {
-        float v0 = acc0[m], v1 = acc1[m];
 #pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            v0 += __shfl_xor(v0, mask);
-            v1 += __shfl_xor(v1, mask);
-        }
-        if (lane == 0) {
-            float* Ps = P + (long)s * pslice;
-            Ps[(long)m * pw + col0] = v0;
-            Ps[(long)m * pw + col1] = v1;
+    for (int m = 0; m < MR; ++m) {
+        if (MR == 1 || m < rows) {
+            float v0 = acc0[m], v1 = acc1[m];
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                v0 += __shfl_xor(v0, mask);
+                v1 += __shfl_xor(v1, mask);
+            }
+            if (lane == 0) {
+                float* Ps = P + (long)s * pslice;
+                Ps[(long)m * pw + col0] = v0;
+                Ps[(long)m * pw + col1] = v1;
+            }
         }
     }
 }
 
 /* hcf_down_dec1_kernel's chained form (r2d_chain.h): the body above, bracketed so every block waits once and adds once. */
-template <int SPS, class CH = R2dUnchained>
+template <int MR, int SPS, class CH = R2dUnchained>
 __global__ __launch_bounds__(256)
 void hcf_down_dec1_kernel(
     const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
     float* __restrict__ P, long pslice, int pw, int rows, int HN) {
     if (CH::on) r2d_chain_wait();
-    hcf_down_dec1_kernel_body<SPS>(Nf, down, dld, P, pslice, pw, rows, HN);
+    hcf_down_dec1_kernel_body<MR, SPS>(Nf, down, dld, P, pslice, pw, rows, HN);
     if (CH::on) r2d_chain_done();
 }
 
@@ -2698,7 +2711,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
         for (int ml = rp * 16 + wave; ml < (rp + RTE) * 16; ml += NW) {
             const int m = m0 + ml;
             if constexpr (FIXED_ROWS > 0) {
-                if (ml >= FIXED_ROWS) break;
+                if (ml >= FIXED_ROWS || m >= rows) break;
             } else {
                 if (m >= rows) break;
             }
@@ -2896,6 +2909,7 @@ extern "C" void r2d_hc_read_pin_prefill(int form) { g_hc_prefill_form = form; }
 
 /* The E4M3 fast path's launcher: 1 when the call is not its shape or alignment (the general path
  * takes it), else the launches' result. */
+
 static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps, float wadd,
                       const uint16_t* injpp = nullptr, long iprow = 0) {
     const RadTensor* h    = r2d_opt(a, HCR_H);
@@ -3110,35 +3124,29 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
      * with `chain`. */
     const bool chain = r2d_geti_or(a, "chain", 0) != 0;
     if (dec1) {
-        if (chain) {
+        auto launch_dec1 = [&](auto ch_tag) {
+            using CH = decltype(ch_tag);
             if (injpp)
-                hcf_normdec_kernel<4, r4dchain, true><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
+                hcf_normdec_kernel<4, CH, true><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
                     (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps,
                     xp, xrow, injpp, iprow);
             else
-                hcf_normdec_kernel<4, r4dchain, false><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
+                hcf_normdec_kernel<4, CH, false><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
                     (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps);
-            if (sps == 5)
-                hcf_down_dec1_kernel<5, r4dchain><<<dim3((unsigned)(lr / 16), (unsigned)S), 256, 0, st>>>(
-                    Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
-            else
-                hcf_down_dec1_kernel<4, r4dchain><<<dim3((unsigned)(lr / 16), (unsigned)S), 256, 0, st>>>(
-                    Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
-        } else {
-            if (injpp)
-                hcf_normdec_kernel<4, R2dUnchained, true><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                    (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps,
-                    xp, xrow, injpp, iprow);
-            else
-                hcf_normdec_kernel<4, R2dUnchained, false><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                    (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps);
-            if (sps == 5)
-                hcf_down_dec1_kernel<5><<<dim3((unsigned)(lr / 16), (unsigned)S), 256, 0, st>>>(
-                    Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
-            else
-                hcf_down_dec1_kernel<4><<<dim3((unsigned)(lr / 16), (unsigned)S), 256, 0, st>>>(
-                    Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
-        }
+#define HCF_DN1(MR_, SPS_) \
+            hcf_down_dec1_kernel<MR_, SPS_, CH><<<dim3((unsigned)(lr / 16), (unsigned)S), 256, 0, st>>>( \
+                Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN)
+#define HCF_DN1_MR(MR_) do { if (sps == 5) HCF_DN1(MR_, 5); else HCF_DN1(MR_, 4); } while (0)
+            if (rows == 1)       HCF_DN1_MR(1);
+            else if (rows <= 2)  HCF_DN1_MR(2);
+            else if (rows <= 4)  HCF_DN1_MR(4);
+            else if (rows <= 8)  HCF_DN1_MR(8);
+            else                 HCF_DN1_MR(16);
+#undef HCF_DN1_MR
+#undef HCF_DN1
+        };
+        if (chain) launch_dec1(r4dchain{});
+        else       launch_dec1(R2dUnchained{});
     } else if (dec2) {
         const dim3 dgrid((unsigned)(lr / 16), (unsigned)S, (unsigned)((rows + 31) / 32));
         if (chain) {
@@ -3206,9 +3214,18 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
 #define HCF_UP_DEC(RT, LR, CH) HCF_UP_DEC_EX(RT, LR, CH, 0, 0)
         if (dec1) {
             if (lr == 320) {
-                if (rows == 4) {
+                if (rows == 1) {
+                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 1, 1);
+                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 1, 1);
+                } else if (rows == 2) {
+                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 2, 1);
+                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 2, 1);
+                } else if (rows <= 4) {
                     if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 4, 1);
                     else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 4, 1);
+                } else if (rows <= 8) {
+                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 8, 1);
+                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 8, 1);
                 } else {
                     if (chain) HCF_UP_DEC(1, 320, r4dchain);
                     else       HCF_UP_DEC(1, 320, R2dUnchained);
