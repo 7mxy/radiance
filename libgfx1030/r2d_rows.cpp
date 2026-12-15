@@ -937,14 +937,6 @@ static const RadConstraint cAttnWinSmallH64G7[] = {
 static const RadConstraint cAttnDenseRopeH64[] = {
     C_EQ("head_dim", 64), C_GE("max_seqlen", 1), C_LE("max_seqlen", 8), C_IN("dtype", "bf16"),
 };
-static const RadConstraint cDs41TokenMap[] = {
-    C_GE("M", 1), C_GE("n_vocab", 1),
-};
-static const RadConstraint cDs41RopeRows[] = {
-    C_GE("M", 1), C_GE("n_head", 1), C_GE("head_dim", 2), C_GE("rot", 2), C_DIV("rot", 2),
-    C_GE("off", 0), C_GE("inverse", 0), C_LE("inverse", 1), C_IN("mode", "gptj neox"),
-    C_IN("dtype", "bf16"),
-};
 /* head_dim 256 without GQA, sequences past the small kernel's. */
 static const RadConstraint cAttnDenseH256G1[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 1), C_GE("max_seqlen", 33), C_IN("dtype", "bf16"),
@@ -1203,7 +1195,7 @@ static const RadConstraint cFp8F32Scale[] = {
     C_DIV("K", 128), C_EQ("group", 128), C_IN("dtype", "fp8a8f32")
 };
 static const RadConstraint cGemmNtF32[] = { C_GE("M", 1),         C_LE("M", 65535),
-                                            C_GE("N", 1),         C_LE("N", 512),
+                                            C_GE("N", 1),         C_LE("N", 65536),
                                             C_GE("K", 1),         C_LE("K", 16384),
                                             C_IN("dtype", "bf16") };
 static const RadConstraint cDsaScore[] = {
@@ -2186,6 +2178,39 @@ static const RadConstraint cQuantCols[] = { C_DIV("n", 8), C_IN("dtype", "bf16")
 static const RadConstraint cNemotronAttn64[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",64), C_EQ("causal",0) };
 static const RadConstraint cNemotronAttn128[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",128), C_EQ("causal",0) };
 
+static const RadConstraint cArMhcPcn4[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+};
+/* Three ranks: the exact wire only. */
+static const RadConstraint cArMhcPcn3[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
+    C_EQ("wire", 0),
+};
+static const RadConstraint cArMhcPcn4Ti8[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+    C_EQ("wire", 6), C_DIV("n", 32), C_GE("n", 128),
+};
+static const RadConstraint cArMhcPost3Exact[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
+    C_EQ("wire", 0),
+};
+static const RadConstraint cArMhcPost4Exact[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
+    C_EQ("wire", 0),
+};
+
+#define R2D_DS41_SPECS
+#include "r2d_ds41_elem.inc"
+#include "r2d_ds41_sparse.inc"
+#include "r2d_ds41_ggml.inc"
+#include "r2d_ds41_walk.inc"
+#undef R2D_DS41_SPECS
+
 static const RadKernelInfo kKernels[] = {
 { "embed_attn_h64_bf16", "embed_attn", "attn", "Three-pass BF16 eager whole-segment attention", "head_dim 64, pitched active rows", "bf16",
   RAD_DOMAIN_DEVICE, 50, ROW(cNemotronAttn64), NOTUNE,
@@ -2518,7 +2543,7 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r2d_rad_mla_project, nullptr, nullptr, nullptr,
   r2d_shape_mla_project },
 { "gemm_nt_f32_bf16", "gemm_nt_f32", "gemm", "F32 routing and index gate projection",
-  "N<=512, K<=16384; pitched rows", "bf16 input, f32 weights and output",
+  "N<=65536, K<=16384; pitched rows", "bf16 input, f32 weights and output",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cGemmNtF32), NOTUNE,
   nullptr, nullptr, r2d_rad_gemm_nt_f32, nullptr, nullptr, nullptr,
   r2d_shape_gemm_nt_f32 },
@@ -4672,24 +4697,6 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_attn_window_small_h64_gqa7_bf16, nullptr, nullptr, nullptr,
   r2d_shape_attn_paged },
 
-{ "token_map_i32", "token_map", "embed",
-  "ids through an id table, -1 outside [0, n_vocab)",
-  "any M; one thread an id",
-  "i32 ids, table and mapped",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cDs41TokenMap), NOTUNE,
-  nullptr, nullptr, r2d_rad_token_map, nullptr, nullptr, nullptr,
-  r2d_shape_token_map },
-
-{ "ds41_rope_rows_bf16", "ds41_rope_rows", "attn",
-  "rotary from a rope_table plane over columns [off, off+rot) of each head, in place",
-  "any M, heads and head_dim, gptj or neox, inverse 0/1; one thread a pair",
-  "bf16 x, f32 cos_sin, i32 positions",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cDs41RopeRows), NOTUNE,
-  nullptr, nullptr, r2d_rad_ds41_rope_rows, nullptr, nullptr, nullptr,
-  r2d_shape_rope_rows },
-
 { "attn_dense_h80_bf16", "attn_dense", "attn",
   "dense varlen attention over cu_seqlens: bidirectional with an optional two-sided window or "
   "blocks, or causal with an optional window behind",
@@ -6483,6 +6490,69 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_ar_gather_hc_write_scratch, nullptr, nullptr,
   r2d_shape_ar_gather_hc_write, nullptr, r2d_fuse_ar_gather_hc_write },
 
+{ "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm", "norm",
+  "four-rank P2P all-reduce of x fused with mhc_post -> mhc_collapse -> rmsnorm",
+  "exactly 4 ranks, all peer-accessible; exact wire or host mailbox; M 1..32, n divisible by 16 "
+  "(up to 16384), hc 2..8; cudagraph-safe",
+  "bf16 all-reduce in fp32 ascending rank order, exact mhc_post + mhc_collapse + rmsnorm",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArMhcPcn4), ROW(tArQ84), nullptr,
+  r2d_rad_ar_mhc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_mhc_post_collapse_rmsnorm,
+  nullptr, nullptr, nullptr,
+  r2d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, r2d_fuse_ar_mhc_post_collapse_rmsnorm },
+
+{ "ar_mhc_post_collapse_rmsnorm_3rank", "ar_mhc_post_collapse_rmsnorm", "norm",
+  "three-rank P2P all-reduce of x fused with mhc_post -> mhc_collapse -> rmsnorm",
+  "exactly 3 ranks, all peer-accessible; exact wire or host mailbox; M 1..32, n divisible by 16 "
+  "(up to 16384), hc 2..8; cudagraph-safe",
+  "bf16 all-reduce in fp32 ascending rank order, exact mhc_post + mhc_collapse + rmsnorm",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArMhcPcn3), ROW(tArQ84), nullptr,
+  r2d_rad_ar_mhc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_mhc_post_collapse_rmsnorm,
+  nullptr, nullptr, nullptr,
+  r2d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, r2d_fuse_ar_mhc_post_collapse_rmsnorm },
+
+{ "ar_mhc_post_collapse_rmsnorm_4rank_ti8", "ar_mhc_post_collapse_rmsnorm", "norm",
+  "four-rank P2P ti8 two-shot all-reduce of x fused with mhc_post -> mhc_collapse -> rmsnorm",
+  "exactly 4 ranks, all peer-accessible; wire 6 (ti8); M 1..32, n >= 128 divisible by 32 "
+  "(up to 16384), hc 2..8; cudagraph-safe",
+  "ti8 compressed two-shot all-reduce, exact mhc_post + mhc_collapse + rmsnorm",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY + 1,
+  ROW(cArMhcPcn4Ti8), ROW(tArQ84), nullptr,
+  r2d_rad_ar_mhc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_mhc_post_collapse_rmsnorm,
+  nullptr, nullptr, nullptr,
+  r2d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr },
+
+{ "ar_mhc_post_3rank", "ar_mhc_post", "norm",
+  "three-rank P2P exact all-reduce of x fused with mhc_post",
+  "exactly 3 ranks, all peer-accessible; exact wire or host mailbox; M 1..32, n divisible by 16 "
+  "(up to 16384), hc 2..8; cudagraph-safe",
+  "bf16 all-reduce in fp32 ascending rank order, mhc_post out = comb h + post x",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArMhcPost3Exact), ROW(tArQ84), nullptr,
+  r2d_rad_ar_mhc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_mhc_post_3rank,
+  nullptr, nullptr, nullptr, r2d_shape_mhc_post },
+
+{ "ar_mhc_post_4rank", "ar_mhc_post", "norm",
+  "four-rank P2P exact all-reduce of x fused with mhc_post",
+  "exactly 4 ranks, all peer-accessible; exact wire or host mailbox; M 1..32, n divisible by 16 "
+  "(up to 16384), hc 2..8; cudagraph-safe",
+  "bf16 all-reduce in fp32 ascending rank order, mhc_post out = comb h + post x",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArMhcPost4Exact), ROW(tArQ84), nullptr,
+  r2d_rad_ar_mhc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_mhc_post_4rank,
+  nullptr, nullptr, nullptr, r2d_shape_mhc_post },
+
+{ "ar_mhc_post_4rank_ti8", "ar_mhc_post", "norm",
+  "four-rank P2P ti8 two-shot all-reduce of x fused with mhc_post",
+  "exactly 4 ranks, all peer-accessible; wire 6 (ti8); M 1..32, n >= 128 divisible by 32 "
+  "(up to 16384), hc 2..8; cudagraph-safe",
+  "ti8 compressed two-shot all-reduce, mhc_post out = comb h + post x",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArMhcPcn4Ti8), ROW(tArQ84), nullptr,
+  r2d_rad_ar_mhc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_mhc_post_4rank,
+  nullptr, nullptr, nullptr, r2d_shape_mhc_post },
+
 { "qk_norm_rope_gate", "qk_norm_rope_gate", "attn",
   "the gated-attention QKV preamble in one pass: split [q|gate] per head, QK RMS norm over the "
   "head, partial NeoX RoPE and the gate copy",
@@ -6899,6 +6969,13 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
   ROW(cConv3d), NOTUNE,
   nullptr, nullptr, r2d_rad_conv3d_ndhwc, nullptr, r2d_rad_layout_conv3d_tap,
   r2d_rad_relayout_conv3d_tap, nullptr, r2d_rad_unrelayout_conv3d_tap },
+
+#define R2D_DS41_ROWS
+#include "r2d_ds41_elem.inc"
+#include "r2d_ds41_sparse.inc"
+#include "r2d_ds41_ggml.inc"
+#include "r2d_ds41_walk.inc"
+#undef R2D_DS41_ROWS
 };
 
 /* ================================================================================== the exports */
@@ -6997,9 +7074,10 @@ struct HostTwin {
 };
 
 RadInitFn host_init_for(RadInitFn f) {
-    if (f == r2d_rad_ar_init)         return r2d_rad_ar_host_init;
-    if (f == r2d_rad_ar_ln_init)      return r2d_rad_ar_ln_host_init;
-    if (f == r2d_rad_ar_hc_wide_init) return r2d_rad_ar_hc_wide_host_init;
+    if (f == r2d_rad_ar_init)          return r2d_rad_ar_host_init;
+    if (f == r2d_rad_ar_ln_init)       return r2d_rad_ar_ln_host_init;
+    if (f == r2d_rad_ar_hc_wide_init)  return r2d_rad_ar_hc_wide_host_init;
+    if (f == r2d_rad_ar_mhc_wide_init) return r2d_rad_ar_mhc_wide_host_init;
     return nullptr;
 }
 
@@ -7170,6 +7248,9 @@ extern "C" int rad_kernel_chain(int i) {
          * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */
         "ar_hc_write", "ar_gather_hc_write",
         "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
+        "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
+        "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
+        "ar_mhc_post_collapse_rmsnorm_3rank",
         /* the routed GEMM's other formats at decode heights (r2d_moe.hip's decode band, the
          * sorted operand's down kernel among them) */
         "moe_gemm_w4a8", "moe_gemm_w4a8_mod4",
@@ -7246,9 +7327,34 @@ extern "C" int rad_kernel_chain(int i) {
                                                 "had_quant_act_i8g", "moe_gather_bf16" };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
-    static const char* const kChainedHostTwins[] = { "ar_hc_write_host", "ar_gather_hc_write_host" };
+    static const char* const kChainedHostTwins[] = {
+        "ar_mhc_post_3rank_host", "ar_hc_write_host", "ar_gather_hc_write_host",
+    };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
+    /* DeepSeek V4.1's decode pass, behind its opt-in (RADIANCE_DS41_CHAIN=1, deepseek41.cpp). */
+    static const bool ds41 = [] {
+        const char* s = std::getenv("RADIANCE_DS41_CHAIN");
+        return s && !std::strcmp(s, "1");
+    }();
+    static const char* const kChainedDs41[] = {
+        "gemm_nt_ggml_qk256_gemv", "gemm_nt_ggml_qk32_gemv", "logits_gemm_ggml_qk256_gemv",
+        "logits_gemm_ggml_qk32_gemv", "embed_lookup_ggml_qk256", "embed_lookup_ggml_qk32",
+        "moe_gemm_ggml_qk256_gemv", "moe_gemm_ggml_qk32_gemv",
+        "moe_scatter_i32", "moe_scatter_inv_i32",
+        "stream_gate_add_bf16", "quant_roundtrip_fp8_bf16",
+        "quant_roundtrip_fp4_bf16", "mhc_mix_bf16", "mhc_collapse_bf16", "softmax_pool_bf16",
+        "entry_store_bf16", "router_scored_topk_f32", "router_scored_topk_vl_f32",
+        "embed_lookup_planes_bf16", "rmsnorm_rope_roundtrip_fp8_bf16",
+        "rmsnorm_rope_roundtrip_fp4_bf16", "rope_rows_roundtrip_fp8_bf16",
+        "rope_rows_roundtrip_fp4_bf16", "mhc_collapse_rmsnorm_bf16",
+        "mhc_post_collapse_rmsnorm_bf16",
+        "ds41_attn_sparse_sink_d512_bf16", "ds41_index_score_d128_bf16", "ds41_index_candidates",
+        "ds41_index_topk",
+    };
+    if (ds41)
+        for (const char* p : kChainedDs41)
+            if (std::strcmp(k->name, p) == 0) return 2;
     return 0;
 }
 
@@ -7260,7 +7366,8 @@ extern "C" int rad_kernel_collective(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k || !k->init) return 0;
     const bool coll = host_init_for(k->init) != nullptr || k->init == r2d_rad_ar_host_init ||
-                      k->init == r2d_rad_ar_ln_host_init || k->init == r2d_rad_ar_hc_wide_host_init;
+                      k->init == r2d_rad_ar_ln_host_init || k->init == r2d_rad_ar_hc_wide_host_init ||
+                      k->init == r2d_rad_ar_mhc_wide_host_init;
     if (!coll) return 0;
     /* The rows that end the engine's link hold themselves, through `link_gate`, as soon as the
      * peers' pushes have landed over P2P (RAD_LINK_ENDED); through the host mailbox they leave it
@@ -7279,6 +7386,7 @@ extern "C" int rad_kernel_collective(int i) {
         r2d_rad_ar_twoshot_4rank_ti8, r2d_rad_ar_gather_4rank,
         r2d_rad_ar_hc_write_4rank, r2d_rad_ar_gather_hc_write_4rank,
         r2d_rad_ar_rmsnorm_quant_i8_4rank,
+        r2d_rad_ar_mhc_post_collapse_rmsnorm, r2d_rad_ar_mhc_post_4rank,
     };
     for (RadLaunchFn f : kReleasing)
         if (k->launch == f) return 2;

@@ -451,6 +451,84 @@ TEST(ds41_sizing_declares_with_the_drafter_keep_its_query_planes) {
     }
 }
 
+/* DSpark stages whose routed experts are OCP MXFP4 (as in DeepSeek-V4.1-Flash-1017) declare and
+ * issue `quant_act_fp8` on `dspark_ffn_normed`, `moe_gemm_q` (`dtype = "mxfp4a8"`), and
+ * `swiglu_clamped_quant_fp8` on `dspark_expert_ff`, while leaving the shared arm as plain `gemm_nt`
+ * + `swiglu_clamped` (no unused `shared_ff.q/s`). All four MXFP4 scratch buffers use the `dspark_`
+ * prefix and keep `Q`-sized shapes under `shape_probe`. */
+TEST(ds41_dspark_mxfp4_experts_declare_and_shape_probe) {
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const auto dspark_mxfp4_encs = [&](RadBuilder& b) {
+        ds41_encs(b);
+        b.encs.insert(b.encs.begin(), { "blk.3.ffn_down_exps", mx });
+        b.encs.insert(b.encs.begin(), { "blk.3.ffn_gate_up_exps", mx });
+    };
+    for (int world : { 1, 3 }) {
+        Ds41Meta dm(2, false, true);
+        const int rank = 0;
+        RadBuildCtx c = ds41_ctx(RAD_BF16, rank, world);
+        c.max_tok = 2048;
+        c.max_seqs = 8;
+        c.max_spec = 3;
+        RadBuilder full;
+        full.kv_block = 2;
+        dspark_mxfp4_encs(full);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&full, &dm.meta, &c); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        const deepseek41::Model* real = deepseek41::models[rank].get();
+        REQUIRE(real != nullptr);
+        REQUIRE(real->dsp.on);
+        REQUIRE_EQ(real->dsp.st.size(), (size_t)1);
+        CHECK(real->dsp.st[0].norm_fq != 0);
+
+        /* Declared ops: quant_act_fp8 (for d.act.x), 2x moe_gemm_q mxfp4a8, swiglu_clamped_quant_fp8,
+         * and the plain shared arm (no shared_ff.q/s). */
+        int n_qact = 0, n_mx = 0, n_swq = 0;
+        for (const auto& o : full.ops) {
+            if (o.op == "quant_act_fp8" && !o.writes.empty() && o.writes[0] == real->dsp.act.q)
+                ++n_qact;
+            else if (o.op == "moe_gemm_q" && pstr(&o, "dtype") == "mxfp4a8")
+                ++n_mx;
+            else if (o.op == "swiglu_clamped_quant_fp8" && !o.writes.empty() &&
+                     o.writes[0] == real->dsp.mw.eff.q)
+                ++n_swq;
+        }
+        CHECK_EQ(n_qact, 1);
+        CHECK_EQ(n_mx, 2);
+        CHECK_EQ(n_swq, 1);
+        CHECK(find_b(full, "dspark_ffn_normed.q") != nullptr);
+        CHECK(find_b(full, "dspark_ffn_normed.s") != nullptr);
+        CHECK(find_b(full, "dspark_expert_ff.q") != nullptr);
+        CHECK(find_b(full, "dspark_expert_ff.s") != nullptr);
+        CHECK(find_b(full, "dspark_shared_ff.q") == nullptr);
+        CHECK(find_b(full, "dspark_shared_ff.s") == nullptr);
+
+        /* Sizing declare keeps identical ops and Q-sized DSpark buffers. */
+        RadBuildCtx q = c;
+        q.max_tok = 256;
+        q.shape_probe = 1;
+        RadBuilder small;
+        small.kv_block = 2;
+        dspark_mxfp4_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &q), RAD_OK);
+        CHECK_EQ(ops_differing(full, small, 256), 0);
+        REQUIRE_EQ(small.bufs.size(), full.bufs.size());
+
+        /* Step execution: verify + context + query pass complete with norm_fq, mxfp4a8, swiglu_clamped_quant_fp8. */
+        auto ver = kit(full, { 4, 4 }, {});
+        auto ctxp = context_pass(full, *ver);
+        auto qry = query_pass(full, 2, 3, 3);
+        auto passes = run_passes(full, deepseek41::step, { ver.get(), ctxp.get(), qry.get() }, rank, world);
+        CHECK(steps_ok(passes));
+        const auto qops = issued_ops(full, *passes[2]);
+        CHECK_EQ(count_issued(qops, "quant_act_fp8"), 1);
+        CHECK_EQ(count_issued(qops, "moe_gemm_q"), 2);
+        CHECK_EQ(count_issued(qops, "swiglu_clamped_quant_fp8"), 1);
+    }
+}
+
 RAD_TEST_MAIN()
 
 /* ==================================================================== opt-in decode switches */

@@ -26,6 +26,7 @@
 #include "r2d_gdn_wmma.h"
 #include "r2d_bf16_gemm_rows.h"
 #include <hip/hip_bf16.h>
+#include <climits>
 #include <cstdint>
 
 #define BT_BK 32                // K per staged tile: two 16-K units (matches K % 64)
@@ -51,7 +52,7 @@ template <bool SPLIT>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void r2d_gemm_bf16_pf_64x128_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int spk) {
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int spk, int LDA, int LDC) {
   __shared__ __attribute__((aligned(16))) unsigned int sA[2][16][64];
   __shared__ __attribute__((aligned(16))) unsigned int sW[2][16][128];
 
@@ -67,7 +68,7 @@ void r2d_gemm_bf16_pf_64x128_kernel(
 
   const int ar = tid >> 2, ak = tid & 3;
   const int agr = m0 + ar < M ? m0 + ar : M - 1;
-  const unsigned short* ap = A + (size_t)agr * K + ak * 8;
+  const unsigned short* ap = A + (size_t)agr * LDA + ak * 8;
   const int acol = ar ^ (ak << 3);
 
   const int wr0 = tid >> 2, wr1 = wr0 + 64, wk = tid & 3;
@@ -176,10 +177,10 @@ void r2d_gemm_bf16_pf_64x128_kernel(
   const int mbase = m0 + wm * 32 + lm * 4;
   const int ncol0 = n0 + w_col0;
   const int ncol1 = n0 + w_col1;
-  if (m0 + wm * 32 + 32 <= M && n0 + 128 <= N && (((uintptr_t)C & 7u) == 0u) && ((N & 3) == 0)) {
+  if (m0 + wm * 32 + 32 <= M && n0 + 128 <= N && (((uintptr_t)C & 7u) == 0u) && ((LDC & 3) == 0)) {
 #pragma unroll
     for (int im = 0; im < 4; ++im) {
-      __hip_bfloat16* rp = C + (size_t)(mbase + im) * N;
+      __hip_bfloat16* rp = C + (size_t)(mbase + im) * LDC;
       float v[8];
 #pragma unroll
       for (int in = 0; in < 8; ++in) {
@@ -196,7 +197,7 @@ void r2d_gemm_bf16_pf_64x128_kernel(
     for (int im = 0; im < 4; ++im) {
       const int m = mbase + im;
       if (m < M) {
-        __hip_bfloat16* rp = C + (size_t)m * N;
+        __hip_bfloat16* rp = C + (size_t)m * LDC;
 #pragma unroll
         for (int in = 0; in < 4; ++in) {
           float v0 = 0.f, v1 = 0.f;
@@ -216,7 +217,7 @@ template <bool SPLIT>
 __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void r2d_gemm_bf16_pf_64x64_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int spk) {
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int spk, int LDA, int LDC) {
   __shared__ __attribute__((aligned(16))) unsigned int sA[2][16][64];
   __shared__ __attribute__((aligned(16))) unsigned int sW[2][16][64];
 
@@ -235,8 +236,8 @@ void r2d_gemm_bf16_pf_64x64_kernel(
   const int agr1 = m0 + r1 < M ? m0 + r1 : M - 1;
   const int wgr0 = n0 + r0 < N ? n0 + r0 : N - 1;
   const int wgr1 = n0 + r1 < N ? n0 + r1 : N - 1;
-  const unsigned short* ap0 = A + (size_t)agr0 * K + kg_ld * 8;
-  const unsigned short* ap1 = A + (size_t)agr1 * K + kg_ld * 8;
+  const unsigned short* ap0 = A + (size_t)agr0 * LDA + kg_ld * 8;
+  const unsigned short* ap1 = A + (size_t)agr1 * LDA + kg_ld * 8;
   const unsigned short* wp0 = W + (size_t)wgr0 * K + kg_ld * 8;
   const unsigned short* wp1 = W + (size_t)wgr1 * K + kg_ld * 8;
   const int col0 = r0 ^ (kg_ld << 3), col1 = r1 ^ (kg_ld << 3);
@@ -345,10 +346,10 @@ void r2d_gemm_bf16_pf_64x64_kernel(
   const int mbase = m0 + a_col0;
   const int ncol0 = n0 + w_col0;
   const int ncol1 = n0 + w_col1;
-  if (m0 + wm * 32 + 32 <= M && n0 + 64 <= N && (((uintptr_t)C & 7u) == 0u) && ((N & 3) == 0)) {
+  if (m0 + wm * 32 + 32 <= M && n0 + 64 <= N && (((uintptr_t)C & 7u) == 0u) && ((LDC & 3) == 0)) {
 #pragma unroll
     for (int im = 0; im < 4; ++im) {
-      __hip_bfloat16* rp = C + (size_t)(mbase + im) * N;
+      __hip_bfloat16* rp = C + (size_t)(mbase + im) * LDC;
       float v[8];
 #pragma unroll
       for (int in = 0; in < 8; ++in) {
@@ -365,7 +366,7 @@ void r2d_gemm_bf16_pf_64x64_kernel(
     for (int im = 0; im < 4; ++im) {
       const int m = mbase + im;
       if (m < M) {
-        __hip_bfloat16* rp = C + (size_t)m * N;
+        __hip_bfloat16* rp = C + (size_t)m * LDC;
 #pragma unroll
         for (int in = 0; in < 4; ++in) {
           float v0 = 0.f, v1 = 0.f;
@@ -388,16 +389,18 @@ int r2d_gemm_bf16_nt_tiled_arm(int M, int N) {
 }
 
 // `tile`: 1 = 64 x 128, 2 = 64 x 64 (M x N).
-int r2d_gemm_bf16_nt_tiled(long a, long w, long c, int M, int K, int N, int SK, int tile,
-                           long stream) {
+static int gemm_bf16_tiled_launch(long a, long w, long c, int M, int K, int N, int SK, int tile,
+                                  long stream, int lda, int ldc) {
   if (M < 1 || N < 1 || K < BT_BK_MIN || K % BT_BK_MIN) return -1;
   if (SK < 1 || K % (SK * 16)) return -1;
   if (tile != 1 && tile != 2) return -1;
+  if (!lda) lda = K;
+  if (!ldc) ldc = N;
   // 32-bit element offsets: W whole, and A from each launch's base (a chunk of rows).
   if ((long long)N * K >= (1ll << 32)) return -1;
   const int spk = K / SK / 16;
   const int bm = 64, bn = tile == 1 ? 128 : 64;
-  const int chunk = r2d_bf16_gemm_chunk_rows(M, N, K, bm, bn);
+  const int chunk = r2d_bf16_gemm_chunk_rows_lda(M, N, K, lda, bm, bn);
   if (!chunk) return -1;
   dim3 block(tile == 1 ? 256 : 128);
   auto Wp = (const unsigned short*)w;
@@ -406,14 +409,14 @@ int r2d_gemm_bf16_nt_tiled(long a, long w, long c, int M, int K, int N, int SK, 
   for (int64_t m0 = 0; m0 < M; m0 += chunk) {
     const int mm = (int)std::min<int64_t>(chunk, M - m0);
     dim3 grid((N + bn - 1) / bn, (mm + bm - 1) / bm);
-    auto Ap = (const unsigned short*)a + m0 * K;
-    auto Cp = (__hip_bfloat16*)c + m0 * N;
+    auto Ap = (const unsigned short*)a + m0 * (int64_t)lda;
+    auto Cp = (__hip_bfloat16*)c + m0 * (int64_t)ldc;
     if (tile == 1) {
-      if (split) hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x128_kernel<true>),  grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk);
-      else       hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x128_kernel<false>), grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk);
+      if (split) hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x128_kernel<true>),  grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk, lda, ldc);
+      else       hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x128_kernel<false>), grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk, lda, ldc);
     } else {
-      if (split) hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x64_kernel<true>),   grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk);
-      else       hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x64_kernel<false>),  grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk);
+      if (split) hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x64_kernel<true>),   grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk, lda, ldc);
+      else       hipLaunchKernelGGL((r2d_gemm_bf16_pf_64x64_kernel<false>),  grid, block, 0, st, Ap, Wp, Cp, mm, K, N, spk, lda, ldc);
     }
     const hipError_t e = hipGetLastError();
     if (e != hipSuccess) return (int)e;
@@ -421,19 +424,26 @@ int r2d_gemm_bf16_nt_tiled(long a, long w, long c, int M, int K, int N, int SK, 
   return 0;
 }
 
+int r2d_gemm_bf16_nt_tiled(long a, long w, long c, int M, int K, int N, int SK, int tile,
+                           long stream) {
+  return gemm_bf16_tiled_launch(a, w, c, M, K, N, SK, tile, stream, 0, 0);
+}
+
 // ============================================================== the plugin ABI entry point
 extern "C" int r2d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
   GemmOps g;
-  int rc = gemm_ops(a, &g, 0);
+  int rc = gemm_ops(a, &g, 0, 0, /*pitched=*/1);
   if (rc != RAD_OK) return rc;
-  if (!r2d_bf16_gemm_chunk_rows(g.M, g.N, g.K, 64, 64)) return R2D_NO(RAD_E_SHAPE);
+  if (g.lda % 8 || g.lda > INT_MAX || g.ldc > INT_MAX) return R2D_NO(RAD_E_STRIDE);
+  if (!r2d_bf16_gemm_chunk_rows_lda(g.M, g.N, g.K, g.lda, 64, 64)) return R2D_NO(RAD_E_SHAPE);
   // The skinny row's split rule with the same arguments keeps the two rows' outputs identical.
   Cfg c;
   rc = cfg_for(a, g.K, g.M, 16, BR_FLAT, &c, (g.N + 15) / 16);
   if (rc != RAD_OK) return rc;
   int tile = (int)r2d_geti_or(a, "tile", 0);
   if (tile == 0) tile = r2d_gemm_bf16_nt_tiled_arm((int)g.M, (int)g.N);
-  const int e = r2d_gemm_bf16_nt_tiled(r2d_addr(g.a), r2d_addr(g.b), r2d_addr(g.y), (int)g.M,
-                                       (int)g.K, (int)g.N, c.sk, tile, (long)(uintptr_t)s);
+  const int e = gemm_bf16_tiled_launch(r2d_addr(g.a), r2d_addr(g.b), r2d_addr(g.y), (int)g.M,
+                                       (int)g.K, (int)g.N, c.sk, tile, (long)(uintptr_t)s,
+                                       (int)g.lda, (int)g.ldc);
   return e == 0 ? RAD_OK : R2D_NO(e < 0 ? RAD_E_SHAPE : RAD_E_DEVICE);
 }

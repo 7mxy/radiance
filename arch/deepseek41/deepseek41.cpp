@@ -329,7 +329,7 @@ struct Layer {
     /* The same form for pcn_f at three ranks, opted in: the attention's all-reduce with it. */
     rad_op ar_pcn_f = 0;
     rad_weight ffn_norm = 0;
-    rad_op mix_f = 0, col_f = 0, norm_f = 0, post_f = 0;
+    rad_op mix_f = 0, col_f = 0, norm_f = 0, norm_fq = 0, post_f = 0;
     MoeQ moe{};
     /* A DSpark target layer: the hc mean of its input streams (after its Engram) into column slice
      * `tap_col` of the drafter's source rows. */
@@ -1638,8 +1638,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
  * blk.{n_layer}.. ) beside DeepSeek-V4.1-Flash-1017's `dspark.*` keys; the published UD GGUFs carry the
  * keys but no stages, and get no drafter. The official checkpoint's own stages (mtp.*, fp8 / MXFP4) reach a
  * GGUF trunk as one more split shard in these names, re-spelled value for value (BF16 linears, Q8_0
- * experts) by an external tool, so they arrive here as any GGUF weight does. Stages still stored as
- * MXFP4 or block fp8 are refused by name when the drafter is declared (lw(), MoeQ::probe), with
+ * experts) by an external tool, so they arrive here as any GGUF weight does. MXFP4 routed experts in
+ * DSpark stages are served directly via `moe_gemm_q` (`mxfp4a8`); stages with block fp8 experts or
+ * quantised dense linears are refused when declared (lw(), MoeQ::probe), with
  * `num-speculative-tokens: 0` as the way to serve the model without them. */
 static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     auto& d = m.dsp;
@@ -1839,7 +1840,22 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
+    s.cfg.allow_mxfp4 = 1;
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
+    if (s.cfg.expert_mx) {
+        if (!d.act.q) {
+            d.act.q = decl_b(b, nm.f("dspark_ffn_normed.q"), RAD_F8E4M3, { Q, D });
+            d.act.s = decl_b(b, nm.f("dspark_ffn_normed.s"), RAD_F32, { Q, scale_groups(D) });
+            d.mw.h = d.act;
+            d.mw.eff.q = decl_b(b, nm.f("dspark_expert_ff.q"), RAD_F8E4M3, { Q * d.top_k, c.n_ff });
+            d.mw.eff.s = decl_b(b, nm.f("dspark_expert_ff.s"), RAD_F32, { Q * d.top_k, scale_groups(c.n_ff) });
+            if (!d.act.q || !d.act.s || !d.mw.eff.q || !d.mw.eff.s) return RAD_E_INVAL;
+        }
+        L.norm_fq = decl_quant_act_ex(b, "quant_act_fp8", Q, D, RAD_SCALE_GROUP, "bf16", false, d.act.x, d.act.q,
+                                      d.act.s);
+        if (!L.norm_fq) return RAD_E_INVAL;
+        s.cfg.swiglu_quant = 1;
+    }
     DS_TRY(L.moe.declare(b, nm, g, l, d.mw, s, false, false));
     L.post_f = op(b, "mhc_post", hcp, {}, { d.act.x, d.h1, d.post, d.comb }, { d.h0 });
     return L.mix_a && L.col_a && L.post_a && L.mix_f && L.col_f && L.norm_f && L.post_f ? RAD_OK : RAD_E_INVAL;
@@ -2480,6 +2496,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                     brows(d.pre_f, T), brows(d.post, T), brows(d.comb, T));
         RAD_ISSUE_N(x, L.col_f, T, brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T));
         RAD_ISSUE_N(x, L.norm_f, T, brows(d.x, T), RAD_W(L.ffn_norm), brows(d.act.x, T));
+        if (L.norm_fq) RAD_ISSUE_N(x, L.norm_fq, T, brows(d.act.x, T), brows(d.act.q, T), brows(d.act.s, T));
         L.moe.step(x, batch);
         RAD_ISSUE_N(x, L.post_f, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T), brows(d.comb, T),
                     brows(d.h0, T));

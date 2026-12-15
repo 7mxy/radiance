@@ -461,9 +461,14 @@ void Planner::build_units(const Program& prog, Plan* p) {
               (in_.file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
                weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
             mu.file_direct = false;
-        /* The drafter's own weights (the "mtp." namespace) run on every draft pass of every
-         * decode step; the expert fill pins them in the host pool ahead of everything ranked. */
-        if (wi.name.rfind("mtp.", 0) == 0) mu.draft_head = true;
+        /* The drafter's own weights (the "mtp." namespace, or layers at meta.n_layers and above
+         * when the program declares a drafter) run on every draft pass of every decode step;
+         * rank_units places them in VRAM ahead of trunk experts unless --draft-expert-placement host
+         * preplaced them in the host pool. */
+        if (wi.name.rfind("mtp.", 0) == 0 ||
+            (prog.drafter.kind != RAD_DRAFT_NONE && prog.meta.n_layers > 0 &&
+             mu.layer >= (int32_t)prog.meta.n_layers))
+            mu.draft_head = true;
         if (wi.first_use_op >= 0 && (mu.first_use_op < 0 || wi.first_use_op < mu.first_use_op))
             mu.first_use_op = wi.first_use_op;
         if (wi.last_use_op > mu.last_use_op) mu.last_use_op = wi.last_use_op;
