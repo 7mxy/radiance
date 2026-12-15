@@ -106,7 +106,11 @@ std::string libr4d() {
 std::string libgfx1030() {
     const std::string so = home() + "/kernels/libgfx1030.so";
     if (access(so.c_str(), R_OK) == 0) return so;
+#ifdef RAD_TEST_HAS_LIBGFX1030
+    radtest::artifact_missing(__FILE__, __LINE__, so);
+#else
     radtest::skip("no %s (this build targets no RDNA2 card)", so.c_str());
+#endif
     return "";
 }
 
@@ -1709,8 +1713,58 @@ TEST(registry_share_preserves_multi_device_code_filter) {
 TEST(libgfx1030_resolves_tp8_all_reduce_gather_and_gqa3_bs4) {
     const std::string so = libgfx1030();
     if (so.empty()) return;
+
+    struct EnvGuard {
+        const char* name;
+        bool had = false;
+        std::string saved;
+        explicit EnvGuard(const char* n) : name(n) {
+            if (const char* v = std::getenv(name)) {
+                had = true;
+                saved = v;
+            }
+        }
+        void set(const std::string& val) const { ::setenv(name, val.c_str(), 1); }
+        ~EnvGuard() {
+            if (had) ::setenv(name, saved.c_str(), 1);
+            else ::unsetenv(name);
+        }
+        EnvGuard(const EnvGuard&) = delete;
+        EnvGuard& operator=(const EnvGuard&) = delete;
+    } kfd_env("RAD_R2D_KFD_NODES");
+
+    TempDir kfd("r2d_kfd", false, true);
+    REQUIRE(kfd.ok());
+    auto write_kfd_node = [&](const char* node, const char* gfx) -> bool {
+        const std::string dir = kfd / node;
+        if (::mkdir(dir.c_str(), 0700) != 0) return false;
+        FILE* f = std::fopen((dir + "/properties").c_str(), "w");
+        if (!f) return false;
+        const int wrote = std::fprintf(f, "cpu_cores_count 0\ngfx_target_version %s\n", gfx);
+        const int closed = std::fclose(f);
+        return wrote > 0 && closed == 0;
+    };
+
+    /* Cardless and non-RDNA2 machines must decline cleanly without registering rows. */
+    kfd_env.set(kfd / "absent");
+    {
+        Registry r_absent;
+        CHECK_EQ(r_absent.load_plugin(so, 0), 1);
+        CHECK(r_absent.plugins().empty());
+    }
+
+    REQUIRE(write_kfd_node("0", "120001"));
+    kfd_env.set(kfd.path);
+    {
+        Registry r_other;
+        CHECK_EQ(r_other.load_plugin(so, 0), 1);
+        CHECK(r_other.plugins().empty());
+    }
+
+    /* With an RDNA2 KFD node present, loading must succeed even on cardless build hosts. */
+    REQUIRE(write_kfd_node("1", "100300"));
     Registry r;
-    CHECK(r.load_plugin(so, 0) >= 0);
+    REQUIRE_EQ(r.load_plugin(so, 0), RAD_OK);
 
     const int64_t width = 2560, chunk = 2048;
     for (int p2p : { 1, 0 }) {

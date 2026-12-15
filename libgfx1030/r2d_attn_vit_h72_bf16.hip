@@ -3,10 +3,12 @@
 // R2d vision-encoder attention: dense, non-causal, head_dim 72, bf16 in and out.
 //
 // 2-threads-per-query-row split-D FlashAttention-2 using native RDNA2 v_dot2c_f32_f16:
-// each (even, odd) thread pair shares one 72-dim query row (36 dims / 18 fp16x2 dwords each)
-// and exchanges only one scalar __shfl_xor(sum, 1) per key. K and V are staged in LDS
-// (TILE_K = 16: sK[16][36] + sV[8][72] = 4,608 B), keeping VGPRs <= ~104 with 0 spills and
-// zero emulated-WMMA DPP overhead.
+// each (even, odd) thread pair shares a 72-dim query row (36 dims / 18 fp16x2 dwords each)
+// and exchanges only one scalar __shfl_xor(sum, 1) per key and row. K and V are staged in LDS
+// (TILE_K = 16: sK[16][36] + sV[8][72] = 4,608 B a buffer, double-buffered = 9,216 B).
+// The large instantiation gives each pair RPT = 2 query rows, so every K/V word read from LDS
+// feeds two rows (233 VGPRs used, 240 allocated, 0 scratch on gfx1030, HIP 7.17); the small
+// one keeps one row a pair (171 used, 176 allocated). No emulated-WMMA DPP overhead.
 #include "r2d.h"
 #include "r2d_args.h"
 #include "r2d_common.h"
@@ -25,7 +27,7 @@ __device__ __forceinline__ float r2d_fdot2_f16(float acc, uint32_t a, uint32_t b
                                   __builtin_bit_cast(v2f16, b), acc, false);
 }
 
-template<int NWARPS>
+template<int NWARPS, int RPT>
 __global__ __launch_bounds__(NWARPS * 32)
 void r2d_attn_vit_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restrict__ gk,
                          const uint16_t* __restrict__ gv, uint16_t* __restrict__ go,
@@ -38,7 +40,8 @@ void r2d_attn_vit_kernel(const uint16_t* __restrict__ gq, const uint16_t* __rest
     constexpr int TILE_K   = 16;
     constexpr int TK2      = 8;
     constexpr int NTHREADS = NWARPS * 32;
-    constexpr int ROWS     = NWARPS * 16;
+    constexpr int PAIRS    = NWARPS * 16;   /* thread pairs a block */
+    constexpr int ROWS     = PAIRS * RPT;   /* query rows a block */
 
     __shared__ uint32_t sK[2][TILE_K][36];
     __shared__ uint32_t sV[2][TK2][HD];
@@ -50,25 +53,45 @@ void r2d_attn_vit_kernel(const uint16_t* __restrict__ gq, const uint16_t* __rest
     const int seg0   = cu[seq];
     const int seg1   = cu[seq + 1];
     const int seqlen = seg1 - seg0;
-    const int q_row  = (int)blockIdx.x * ROWS + (tid >> 1);
+    /* A thread pair owns RPT query rows, PAIRS apart, so every K and V word it reads from LDS
+     * feeds RPT rows. Each row's arithmetic (its dot2 order, shuffle, exp2 and accumulation) is
+     * the one-row kernel's, so the output does not depend on RPT. */
+    int q_row[RPT];
+    #pragma unroll
+    for (int r = 0; r < RPT; ++r) q_row[r] = (int)blockIdx.x * ROWS + r * PAIRS + (tid >> 1);
+    /* A block with no row in its segment has nothing to do. The launcher sizes the grid from the
+     * caller's max_seqlen bound, so a segment shorter than that bound leaves whole blocks idle;
+     * they would otherwise stage every K/V tile of the segment for nothing. The test is
+     * block-uniform, so no thread is left waiting at a barrier. */
+    if ((int)blockIdx.x * ROWS >= seqlen) return;
 
     const float scale_log2e = scale * 1.4426950408889634f;
-    uint32_t qf[HD2_HALF];
-    if (q_row < seqlen) {
-        const uint16_t* qp = gq + (long long)(seg0 + q_row) * q_ld + head * HD + half * HD_HALF;
-        #pragma unroll
-        for (int c = 0; c < 9; ++c) {
-            const uint2 v = *reinterpret_cast<const uint2*>(qp + c * 4);
-            qf[c * 2 + 0] = r2d_vit_qcvt(v.x, scale_log2e);
-            qf[c * 2 + 1] = r2d_vit_qcvt(v.y, scale_log2e);
+    uint32_t qf[RPT][HD2_HALF];
+    #pragma unroll
+    for (int r = 0; r < RPT; ++r) {
+        if (q_row[r] < seqlen) {
+            const uint16_t* qp = gq + (long long)(seg0 + q_row[r]) * q_ld + head * HD + half * HD_HALF;
+            #pragma unroll
+            for (int c = 0; c < 9; ++c) {
+                const uint2 v = *reinterpret_cast<const uint2*>(qp + c * 4);
+                qf[r][c * 2 + 0] = r2d_vit_qcvt(v.x, scale_log2e);
+                qf[r][c * 2 + 1] = r2d_vit_qcvt(v.y, scale_log2e);
+            }
+        } else {
+            #pragma unroll
+            for (int c = 0; c < HD2_HALF; ++c) qf[r][c] = 0u;
         }
     }
 
-    float acc[HD_HALF];
+    float acc[RPT][HD_HALF];
+    float m_i[RPT], l_i[RPT];
     #pragma unroll
-    for (int d = 0; d < HD_HALF; ++d) acc[d] = 0.0f;
-    float m_i = -3.0e38f;
-    float l_i = 0.0f;
+    for (int r = 0; r < RPT; ++r) {
+        #pragma unroll
+        for (int d = 0; d < HD_HALF; ++d) acc[r][d] = 0.0f;
+        m_i[r] = -3.0e38f;
+        l_i[r] = 0.0f;
+    }
 
     auto stage_tile = [&](int buf, int kb) {
         for (int idx = tid; idx < TILE_K * 9; idx += NTHREADS) {
@@ -123,47 +146,64 @@ void r2d_attn_vit_kernel(const uint16_t* __restrict__ gq, const uint16_t* __rest
         }
     };
 
+    /* Rows past the segment still run (their shuffle partner is in the same state), and are
+     * neither read nor written. A pair whose first row is past the segment skips the math, since
+     * its later rows are too; it still stages its share of each tile for the block. */
+    const bool any_row = q_row[0] < seqlen;
+
     if (seqlen > 0) stage_tile(0, 0);
 
     for (int k_base = 0, buf = 0; k_base < seqlen; k_base += TILE_K, buf ^= 1) {
         lds_barrier();
         if (k_base + TILE_K < seqlen) stage_tile(buf ^ 1, k_base + TILE_K);
 
-        if (q_row < seqlen) {
+        if (any_row) {
             const int rem     = seqlen - k_base;
             const int valid_k = rem < TILE_K ? rem : TILE_K;
-            float s[TILE_K];
-            float m_tile = -3.0e38f;
+            float s[RPT][TILE_K];
+            float m_tile[RPT];
+            #pragma unroll
+            for (int r = 0; r < RPT; ++r) m_tile[r] = -3.0e38f;
             #pragma unroll
             for (int k = 0; k < TILE_K; ++k) {
-                float sum = 0.0f;
+                float sum[RPT];
+                #pragma unroll
+                for (int r = 0; r < RPT; ++r) sum[r] = 0.0f;
                 const uint2* skp = reinterpret_cast<const uint2*>(&sK[buf][k][half * HD2_HALF]);
                 #pragma unroll
                 for (int c = 0; c < 9; ++c) {
                     const uint2 kv = skp[c];
-                    sum = r2d_fdot2_f16(sum, qf[c * 2 + 0], kv.x);
-                    sum = r2d_fdot2_f16(sum, qf[c * 2 + 1], kv.y);
+                    #pragma unroll
+                    for (int r = 0; r < RPT; ++r) {
+                        sum[r] = r2d_fdot2_f16(sum[r], qf[r][c * 2 + 0], kv.x);
+                        sum[r] = r2d_fdot2_f16(sum[r], qf[r][c * 2 + 1], kv.y);
+                    }
                 }
-                sum += __shfl_xor(sum, 1);
-                if (k >= valid_k) sum = -3.0e38f;
-                s[k] = sum;
-                m_tile = fmaxf(m_tile, sum);
+                #pragma unroll
+                for (int r = 0; r < RPT; ++r) {
+                    float t = sum[r] + __shfl_xor(sum[r], 1);
+                    if (k >= valid_k) t = -3.0e38f;
+                    s[r][k] = t;
+                    m_tile[r] = fmaxf(m_tile[r], t);
+                }
             }
 
-            const float m_new = fmaxf(m_i, m_tile);
-            const float alpha = exp2f(m_i - m_new);
-            l_i *= alpha;
+            uint32_t pp[RPT][TK2];
             #pragma unroll
-            for (int d = 0; d < HD_HALF; ++d) acc[d] *= alpha;
-            m_i = m_new;
-
-            uint32_t pp[TK2];
-            #pragma unroll
-            for (int k2 = 0; k2 < TK2; ++k2) {
-                const float p0 = (2 * k2     < valid_k) ? exp2f(s[2 * k2    ] - m_i) : 0.0f;
-                const float p1 = (2 * k2 + 1 < valid_k) ? exp2f(s[2 * k2 + 1] - m_i) : 0.0f;
-                l_i += p0 + p1;
-                pp[k2] = DT16<1>::pk(p0, p1);
+            for (int r = 0; r < RPT; ++r) {
+                const float m_new = fmaxf(m_i[r], m_tile[r]);
+                const float alpha = exp2f(m_i[r] - m_new);
+                l_i[r] *= alpha;
+                #pragma unroll
+                for (int d = 0; d < HD_HALF; ++d) acc[r][d] *= alpha;
+                m_i[r] = m_new;
+                #pragma unroll
+                for (int k2 = 0; k2 < TK2; ++k2) {
+                    const float p0 = (2 * k2     < valid_k) ? exp2f(s[r][2 * k2    ] - m_i[r]) : 0.0f;
+                    const float p1 = (2 * k2 + 1 < valid_k) ? exp2f(s[r][2 * k2 + 1] - m_i[r]) : 0.0f;
+                    l_i[r] += p0 + p1;
+                    pp[r][k2] = DT16<1>::pk(p0, p1);
+                }
             }
 
             #pragma unroll
@@ -173,31 +213,38 @@ void r2d_attn_vit_kernel(const uint16_t* __restrict__ gq, const uint16_t* __rest
                 #pragma unroll
                 for (int c = 0; c < 9; ++c) {
                     const uint4 vv = svp[c];
-                    acc[c * 4 + 0] = r2d_fdot2_f16(acc[c * 4 + 0], pp[k2], vv.x);
-                    acc[c * 4 + 1] = r2d_fdot2_f16(acc[c * 4 + 1], pp[k2], vv.y);
-                    acc[c * 4 + 2] = r2d_fdot2_f16(acc[c * 4 + 2], pp[k2], vv.z);
-                    acc[c * 4 + 3] = r2d_fdot2_f16(acc[c * 4 + 3], pp[k2], vv.w);
+                    #pragma unroll
+                    for (int r = 0; r < RPT; ++r) {
+                        acc[r][c * 4 + 0] = r2d_fdot2_f16(acc[r][c * 4 + 0], pp[r][k2], vv.x);
+                        acc[r][c * 4 + 1] = r2d_fdot2_f16(acc[r][c * 4 + 1], pp[r][k2], vv.y);
+                        acc[r][c * 4 + 2] = r2d_fdot2_f16(acc[r][c * 4 + 2], pp[r][k2], vv.z);
+                        acc[r][c * 4 + 3] = r2d_fdot2_f16(acc[r][c * 4 + 3], pp[r][k2], vv.w);
+                    }
                 }
             }
         }
     }
 
-    if (q_row < seqlen) {
-        const float inv = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        uint16_t* op = go + (long long)(seg0 + q_row) * o_ld + head * HD + half * HD_HALF;
-        #pragma unroll
-        for (int c = 0; c < 9; ++c) {
-            uint2 out;
-            out.x = DT16<0>::pk(acc[c * 4 + 0] * inv, acc[c * 4 + 1] * inv);
-            out.y = DT16<0>::pk(acc[c * 4 + 2] * inv, acc[c * 4 + 3] * inv);
-            *reinterpret_cast<uint2*>(op + c * 4) = out;
+    #pragma unroll
+    for (int r = 0; r < RPT; ++r) {
+        if (q_row[r] < seqlen) {
+            const float inv = (l_i[r] > 0.0f) ? (1.0f / l_i[r]) : 0.0f;
+            uint16_t* op = go + (long long)(seg0 + q_row[r]) * o_ld + head * HD + half * HD_HALF;
+            #pragma unroll
+            for (int c = 0; c < 9; ++c) {
+                uint2 out;
+                out.x = DT16<0>::pk(acc[r][c * 4 + 0] * inv, acc[r][c * 4 + 1] * inv);
+                out.y = DT16<0>::pk(acc[r][c * 4 + 2] * inv, acc[r][c * 4 + 3] * inv);
+                *reinterpret_cast<uint2*>(op + c * 4) = out;
+            }
         }
     }
 }
 
 // ---- entry point -----------------------------------------------------------------------------
-#define V_NWARPS  4          // large instantiation: ROWS = 64
-#define V_SNWARPS 2          // small instantiation: ROWS = 32
+#define V_NWARPS  4          // large instantiation: 64 thread pairs, V_RPT rows each
+#define V_RPT     2          // query rows a thread pair (large instantiation only)
+#define V_SNWARPS 2          // small instantiation: ROWS = 32, one row a pair
 #define V_SPLIT   256
 
 // q, k, v, o are [total_tokens, heads, 72] contiguous bf16; cu_seqlens is [num_seqs + 1] int32, one
@@ -225,18 +272,18 @@ extern "C" int r2d_attn_vit_h72_strided_bf16(const void* q, const void* k, const
     if ((q_ld | k_ld | v_ld | o_ld) & 7) return -3;
     if (num_seqs <= 0 || max_seqlen <= 0) return 0;
 
-#define V_LAUNCH(NW)                                                                           \
+#define V_LAUNCH(NW, RP)                                                                       \
     do {                                                                                       \
-        constexpr int ROWS = (NW) * 16;                                                        \
+        constexpr int ROWS = (NW) * 16 * (RP);                                                 \
         dim3 grid((max_seqlen + ROWS - 1) / ROWS, heads, num_seqs);                             \
-        hipLaunchKernelGGL((r2d_attn_vit_kernel<(NW)>), grid, dim3((NW) * 32), 0,              \
+        hipLaunchKernelGGL((r2d_attn_vit_kernel<(NW), (RP)>), grid, dim3((NW) * 32), 0,        \
                            (hipStream_t)stream, (const uint16_t*)q, (const uint16_t*)k,        \
                            (const uint16_t*)v, (uint16_t*)o, (const int*)cu_seqlens, heads,    \
                            scale, q_ld, k_ld, v_ld, o_ld);                                     \
     } while (0)
 
-    if (max_seqlen < V_SPLIT) V_LAUNCH(V_SNWARPS);
-    else                      V_LAUNCH(V_NWARPS);
+    if (max_seqlen < V_SPLIT) V_LAUNCH(V_SNWARPS, 1);
+    else                      V_LAUNCH(V_NWARPS, V_RPT);
 #undef V_LAUNCH
 
     hipError_t e = hipGetLastError();
@@ -247,7 +294,7 @@ extern "C" int r2d_attn_vit_h72_strided_bf16(const void* q, const void* k, const
 // Compiled geometry: head_dim, the two query-block heights, and the switch length.
 extern "C" void r2d_attn_vit_dims(int* head_dim, int* rows_large, int* rows_small, int* split) {
     if (head_dim)    *head_dim    = 72;
-    if (rows_large)  *rows_large  = V_NWARPS * 16;
+    if (rows_large)  *rows_large  = V_NWARPS * 16 * V_RPT;
     if (rows_small)  *rows_small  = V_SNWARPS * 16;
     if (split)       *split       = V_SPLIT;
 }
@@ -287,8 +334,9 @@ extern "C" int r2d_rad_attn_vit(const RadArgs* a, RadStream s) {
 
     const int num_seqs = (int)(cu->shape[0] - 1);
 
-    /* max_seqlen is a bound that selects the query-block height (speed only); the kernel reads
-     * device-side cu_seqlens. Defaults to the total token count. */
+    /* max_seqlen must bound every segment's length: it selects the query-block height and sizes
+     * the grid (rows past the grid are not computed); the kernel reads device-side cu_seqlens.
+     * Defaults to the total token count. */
     long long msl = r2d_geti_or(a, "max_seqlen", 0);
     if (msl <= 0) msl = total;
 

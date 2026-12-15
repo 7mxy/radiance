@@ -761,6 +761,10 @@ if(TARGET libr4d)
   target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_LIBR4D=1)
   add_dependencies(rad_suite_core libr4d)
 endif()
+if(TARGET libgfx1030)
+  target_compile_definitions(rad_suite_core PRIVATE RAD_TEST_HAS_LIBGFX1030=1)
+  add_dependencies(rad_suite_core libgfx1030)
+endif()
 
 if(TARGET rad_suite_core)
   add_dependencies(rad_suite_core radtest_opts radtest_opts_noopen radtest_opts_arch

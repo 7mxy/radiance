@@ -7018,9 +7018,11 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
  * keeps it out cleanly so tools (rad-convert, rad-schemas) and other hardware are unaffected.
  *
  * The test reads the KFD topology (gfx_target_version 100300..100399 is the gfx103x family) rather
- * than asking a runtime, which open must not initialise. */
+ * than asking a runtime, which open must not initialise. RAD_R2D_KFD_NODES overrides the KFD
+ * nodes directory for host-only tests on cardless build machines. */
 extern "C" int rad_plugin_open(void) {
-    const char* root = "/sys/class/kfd/kfd/topology/nodes";
+    const char* root = std::getenv("RAD_R2D_KFD_NODES");
+    if (!root || !*root) root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_E_UNSUPPORTED;
     bool r2d = false;

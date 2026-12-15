@@ -38845,6 +38845,122 @@ static void lora_perf(const Plugin& pl, int64_t M, int64_t K, int64_t N, int64_t
 
 #include "r2d_selftest_tp8_attn.h"
 
+/* The vision-encoder attention against a host reference. `segs` are the segments' lengths (one
+ * image each) and `msl` the max_seqlen bound, which picks the instantiation: below 256 the 32-row
+ * block (one query row a thread pair), from 256 the 128-row block (two rows a pair, the second
+ * 64 rows after the first). The cases put segment ends inside each half of a block and next to
+ * each other, so a row past its segment that were computed into, or written over, the
+ * next segment's rows is likely to show up as an error there; a grid taller than a segment leaves whole
+ * blocks with no row, which must write nothing. Output rows are pre-filled with a sentinel that
+ * every row must overwrite. `fused` reads q, k and v as column slices of one [tokens, 3 * width]
+ * projection (the operand form the vision blocks pass: q, k and v at a pitch of three widths,
+ * the output at one). `out`, if given, receives the output. */
+static void attn_vit_numeric(const Plugin& pl, const std::vector<int>& segs, int msl, int heads,
+                             bool fused = false, std::vector<uint16_t>* out = nullptr) {
+    if (!sel("attn_vit_h72_bf16")) return;
+    std::string nm = "attn_vit_h72_bf16 numeric segs";
+    for (int s : segs) nm += " " + std::to_string(s);
+    nm += " max_seqlen " + std::to_string(msl);
+    if (fused) nm += " fused qkv";
+    const RadKernelInfo* r = find(pl, "attn_vit_h72_bf16");
+    if (!r) { ok(nm.c_str(), false, "row absent"); return; }
+    const int hd = 72;
+    std::vector<int> cu = { 0 };
+    for (int s : segs) cu.push_back(cu.back() + s);
+    const int64_t total = cu.back(), w = (int64_t)heads * hd;
+    std::vector<uint16_t> hq((size_t)(total * w)), hk(hq.size()), hv(hq.size());
+    for (int64_t t = 0; t < total; ++t)
+        for (int64_t j = 0; j < w; ++j) {
+            const size_t i = (size_t)(t * w + j);
+            hq[i] = h_to_bf16((float)(((t * 7 + j * 13) % 61) - 30) * 0.05f);
+            hk[i] = h_to_bf16((float)(((t * 11 + j * 5) % 53) - 26) * 0.05f);
+            hv[i] = h_to_bf16((float)(((t * 3 + j * 17) % 47) - 23) * 0.1f);
+        }
+    std::vector<uint16_t> ho(hq.size(), 0x7fc1);   /* a NaN no row may leave behind */
+    std::vector<RadTensor> ts = {
+        T(nullptr, RAD_BF16, { total, heads, hd }), T(nullptr, RAD_BF16, { total, heads, hd }),
+        T(nullptr, RAD_BF16, { total, heads, hd }), T(nullptr, RAD_I32, { (int64_t)cu.size() }),
+        T(nullptr, RAD_BF16, { total, heads, hd }),
+    };
+    if (fused) {
+        void* qkv = dalloc((size_t)(total * 3 * w * 2));
+        if (!qkv) { ok(nm.c_str(), false, "hipMalloc failed"); return; }
+        std::vector<uint16_t> hf((size_t)(total * 3 * w));
+        for (int64_t t = 0; t < total; ++t)
+            for (int64_t j = 0; j < w; ++j) {
+                hf[(size_t)(t * 3 * w + j)]         = hq[(size_t)(t * w + j)];
+                hf[(size_t)(t * 3 * w + w + j)]     = hk[(size_t)(t * w + j)];
+                hf[(size_t)(t * 3 * w + 2 * w + j)] = hv[(size_t)(t * w + j)];
+            }
+        st_memcpy(qkv, hf.data(), hf.size() * 2, hipMemcpyHostToDevice);
+        for (int i = 0; i < 3; ++i) {
+            ts[i] = T(nullptr, RAD_BF16, { total, w });
+            ts[i].data = (void*)((uint16_t*)qkv + i * w);
+            ts[i].stride[0] = 3 * w;
+        }
+        for (int i = 3; i < 5; ++i) ts[i].data = alloc_for(ts[i]);
+    } else {
+        for (auto& t : ts) t.data = alloc_for(t);
+    }
+    for (auto& t : ts) if (!t.data) { ok(nm.c_str(), false, "hipMalloc failed"); return; }
+    if (!fused) {
+        st_memcpy(ts[0].data, hq.data(), hq.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(ts[1].data, hk.data(), hk.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(ts[2].data, hv.data(), hv.size() * 2, hipMemcpyHostToDevice);
+    }
+    st_memcpy(ts[3].data, cu.data(), cu.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(ts[4].data, ho.data(), ho.size() * 2, hipMemcpyHostToDevice);
+    std::vector<RadParam> ps = { PI("M", total), PI("head_dim", hd), PI("gqa", 1), PI("causal", 0),
+                                 PS("dtype", "bf16"), PI("max_seqlen", msl) };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.world_size = 1;
+    const int rc = r->launch(&a, (RadStream) nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+        ok(nm.c_str(), false, "rc=" + std::to_string(rc));
+        return;
+    }
+    st_memcpy(ho.data(), ts[4].data, ho.size() * 2, hipMemcpyDeviceToHost);
+    if (out) *out = ho;
+    const double scale = 1.0 / std::sqrt((double)hd);
+    double num = 0, den = 0;
+    int64_t unwritten = 0;
+    std::vector<double> sc;
+    for (size_t g = 0; g + 1 < cu.size(); ++g)
+        for (int h = 0; h < heads; ++h)
+            for (int qi = cu[g]; qi < cu[g + 1]; ++qi) {
+                sc.assign((size_t)(cu[g + 1] - cu[g]), 0.0);
+                double mx = -1e300;
+                for (int kj = cu[g]; kj < cu[g + 1]; ++kj) {
+                    double d = 0;
+                    for (int c = 0; c < hd; ++c)
+                        d += (double)h_bf16(hq[(size_t)(qi * w + h * hd + c)]) *
+                             (double)h_bf16(hk[(size_t)(kj * w + h * hd + c)]);
+                    sc[(size_t)(kj - cu[g])] = d * scale;
+                    mx = std::max(mx, d * scale);
+                }
+                double l = 0;
+                for (double& x : sc) { x = std::exp(x - mx); l += x; }
+                for (int c = 0; c < hd; ++c) {
+                    double ref = 0;
+                    for (int kj = cu[g]; kj < cu[g + 1]; ++kj)
+                        ref += sc[(size_t)(kj - cu[g])] * (double)h_bf16(hv[(size_t)(kj * w + h * hd + c)]);
+                    ref /= l;
+                    const uint16_t gb = ho[(size_t)(qi * w + h * hd + c)];
+                    if (gb == 0x7fc1) { ++unwritten; continue; }
+                    const double got = (double)h_bf16(gb);
+                    num += (got - ref) * (got - ref);
+                    den += ref * ref;
+                }
+            }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[96];
+    std::snprintf(d, sizeof d, "rel_l2 %.3e, unwritten %lld", rel, (long long)unwritten);
+    ok(nm.c_str(), unwritten == 0 && rel < 1e-2, d);
+}
+
 static void device_phase(const Plugin& pl) {
     int n = 0;
     if (hipGetDeviceCount(&n) != hipSuccess || n < 1) {
@@ -39365,6 +39481,44 @@ static void device_phase(const Plugin& pl) {
             };
             run_case(r, ts, ps);
         }
+        /* Both instantiations, segment ends in each half of a 128-row block, neighbouring
+         * segments (a row past its segment would land in the next one's rows), and a grid taller
+         * than every segment (max_seqlen 1000: blocks past each segment have no row). */
+        attn_vit_numeric(pl, { 37 }, 37, 2);
+        attn_vit_numeric(pl, { 1, 63, 64, 65 }, 65, 2);
+        attn_vit_numeric(pl, { 300 }, 300, 2);
+        attn_vit_numeric(pl, { 129, 64, 200, 1, 127 }, 256, 2);
+        attn_vit_numeric(pl, { 257, 128 }, 257, 1);
+        attn_vit_numeric(pl, { 383, 385, 9 }, 1000, 1);
+        /* The engine's operand form: q, k, v column slices of one fused projection. */
+        attn_vit_numeric(pl, { 300, 129, 64 }, 512, 2, true);
+        attn_vit_numeric(pl, { 37, 65 }, 65, 2, true);
+        /* Each row keeps the one-row kernel's arithmetic, so the two instantiations agree bit for
+         * bit: the same input at max_seqlen 255 (the last of the 32-row block) and 256 (the first
+         * of the 128-row one). An empty segment takes the early return in every block. */
+        if (sel("attn_vit_h72_bf16")) {
+            std::vector<uint16_t> o255, o256;
+            attn_vit_numeric(pl, { 200, 0, 129, 64 }, 255, 2, false, &o255);
+            attn_vit_numeric(pl, { 200, 0, 129, 64 }, 256, 2, false, &o256);
+            const bool same = !o255.empty() && o255.size() == o256.size() &&
+                              std::memcmp(o255.data(), o256.data(), o255.size() * 2) == 0;
+            int64_t diff = 0;
+            for (size_t i = 0; i < std::min(o255.size(), o256.size()); ++i) diff += o255[i] != o256[i];
+            ok("attn_vit_h72_bf16 max_seqlen 255 and 256 give the same bytes", same,
+               o255.empty() || o256.empty() ? std::string("a launch failed (see above)")
+                                            : std::to_string(diff) + " of " + std::to_string(o255.size()) +
+                                                  " values differ");
+        }
+        /* The block geometry the launcher and the numeric rows above assume: 128 query rows a
+         * block from 256 (64 thread pairs, two rows each), 32 below it. */
+        void (*dims)(int*, int*, int*, int*) =
+            (void (*)(int*, int*, int*, int*))dlsym(pl.h, "r2d_attn_vit_dims");
+        int dhd = 0, rl = 0, rs = 0, sp = 0;
+        if (dims) dims(&dhd, &rl, &rs, &sp);
+        ok("attn_vit_h72_bf16 geometry: head_dim 72, 128 rows a block from 256, 32 below",
+           dims && dhd == 72 && rl == 128 && rs == 32 && sp == 256,
+           "head_dim " + std::to_string(dhd) + ", rows " + std::to_string(rl) + "/" +
+               std::to_string(rs) + ", split " + std::to_string(sp));
     }
     /* The encoder attention rows: a fused [q|k|v] projection read through column slices, at each
      * compiled (head_dim, gqa), with and without a window. Launch only; numerics are rad-kbench's

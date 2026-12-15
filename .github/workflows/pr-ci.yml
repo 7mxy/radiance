@@ -244,10 +244,10 @@ jobs:
                 -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
                 -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
               cmake --build /build \
-                --target radiance libgfx1030 libgeneric libr2d libref libavx glm spechub r2d_selftest rad-schemas rad-info kernel_table_selftest \
+                --target radiance libgfx1030 libgeneric libr2d libref libavx glm spechub r2d_selftest rad-schemas rad-info kernel_table_selftest rad_suite_core \
                 -j"$(nproc)"
               ccache -s
-              ctest --test-dir /build -R "^(plugin_symbols|kernel_schema_sync|kernel_table_selftest)$" --no-tests=error --output-on-failure
+              RAD_TEST_CPU_BUDGET_SCALE=5 ctest --test-dir /build -R "^(plugin_symbols|kernel_schema_sync|kernel_table_selftest|plugin_test)$" --no-tests=error --output-on-failure
               /build/bin/radiance --help > /dev/null
             '
 
