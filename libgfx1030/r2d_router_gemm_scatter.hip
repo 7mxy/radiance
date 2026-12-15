@@ -194,12 +194,152 @@ __device__ __forceinline__ v8f rg_item(const uint16_t* __restrict__ A,
  */
 typedef __bf16 rg_bf162 __attribute__((ext_vector_type(2)));   /* v_dot2_f32_bf16 operand */
 
+template <int MT, int C_GRP, bool PREFETCH_W, int MB>
+__device__ __forceinline__ void rg_m16_group(const uint16_t* __restrict__ A,
+                                            const uint16_t* __restrict__ W, int M, int K, int N,
+                                            int c0, int ncol, int SK, float* red,
+                                            uint32_t wave, uint32_t lane, uint32_t NW) {
+    const int Ks = K / SK;
+    const uint32_t total_items = (uint32_t)ncol * (uint32_t)SK;
+    const uint32_t loff = lane * 8u;
+    const int niter = Ks / (32 * 8), rem = Ks - niter * (32 * 8);
+    const bool has_tail = rem > 0 && (int)lane < rem / 8;
+
+    for (uint32_t it0 = wave; it0 < total_items; it0 += (uint32_t)C_GRP * NW) {
+        const uint32_t ks = it0 % (uint32_t)SK;
+        const int kbase = (int)ks * Ks;
+
+        const uint16_t* Wrow[C_GRP];
+        bool active[C_GRP];
+        bool valid[C_GRP];
+        float acc[C_GRP][MT];
+#pragma unroll
+        for (int c = 0; c < C_GRP; ++c) {
+            const uint32_t it_c = it0 + (uint32_t)c * NW;
+            active[c] = (it_c < total_items);
+            const int col_c = c0 + (int)(it_c / (uint32_t)SK);
+            valid[c] = active[c] && (col_c < N);
+            Wrow[c] = valid[c] ? (W + (size_t)col_c * K + kbase) : nullptr;
+#pragma unroll
+            for (int i = 0; i < MT; ++i) acc[c][i] = 0.f;
+        }
+
+        auto dot_k = [&](const int4 (&wv)[C_GRP], int kk_base) {
+            const int kk = kk_base + (int)loff;
+            for (int i0 = 0; i0 < MT; i0 += MB) {
+                int4 av_blk[MB];
+#pragma unroll
+                for (int b = 0; b < MB; ++b) {
+                    const int i = i0 + b;
+                    av_blk[b] = *(const int4*)(A + (size_t)(i < M ? i : M - 1) * K + kk);
+                }
+#pragma unroll
+                for (int b = 0; b < MB; ++b) {
+                    const int i = i0 + b;
+                    const uint32_t* ua = (const uint32_t*)&av_blk[b];
+                    float a0[4], a1[4];
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        a0[p] = __uint_as_float(ua[p] << 16);
+                        a1[p] = __uint_as_float(ua[p] & 0xFFFF0000u);
+                    }
+#pragma unroll
+                    for (int c = 0; c < C_GRP; ++c) {
+                        if (valid[c]) {
+                            const uint32_t* ub = (const uint32_t*)&wv[c];
+#pragma unroll
+                            for (int p = 0; p < 4; ++p) {
+                                const float w0 = __uint_as_float(ub[p] << 16);
+                                const float w1 = __uint_as_float(ub[p] & 0xFFFF0000u);
+                                acc[c][i] = __builtin_fmaf(a1[p], w1, __builtin_fmaf(a0[p], w0, acc[c][i]));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if constexpr (PREFETCH_W) {
+            if (niter > 0) {
+                int4 wv_cur[C_GRP];
+#pragma unroll
+                for (int c = 0; c < C_GRP; ++c)
+                    if (valid[c]) wv_cur[c] = *(const int4*)(Wrow[c] + loff);
+                for (int t = 0; t < niter; ++t) {
+                    int4 wv_nxt[C_GRP];
+                    if (t + 1 < niter) {
+#pragma unroll
+                        for (int c = 0; c < C_GRP; ++c)
+                            if (valid[c]) wv_nxt[c] = *(const int4*)(Wrow[c] + (size_t)(t + 1) * 256u + loff);
+                    } else if (has_tail) {
+#pragma unroll
+                        for (int c = 0; c < C_GRP; ++c)
+                            if (valid[c]) wv_nxt[c] = *(const int4*)(Wrow[c] + (size_t)niter * 256u + loff);
+                    }
+                    dot_k(wv_cur, kbase + t * 256);
+#pragma unroll
+                    for (int c = 0; c < C_GRP; ++c) wv_cur[c] = wv_nxt[c];
+                }
+                if (has_tail) dot_k(wv_cur, kbase + niter * 256);
+            } else if (has_tail) {
+                int4 wv[C_GRP];
+#pragma unroll
+                for (int c = 0; c < C_GRP; ++c)
+                    if (valid[c]) wv[c] = *(const int4*)(Wrow[c] + loff);
+                dot_k(wv, kbase);
+            }
+        } else {
+            for (int t = 0; t < niter; ++t) {
+                int4 wv[C_GRP];
+#pragma unroll
+                for (int c = 0; c < C_GRP; ++c)
+                    if (valid[c]) wv[c] = *(const int4*)(Wrow[c] + (size_t)t * 256u + loff);
+                dot_k(wv, kbase + t * 256);
+            }
+            if (has_tail) {
+                int4 wv[C_GRP];
+#pragma unroll
+                for (int c = 0; c < C_GRP; ++c)
+                    if (valid[c]) wv[c] = *(const int4*)(Wrow[c] + (size_t)niter * 256u + loff);
+                dot_k(wv, kbase + niter * 256);
+            }
+        }
+
+#pragma unroll
+        for (int c = 0; c < C_GRP; ++c) {
+            if (active[c]) {
+                const uint32_t it_c = it0 + (uint32_t)c * NW;
+#pragma unroll
+                for (int i = 0; i < MT; ++i) {
+                    float v = acc[c][i];
+                    v += r2d_xor_lane<16>(v);
+                    v += r2d_xor_lane<8>(v);
+                    v += r2d_xor_lane<4>(v);
+                    v += r2d_xor_lane<2>(v);
+                    v += r2d_xor_lane<1>(v);
+                    if (lane == 0) red[(size_t)it_c * MT + i] = v;
+                }
+            }
+        }
+    }
+}
+
 template <int MT>
 __device__ __forceinline__ void rg_m16_phase(const uint16_t* __restrict__ A,
                                             const uint16_t* __restrict__ W, int M, int K, int N,
                                             int c0, int ncol, int SK, float* red, uint16_t* dst,
                                             int ld, int m0, bool gate, uint32_t tid,
                                             uint32_t wave, uint32_t lane, uint32_t NW) {
+    if ((NW % (uint32_t)SK) == 0u && MT != 8) {
+        if constexpr (MT == 1)
+            rg_m16_group<1, 2, false, 1>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
+        else if constexpr (MT == 2)
+            rg_m16_group<2, 2, false, 2>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
+        else if constexpr (MT == 4)
+            rg_m16_group<4, 2, false, 2>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
+        else
+            rg_m16_group<MT, 2, true, 2>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
+    } else {
     const int Ks = K / SK;
     for (uint32_t it = wave; it < (uint32_t)ncol * (uint32_t)SK; it += NW) {
         const uint32_t j = it / (uint32_t)SK, ks = it % (uint32_t)SK;
@@ -250,6 +390,7 @@ __device__ __forceinline__ void rg_m16_phase(const uint16_t* __restrict__ A,
             if (lane == 0) red[(size_t)it * MT + i] = v;
         }
     }
+    }
     __syncthreads();
     for (uint32_t idx = tid; idx < (uint32_t)ncol * (uint32_t)MT; idx += NW * kWave) {
         const uint32_t j = idx / (uint32_t)MT, i = idx % (uint32_t)MT;
@@ -285,7 +426,7 @@ __device__ __forceinline__ void router_gemm_topk_scatter_kernel_body(
      * shim sizes it for the larger. */
     extern __shared__ __align__(16) unsigned char rg_smem[];
     float* const red = (float*)rg_smem;
-    const uint32_t tid = threadIdx.x, wave = tid / kWave, lane = tid % kWave;
+    const uint32_t tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid / kWave), lane = tid & (kWave - 1u);
 
     const bool      gb  = g.skg > 0 && blockIdx.x == g.nrb;
     const int       SK  = (int)(gb ? g.skg : g.sk);
