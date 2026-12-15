@@ -230,22 +230,47 @@ void r2d_gemm_w2a8_gemv_kernel(
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
     __hip_bfloat16* __restrict__ C, int M, int K, int N) {
   if (CH::on) r2d_chain_wait();
-  const int n = (int)blockIdx.x * 128 + (int)threadIdx.x;
-  if (n < N) {
-    const int t = n >> 4;
-    const int r = n & 15;
-    const int kpb = K / R2D_GEMM_W2A8_GROUP;
-    float acc[MT];
+  constexpr bool USE_LDS = (MT >= 8);
+  __shared__ uint4 s_A[USE_LDS ? MT : 1][8];
+  const int tid = (int)threadIdx.x;
+  const int n = (int)blockIdx.x * 128 + tid;
+  const bool live = n < N;
+  const int t = n >> 4;
+  const int r = n & 15;
+  const int kpb = K / R2D_GEMM_W2A8_GROUP;
+  float acc[MT];
 #pragma unroll
-    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+  for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
 
-    for (int kb = 0; kb < kpb; ++kb) {
-      const unsigned d = Ws[((size_t)(t * kpb + kb)) * 16 + r];
-      const float sc = __half2float(__ushort_as_half((unsigned short)(d & 0xffffu)));
-      const int zero = (int)(-__half2float(__ushort_as_half((unsigned short)(d >> 16))) - 1024.0f);
+  uint4 cur_wlo{}, cur_whi{};
+  unsigned cur_d = 0;
+  if (live && kpb > 0) {
+    cur_d = Ws[((size_t)(t * kpb)) * 16 + r];
+    loadW2(Wq, t, 0, r, kpb, cur_wlo, cur_whi);
+  }
+
+  for (int kb = 0; kb < kpb; ++kb) {
+    if constexpr (USE_LDS) {
+      if (tid < MT * 8) {
+        const int m = tid >> 3;
+        const int u = tid & 7;
+        if (m < M)
+          s_A[m][u] = *(const uint4*)(A + (size_t)m * K + kb * R2D_GEMM_W2A8_GROUP + u * 16);
+      }
+      __syncthreads();
+    }
+
+    uint4 nxt_wlo{}, nxt_whi{};
+    unsigned nxt_d = 0;
+    if (live && kb + 1 < kpb) {
+      nxt_d = Ws[((size_t)(t * kpb + kb + 1)) * 16 + r];
+      loadW2(Wq, t, kb + 1, r, kpb, nxt_wlo, nxt_whi);
+    }
+
+    if (live) {
+      const float sc = __half2float(__ushort_as_half((unsigned short)(cur_d & 0xffffu)));
+      const int zero = (int)(-__half2float(__ushort_as_half((unsigned short)(cur_d >> 16))) - 1024.0f);
       const unsigned zb = 0x80808080u - (unsigned)zero * 0x01010101u;
-      uint4 wlo, whi;
-      loadW2(Wq, t, kb, r, kpb, wlo, whi);
 
       int g_acc[MT];
 #pragma unroll
@@ -253,11 +278,13 @@ void r2d_gemm_w2a8_gemv_kernel(
 
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
-        const v4i bfrag = fragW2(wlo, whi, u, zb);
+        const v4i bfrag = fragW2(cur_wlo, cur_whi, u, zb);
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
           if (m < M) {
-            const uint4 av = *(const uint4*)(A + (size_t)m * K + kb * R2D_GEMM_W2A8_GROUP + u * 16);
+            const uint4 av = USE_LDS
+                ? s_A[m][u]
+                : *(const uint4*)(A + (size_t)m * K + kb * R2D_GEMM_W2A8_GROUP + u * 16);
             g_acc[m] = __builtin_amdgcn_sdot4((int)av.x, bfrag[0], g_acc[m], false);
             g_acc[m] = __builtin_amdgcn_sdot4((int)av.z, bfrag[1], g_acc[m], false);
             g_acc[m] = __builtin_amdgcn_sdot4((int)av.y, bfrag[2], g_acc[m], false);
@@ -269,6 +296,12 @@ void r2d_gemm_w2a8_gemv_kernel(
       for (int m = 0; m < MT; ++m)
         if (m < M) acc[m] = fmaf((float)g_acc[m], sc, acc[m]);
     }
+    if constexpr (USE_LDS) __syncthreads();
+    cur_wlo = nxt_wlo;
+    cur_whi = nxt_whi;
+    cur_d = nxt_d;
+  }
+  if (live) {
 #pragma unroll
     for (int m = 0; m < MT; ++m)
       if (m < M) C[(size_t)m * N + n] = (__hip_bfloat16)(acc[m] * Ascale[m]);

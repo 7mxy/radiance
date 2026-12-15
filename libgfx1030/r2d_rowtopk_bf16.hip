@@ -616,8 +616,15 @@ static int topk_params(const RadArgs* a,
     if (*RC < (int)*R) return R2D_NO(RAD_E_INVAL);          /* a chunk must keep at least R */
     if (*RC > *PT1 * 32) return R2D_NO(RAD_E_SHAPE);
     /* NCH is a requested chunk count. 0 means one chunk per 2048 columns, at least one, the shape
-     * the MoE router this kernel serves runs. */
-    *NCH = c->nch > 0 ? c->nch : (int)((*N + 2047) / 2048);
+     * the MoE router this kernel serves runs; for wide vocab shards (N >= 16384, R <= 16), use
+     * finer 512-column chunks so stage 1 fills the 36 WGPs at small M. */
+    if (c->nch > 0) {
+        *NCH = c->nch;
+    } else if (*N >= 16384 && *R <= 16) {
+        *NCH = (int)((*N + 511) / 512);
+    } else {
+        *NCH = (int)((*N + 2047) / 2048);
+    }
     if (*NCH < 1) *NCH = 1;
     return RAD_OK;
 }
