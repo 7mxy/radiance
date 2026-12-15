@@ -681,7 +681,7 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
     const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
     float* __restrict__ P, long pslice, int pw, int rows, int HN) {
     const int ct = blockIdx.x, s = blockIdx.y;
-    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid >> 5), lane = tid & 31;
     const int col0 = ct * 16 + 2 * wave, col1 = col0 + 1;
     const int sub0 = s * SPS;
     const uint8_t* wrow0 = down + (long)col0 * dld;
@@ -710,12 +710,24 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
         uint32_t b00, b01, b10, b11;
         r2d_hcf::e4m3x4(cw0[i], b00, b01);
         r2d_hcf::e4m3x4(cw1[i], b10, b11);
+        constexpr int MB = (MR <= 4) ? MR : 4;
 #pragma unroll
-        for (int m = 0; m < MR; ++m) {
-            if (MR == 1 || m < rows) {
-                const uint2 a = *(const uint2*)(Nf + (long)m * HN + k);
-                acc0[m] = fmaf(cs0[i], r2d_hcf::fdot2(a.x, b00, r2d_hcf::fdot2(a.y, b01, 0.0f)), acc0[m]);
-                acc1[m] = fmaf(cs1[i], r2d_hcf::fdot2(a.x, b10, r2d_hcf::fdot2(a.y, b11, 0.0f)), acc1[m]);
+        for (int m0 = 0; m0 < MR; m0 += MB) {
+            uint2 av[MB];
+#pragma unroll
+            for (int dm = 0; dm < MB; ++dm) {
+                const int m = m0 + dm;
+                const int rm = (MR == 1 || m < rows) ? m : 0;
+                av[dm] = *(const uint2*)(Nf + (long)rm * HN + k);
+            }
+#pragma unroll
+            for (int dm = 0; dm < MB; ++dm) {
+                const int m = m0 + dm;
+                if (MR == 1 || m < rows) {
+                    const uint2 a = av[dm];
+                    acc0[m] = fmaf(cs0[i], r2d_hcf::fdot2(a.x, b00, r2d_hcf::fdot2_zero(a.y, b01)), acc0[m]);
+                    acc1[m] = fmaf(cs1[i], r2d_hcf::fdot2(a.x, b10, r2d_hcf::fdot2_zero(a.y, b11)), acc1[m]);
+                }
             }
         }
     }
@@ -2616,7 +2628,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
                                             r2d_hcf::fdot2(
                                                 d1.y, bd[5],
                                                 r2d_hcf::fdot2(d1.z, bd[6],
-                                                               r2d_hcf::fdot2(d1.w, bd[7], 0.0f))))))));
+                                                               r2d_hcf::fdot2_zero(d1.w, bd[7]))))))));
                         acc_f[m] = fmaf(ws, t, acc_f[m]);
                     }
                 } else {
@@ -2637,7 +2649,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
                                             r2d_hcf::fdot2(
                                                 d1.y, bd[5],
                                                 r2d_hcf::fdot2(d1.z, bd[6],
-                                                               r2d_hcf::fdot2(d1.w, bd[7], 0.0f))))))));
+                                                               r2d_hcf::fdot2_zero(d1.w, bd[7]))))))));
                         acc_f[m] = fmaf(ws, t, acc_f[m]);
                     }
                 }

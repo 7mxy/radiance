@@ -354,7 +354,9 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     uint32_t nflush = 0;
     typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
-        if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+        if constexpr (NT > 1) {
+            if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+        }
         uint32_t w[16];
         D::rows(cur, c, 1.0f, w);
         /* the unit through the wave's LDS tile: row q's four bytes of each lane, then each lane's
@@ -376,10 +378,12 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         for (uint32_t j = 0; j < NT; ++j) {
             if (j * 16u < mg) {
                 int raw[2][4];
+                if constexpr (NT > 1) {
 #pragma unroll
-                for (uint32_t q = 0; q < 4u; ++q) {
-                    raw[0][q] = BIAS ? kRbBias : 0;
-                    raw[1][q] = BIAS ? kRbBias : 0;
+                    for (uint32_t q = 0; q < 4u; ++q) {
+                        raw[0][q] = BIAS ? kRbBias : 0;
+                        raw[1][q] = BIAS ? kRbBias : 0;
+                    }
                 }
 #pragma unroll
                 for (uint32_t ks = 0; ks < 8u; ++ks) {
@@ -389,11 +393,21 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 #pragma unroll
                     for (uint32_t q = 0; q < 4u; ++q) {
                         const uint4 xv = *(const uint4*)(xrow[j][q] + koff);
-                        raw[0][q] = __builtin_amdgcn_sdot4((int)w0.x, (int)xv.x, raw[0][q], false);
+                        if constexpr (NT == 1) {
+                            if (ks == 0u) {
+                                raw[0][q] = r2d_sdot4_3op((int)w0.x, (int)xv.x, BIAS ? kRbBias : 0);
+                                raw[1][q] = r2d_sdot4_3op((int)w1.x, (int)xv.x, BIAS ? kRbBias : 0);
+                            } else {
+                                raw[0][q] = __builtin_amdgcn_sdot4((int)w0.x, (int)xv.x, raw[0][q], false);
+                                raw[1][q] = __builtin_amdgcn_sdot4((int)w1.x, (int)xv.x, raw[1][q], false);
+                            }
+                        } else {
+                            raw[0][q] = __builtin_amdgcn_sdot4((int)w0.x, (int)xv.x, raw[0][q], false);
+                            raw[1][q] = __builtin_amdgcn_sdot4((int)w1.x, (int)xv.x, raw[1][q], false);
+                        }
                         raw[0][q] = __builtin_amdgcn_sdot4((int)w0.y, (int)xv.y, raw[0][q], false);
                         raw[0][q] = __builtin_amdgcn_sdot4((int)w0.z, (int)xv.z, raw[0][q], false);
                         raw[0][q] = __builtin_amdgcn_sdot4((int)w0.w, (int)xv.w, raw[0][q], false);
-                        raw[1][q] = __builtin_amdgcn_sdot4((int)w1.x, (int)xv.x, raw[1][q], false);
                         raw[1][q] = __builtin_amdgcn_sdot4((int)w1.y, (int)xv.y, raw[1][q], false);
                         raw[1][q] = __builtin_amdgcn_sdot4((int)w1.z, (int)xv.z, raw[1][q], false);
                         raw[1][q] = __builtin_amdgcn_sdot4((int)w1.w, (int)xv.w, raw[1][q], false);
@@ -413,6 +427,9 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
                     }
                 }
             }
+        }
+        if constexpr (NT == 1) {
+            if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
         }
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
         __builtin_amdgcn_wave_barrier();
