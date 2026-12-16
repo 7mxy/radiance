@@ -30656,13 +30656,13 @@ static void moe_down_dec_case(const Plugin& pl, const MoeDnShape& sh, const char
         };
 
         /* Every form with the decode kernel off, against the host. */
-        std::vector<uint16_t> base, grid;
-        const void* fn0 = nullptr;    /* the (tile, run) form's kernel */
+        std::vector<uint16_t> base, grid, aligned;
+        const void *fn0 = nullptr, *pf = nullptr;
         for (int form = 1; form <= 3; ++form) {
             const std::string label = what + " " + kForm[form];
             const int pins[2] = { form, -1 };
             std::vector<uint16_t> got;
-            const int rc = run(pins, &got, form == 2 ? &fn0 : nullptr);
+            const int rc = run(pins, &got, form == 2 ? &fn0 : form == 1 ? &pf : nullptr);
             if (rc != RAD_OK) { ok(label.c_str(), false, "launch rc=" + std::to_string(rc)); continue; }
             double worst = 0.0;
             int64_t bad = 0;
@@ -30682,10 +30682,32 @@ static void moe_down_dec_case(const Plugin& pl, const MoeDnShape& sh, const char
                 }
             ok(label.c_str(), bad == 0, std::to_string(bad) + " of " + std::to_string(Tr * N) +
                                         " elements off, worst " + std::to_string(worst) + first);
-            if (form == 2) base = got;
-            if (form == 3) grid = got;
+            if (form == 1) aligned = std::move(got);
+            if (form == 2) base = std::move(got);
+            if (form == 3) grid = std::move(got);
         }
         if (base.empty()) continue;
+
+        /* Tr counts routed rows. For 64 experts at top 10 the rule uses GEMV up to 40,
+         * sorted decode through 96, then the aligned prefill form checked against ref above. */
+        if (w5 && N % 256 == 0 && std::all_of(sh.N, sh.N + 4, [N](int64_t n) { return n == N; })) {
+            const int automatic[2] = { 0, 0 };
+            const int generic[2] = { 2, 0 };
+            const void *selected = nullptr, *fallback = nullptr;
+            std::vector<uint16_t> got, other;
+            const int rc = run(automatic, &got, &selected);
+            const int rc2 = run(generic, &other, &fallback);
+            const bool prefill = 2 * Tr > 3 * ne;
+            const bool row_form = !prefill && Tr <= 4 * top_k;
+            ok((what + " automatic W5NL down vs pinned decode").c_str(),
+               rc == RAD_OK && rc2 == RAD_OK && selected && fallback &&
+                   fn0 && pf && selected != fn0 && (selected == pf) == prefill &&
+                   (selected != fallback) == (row_form || prefill) &&
+                   got == (prefill ? aligned : base) && other == base,
+               "wrong dispatch or different output from the pinned reference");
+            if (prefill && rc == RAD_OK)
+                moe_aligned_down_tile(pl, r, a, d_y, d_map, map_bytes, got.size(), got, true, ne, what);
+        }
 
         /* The (tile, run) form on the sorted operand against the uniform prefill grid, byte for
          * byte. */
@@ -41916,6 +41938,12 @@ static void device_phase(const Plugin& pl) {
         moe_down_dec_case(pl, kMoeDnShapes[0], "w4nl64a8h", { 40, 200, 640, 760 });
         for (const char* dt : { "w4a8", "w4nl64a8h", "w4nl32a8h", "w5nl64a8h" })
             moe_down_dec_case(pl, kMoeDnShapes[1], dt, { 40, 96 });
+    }
+
+    if (sel("w5nl_whole_down")) {
+        /* Whole experts: five K blocks with two scale groups each. Keep two output tiles. */
+        const MoeDnShape whole = { "whole experts", { 512, 512, 512, 512 }, { 640, 640, 640, 640 }, 64, 10 };
+        moe_down_dec_case(pl, whole, "w5nl64a8h", { 10, 40, 50, 90, 100, 180 });
     }
 
     if (sel("moe_gemm_fp8a8_mod4")) {
