@@ -1019,6 +1019,84 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
     if (CH::on) r2d_chain_done();
 }
 
+template <int HC, int R, int WV, class CH>
+__global__ __launch_bounds__(32 * WV) void mix_split_vec8_kernel(const uint16_t* h, long hp,
+                                                                 const float* fn, long fp,
+                                                                 float* part, int width,
+                                                                 int chunks, long rows) {
+    if (CH::on) r2d_chain_wait_vec();
+    constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, chunk = blockIdx.x;
+    const int c0 = chunk * kMixCols;
+    const bool sq = wave == MIX % WV;
+    const float* wr[JW];
+#pragma unroll
+    for (int q = 0; q < JW; ++q) {
+        const int j = wave + WV * q;
+        wr[q] = fn + (long)(j < MIX ? j : 0) * fp;
+    }
+    for (long g = blockIdx.y; g * R < rows; g += gridDim.y) {
+        const long r0 = g * R;
+        const int nr = (int)(rows - r0 < R ? rows - r0 : R);
+        float acc[JW + 1][R];
+#pragma unroll
+        for (int q = 0; q <= JW; ++q)
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[q][r] = 0.0f;
+#pragma unroll 1
+        for (int t = 0; t < kMixCols / 256; ++t) {
+            const int col0 = c0 + t * 256 + lane * 8;
+            uint4 hv[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint16_t* hr = h + (r0 + (r < nr ? r : 0)) * hp;
+                hv[r] = *reinterpret_cast<const uint4*>(hr + col0);
+            }
+#pragma unroll
+            for (int q = 0; q < JW; ++q) {
+                const float4 w0 = *reinterpret_cast<const float4*>(wr[q] + col0);
+                const float4 w1 = *reinterpret_cast<const float4*>(wr[q] + col0 + 4);
+                const float wf[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if (r < nr) {
+                        const uint32_t hw[4] = { hv[r].x, hv[r].y, hv[r].z, hv[r].w };
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const float v = ds_bf((uint16_t)(hw[e >> 1] >> (16 * (e & 1))));
+                            acc[q][r] += v * wf[e];
+                        }
+                    }
+                }
+            }
+            if (sq) {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if (r < nr) {
+                        const uint32_t hw[4] = { hv[r].x, hv[r].y, hv[r].z, hv[r].w };
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const float v = ds_bf((uint16_t)(hw[e >> 1] >> (16 * (e & 1))));
+                            acc[JW][r] += v * v;
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int q = 0; q <= JW; ++q) {
+            const int j = q < JW ? wave + WV * q : MIX;
+            if (q < JW ? j >= MIX : !sq) continue;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float s = r2d_wave_sum(acc[q][r]);
+                if (!lane && r < nr) part[((r0 + r) * S + j) * chunks + chunk] = s;
+            }
+        }
+    }
+    if (CH::on) r2d_chain_done();
+}
+
 #define DS_MIX_FINISH_PARAMS                                                                       \
     const float* part, int chunks, MixOut o, long rows
 template <int HC>
@@ -1123,11 +1201,20 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
         // Rows a wave keeps (its sums' registers), and the fastest split per height on gfx1201
         // (n 5120, hc 4): one row up to 8, four rows 4 steps up to 24, then eight.
         constexpr int RB = HC <= 4 ? 8 : HC <= 6 ? 4 : 2, RM = RB < 4 ? RB : 4;
+        const bool vec8 = (o.width % kMixCols == 0) && ((long)h.stride[0] & 7) == 0 &&
+                          ((long)fn.stride[0] & 7) == 0 &&
+                          (((uintptr_t)h.data | (uintptr_t)fn.data) & 15u) == 0u;
 #define MIX_SPLIT(RS, TS)                                                                          \
-    R2D_CH_EMIT(chain, stream, (mix_split_kernel<HC, RS, 8, TS, CH>),                              \
-                dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), dim3(256), 0,         \
-                (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,                 \
-                (long)fn.stride[0], part, o.width, (int)chunks, rows)
+    (vec8 ? R2D_CH_EMIT(chain, stream, (mix_split_vec8_kernel<HC, ((RS) <= 4 ? (RS) : 4), 8, CH>), \
+                        dim3((unsigned)chunks,                                                     \
+                             grid_rows((rows + ((RS) <= 4 ? (RS) : 4) - 1) / ((RS) <= 4 ? (RS) : 4))), \
+                        dim3(256), 0, (const uint16_t*)h.data, (long)h.stride[0],                  \
+                        (const float*)fn.data, (long)fn.stride[0], part, o.width, (int)chunks,     \
+                        rows)                                                                      \
+          : R2D_CH_EMIT(chain, stream, (mix_split_kernel<HC, RS, 8, TS, CH>),                      \
+                        dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), dim3(256), 0, \
+                        (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,         \
+                        (long)fn.stride[0], part, o.width, (int)chunks, rows))
         const int rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
                        : rows <= 24 ? MIX_SPLIT(RM, 4)
                                     : MIX_SPLIT(RB, 4);
@@ -2110,6 +2197,112 @@ __device__ __forceinline__ void post_collapse_norm_run(DS_POST_COLLAPSE_NORM_PAR
         }
     }
 }
+template <bool WF32, int HCM, class CH>
+__global__ __launch_bounds__(256) void post_collapse_norm_vec8_kernel(
+    const uint16_t* __restrict__ xin, long xp, const uint16_t* __restrict__ h, long hp,
+    const float* __restrict__ post, long ptp, const float* __restrict__ comb, long cbp,
+    uint16_t* __restrict__ out, long op, const float* __restrict__ pre, long pp, long pst,
+    uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y,
+    uint32_t y_ld, uint32_t n, float eps, float wadd, float mult, uint32_t M) {
+    if (CH::on) r2d_chain_wait();
+    __shared__ float lds[256 / kFzWave];
+    const uint32_t m = blockIdx.x;
+    if (m < M) {
+        const uint16_t* __restrict__ xir = xin + (long)m * xp;
+        const uint16_t* __restrict__ hr = h + (long)m * hp;
+        uint16_t* __restrict__ orow = out + (long)m * op;
+        const float* __restrict__ pr = pre + (long)m * pp;
+        uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
+        uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+        float pj[HCM], pk[HCM], cb[HCM][HCM];
+#pragma unroll
+        for (int k = 0; k < HCM; ++k) {
+            pj[k] = pr[(long)k * pst];
+            pk[k] = post[(long)m * ptp + k];
+#pragma unroll
+            for (int j = 0; j < HCM; ++j) cb[j][k] = comb[(long)m * cbp + j * HCM + k];
+        }
+        uint4 xv[3];
+        float gv[3][8];
+        float ss = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            const uint32_t col = (uint32_t)s * 2048u + threadIdx.x * 8u;
+            if (col < n) {
+                const uint4 xiq = *reinterpret_cast<const uint4*>(xir + col);
+                uint4 hq[HCM];
+#pragma unroll
+                for (int j = 0; j < HCM; ++j)
+                    hq[j] = *reinterpret_cast<const uint4*>(hr + (long)j * n + col);
+                if constexpr (WF32) {
+                    const float4 g0 = *reinterpret_cast<const float4*>((const float*)w + col);
+                    const float4 g1 = *reinterpret_cast<const float4*>((const float*)w + col + 4);
+                    gv[s][0] = g0.x; gv[s][1] = g0.y; gv[s][2] = g0.z; gv[s][3] = g0.w;
+                    gv[s][4] = g1.x; gv[s][5] = g1.y; gv[s][6] = g1.z; gv[s][7] = g1.w;
+                } else {
+                    const uint4 gq = *reinterpret_cast<const uint4*>((const uint16_t*)w + col);
+                    const uint32_t gw[4] = { gq.x, gq.y, gq.z, gq.w };
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        gv[s][e] = bf16_to_f32((uint16_t)(gw[e >> 1] >> (16 * (e & 1))));
+                }
+                const uint32_t xiw[4] = { xiq.x, xiq.y, xiq.z, xiq.w };
+                uint32_t hw[HCM][4];
+#pragma unroll
+                for (int j = 0; j < HCM; ++j) {
+                    hw[j][0] = hq[j].x; hw[j][1] = hq[j].y; hw[j][2] = hq[j].z; hw[j][3] = hq[j].w;
+                }
+                float vcol[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+                for (int k = 0; k < HCM; ++k) {
+                    uint32_t ow[4] = { 0u, 0u, 0u, 0u };
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        float u = 0.0f;
+#pragma unroll
+                        for (int j = 0; j < HCM; ++j)
+                            u += cb[j][k] * bf16_to_f32((uint16_t)(hw[j][e >> 1] >> (16 * (e & 1))));
+                        u += pk[k] * bf16_to_f32((uint16_t)(xiw[e >> 1] >> (16 * (e & 1))));
+                        const uint16_t o16 = f32_to_bf16(u);
+                        ow[e >> 1] |= (uint32_t)o16 << (16 * (e & 1));
+                        vcol[e] += pj[k] * ds_bf(o16);
+                    }
+                    *reinterpret_cast<uint4*>(orow + (long)k * n + col) =
+                        uint4{ ow[0], ow[1], ow[2], ow[3] };
+                }
+                uint32_t xw[4] = { 0u, 0u, 0u, 0u };
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const uint16_t b = ds_bf16(vcol[e]);
+                    const float xf = bf16_to_f32(b);
+                    ss += xf * xf;
+                    xw[e >> 1] |= (uint32_t)b << (16 * (e & 1));
+                }
+                xv[s] = uint4{ xw[0], xw[1], xw[2], xw[3] };
+                *reinterpret_cast<uint4*>(xr + col) = xv[s];
+            }
+        }
+        ss = fz_block_sum<256 / kFzWave>(ss, lds);
+        const float inv = rsqrtf(ss / (float)n + eps);
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            const uint32_t col = (uint32_t)s * 2048u + threadIdx.x * 8u;
+            if (col < n) {
+                const uint32_t xw[4] = { xv[s].x, xv[s].y, xv[s].z, xv[s].w };
+                uint32_t yw[4] = { 0u, 0u, 0u, 0u };
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float xf = bf16_to_f32((uint16_t)(xw[e >> 1] >> (16 * (e & 1))));
+                    const uint16_t y16 = f32_to_bf16(xf * inv * (gv[s][e] + wadd) * mult);
+                    yw[e >> 1] |= (uint32_t)y16 << (16 * (e & 1));
+                }
+                *reinterpret_cast<uint4*>(yr + col) = uint4{ yw[0], yw[1], yw[2], yw[3] };
+            }
+        }
+    }
+    if (CH::on) r2d_chain_done();
+}
+
 template <bool WF32, uint32_t THR, int HCM, class CH>
 __global__ __launch_bounds__(THR) void post_collapse_norm_kernel(DS_POST_COLLAPSE_NORM_PARAMS) {
     if (CH::on) r2d_chain_wait();
@@ -2343,6 +2536,25 @@ int post_collapse_norm_body(const RadArgs* a, RadStream stream) {
     const float mult = (float)r2d_getf(a, "mult", 1.0);
     const int thr = r2d_act_threads((int)rows, (int)n);
     const bool chain = ds_chain(a, rows);
+    const bool vec8 = hc == 4 && thr == 256 && (n & 7) == 0 && n <= 6144 &&
+                      (xi.stride[0] & 7) == 0 && (h.stride[0] & 7) == 0 &&
+                      (o.stride[0] & 7) == 0 && (x.stride[0] & 7) == 0 && (y_ld & 7) == 0 &&
+                      (((uintptr_t)xi.data | (uintptr_t)h.data | (uintptr_t)o.data |
+                        (uintptr_t)x.data | (uintptr_t)w.data | (uintptr_t)y.data) & 15u) == 0u;
+    if (vec8) {
+#define FZ_PCN_V8(WF)                                                                              \
+    R2D_CH_EMIT(chain, stream, (post_collapse_norm_vec8_kernel<WF, 4, CH>),                        \
+                dim3(r2d_cliff_rows((uint32_t)rows, 1, 256 / kFzWave)), dim3(256), 0,              \
+                (const uint16_t*)xi.data, (long)xi.stride[0], (const uint16_t*)h.data,             \
+                (long)h.stride[0], (const float*)po.data, (long)po.stride[0],                      \
+                (const float*)cb.data, (long)cb.stride[0], (uint16_t*)o.data, (long)o.stride[0],   \
+                (const float*)pre.data, (long)pre.stride[0], (long)pre.stride[1],                  \
+                (uint16_t*)x.data, (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data,  \
+                (uint32_t)y_ld, (uint32_t)n, eps, wadd, mult, (uint32_t)rows)
+        if (w.dtype == RAD_F32) return FZ_PCN_V8(true);
+        return FZ_PCN_V8(false);
+#undef FZ_PCN_V8
+    }
 #define FZ_PCN(WF, T, HM)                                                                          \
     R2D_CH_EMIT(chain, stream, (post_collapse_norm_kernel<WF, T, HM, CH>),                         \
                 dim3(r2d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), 0,                  \
