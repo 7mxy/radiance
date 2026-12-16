@@ -22945,6 +22945,116 @@ static void dsa_perf(const Plugin& pl, int64_t ctx, int64_t M, int iters) {
     }
 }
 
+/* DeepSeek-V4.1 TP4 prefill shapes for attn_sparse_sink (e4m3_e4m3_16) and index_score
+ * (e4m3_ue8m0_32), timed via HIP events with clocks warmed first. */
+static void ds41_perf(const Plugin& pl, int64_t M, int iters) {
+    using au::randv; using au::up_bf16; using au::up_i32; using au::up_f32; using au::launch;
+    if (M <= 0) M = 4096;
+    if (iters <= 0) iters = 10;
+    const RadKernelInfo* r_attn = find(pl, "ds41_attn_sparse_sink_d512_bf16");
+    const RadKernelInfo* r_score = find(pl, "ds41_index_score_d128_bf16");
+    const RadKernelInfo* r_store = find(pl, "entry_store_bf16");
+    if (!r_attn || !r_score || !r_store) {
+        std::printf("--perfds41: required kernel row missing\n");
+        return;
+    }
+    auto warm_and_time = [&](const RadKernelInfo* r, std::vector<RadTensor> ts,
+                             std::vector<RadParam> ps) {
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        if (r->launch(&a, nullptr) != RAD_OK || st_stream_sync(nullptr) != hipSuccess) return -1.0;
+        hipEvent_t w0, w1;
+        st_ev_create(&w0); st_ev_create(&w1);
+        st_ev_record(w0, nullptr);
+        float wms = 0.0f;
+        for (int g = 0; g < 100 && wms < 250.0f; ++g) {
+            for (int i = 0; i < 4; ++i) r->launch(&a, nullptr);
+            st_ev_record(w1, nullptr); st_ev_sync(w1);
+            st_ev_elapsed(&wms, w0, w1);
+        }
+        st_ev_destroy(w0); st_ev_destroy(w1);
+        return st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+    };
+    std::printf("ds41 prefill microbench: M=%lld, %d iters\n", (long long)M, iters);
+    /* 1. attn_sparse_sink_d512_bf16 (e4m3_e4m3_16): H=16, D=512, win=128, topk=512, ratio=1|2 */
+    for (int64_t ratio : { (int64_t)1, (int64_t)2 }) {
+        const int64_t H = 16, D = 512, win = 128, topk = 512, bs = 16, NE = 4096;
+        const int64_t eb = rad_kvf_bytes(RAD_KVF_E4M3_E4M3_16, D);
+        const int64_t used = win + M - 1, nwbt = (used + bs - 1) / bs;
+        std::vector<int32_t> perm(NE);
+        for (int64_t e = 0; e < NE; ++e) perm[(size_t)e] = (int32_t)((e * 7 + 3) % NE);
+        std::vector<float> src = randv((size_t)(NE * D), 1.0f);
+        void* dsrc = up_bf16(src), *dperm = up_i32(perm), *dcc = dalloc((size_t)(NE * eb));
+        if (launch(r_store,
+                   { T(dsrc, RAD_BF16, { NE, D }), T(dperm, RAD_I32, { NE }),
+                     T(dcc, RAD_F8E4M3, { NE, 1, ratio, eb / ratio }) },
+                   { PI("M", NE), PI("n", D), PI("block_size", ratio), PS("dtype", "bf16"),
+                     PS("format", "e4m3_e4m3_16") }) != RAD_OK) {
+            std::printf("  attn store failed\n"); return;
+        }
+        std::vector<float> wcv = randv((size_t)(nwbt * bs * D), 1.0f),
+                           q = randv((size_t)(M * H * D), 1.0f),
+                           sink = randv((size_t)H, 1.0f);
+        std::vector<int32_t> wbt((size_t)nwbt), sel((size_t)(M * topk)), pos((size_t)M),
+                             cu = { 0, (int32_t)M }, wu = { (int32_t)used };
+        for (int64_t i = 0; i < nwbt; ++i) wbt[(size_t)i] = (int32_t)(nwbt - 1 - i);
+        for (int64_t m = 0; m < M; ++m) {
+            pos[(size_t)m] = (int32_t)(2000 + m);
+            for (int64_t t = 0; t < topk; ++t)
+                sel[(size_t)(m * topk + t)] = (int32_t)((m * 13 + t * 7) % NE);
+        }
+        void *dq = up_bf16(q), *dwc = up_bf16(wcv), *dwbt = up_i32(wbt), *dwu = up_i32(wu),
+             *dsel = up_i32(sel), *dpos = up_i32(pos), *dcu = up_i32(cu), *dsk = up_f32(sink),
+             *dout = dalloc((size_t)(M * H * D * 2));
+        const double us = warm_and_time(
+            r_attn,
+            { T(dq, RAD_BF16, { M, H * D }), T(dwc, RAD_BF16, { nwbt, 1, bs, D }),
+              T(dwbt, RAD_I32, { 1, nwbt }), T(dwu, RAD_I32, { 1 }),
+              T(dcc, RAD_F8E4M3, { NE, 1, ratio, eb / ratio }),
+              T(dperm, RAD_I32, { 1, NE }), T(dsel, RAD_I32, { M, topk }),
+              T(dpos, RAD_I32, { M }), T(dcu, RAD_I32, { 2 }), T(dsk, RAD_F32, { H }),
+              T(dout, RAD_BF16, { M, H * D }) },
+            { PI("M", M), PI("heads", H), PI("dim", D), PI("window", win), PI("ratio", ratio),
+              PI("topk", topk), PF("scale", 0.0441941738), PS("dtype", "bf16"),
+              PS("latent_format", "e4m3_e4m3_16") });
+        std::printf("  attn_sparse_sink ratio=%lld H=%lld win=%lld topk=%lld LF8=1: %8.3f ms/call\n",
+                    (long long)ratio, (long long)H, (long long)win, (long long)topk, us / 1e3);
+    }
+    /* 2. index_score_d128_bf16 (e4m3_ue8m0_32): H=32, D=128, ratio=1, width=20480 */
+    {
+        const int64_t H = 32, D = 128, ratio = 1, NE = 20480;
+        const int64_t eb = rad_kvf_bytes(RAD_KVF_E4M3_UE8M0_32, D);
+        std::vector<int32_t> perm(NE);
+        for (int64_t e = 0; e < NE; ++e) perm[(size_t)e] = (int32_t)((e * 7 + 3) % NE);
+        std::vector<float> src = randv((size_t)(NE * D), 1.0f);
+        void* dsrc = up_bf16(src), *dperm = up_i32(perm), *dkc = dalloc((size_t)(NE * eb));
+        if (launch(r_store,
+                   { T(dsrc, RAD_BF16, { NE, D }), T(dperm, RAD_I32, { NE }),
+                     T(dkc, RAD_F8E4M3, { NE, 1, ratio, eb / ratio }) },
+                   { PI("M", NE), PI("n", D), PI("block_size", ratio), PS("dtype", "bf16"),
+                     PS("format", "e4m3_ue8m0_32") }) != RAD_OK) {
+            std::printf("  index store failed\n"); return;
+        }
+        std::vector<float> q = randv((size_t)(M * H * D), 1.0f), w = randv((size_t)(M * H), 1.0f);
+        std::vector<int32_t> pos((size_t)M), cu = { 0, (int32_t)M };
+        for (int64_t m = 0; m < M; ++m) pos[(size_t)m] = (int32_t)(16384 + m);
+        void *dq = up_bf16(q), *dw = up_bf16(w), *dpos = up_i32(pos), *dcu = up_i32(cu),
+             *dsc = dalloc((size_t)(M * NE * 4));
+        const double us = warm_and_time(
+            r_score,
+            { T(dq, RAD_BF16, { M, H * D }), T(dw, RAD_BF16, { M, H }),
+              T(dkc, RAD_F8E4M3, { NE, 1, ratio, eb / ratio }),
+              T(dperm, RAD_I32, { 1, NE }), T(dpos, RAD_I32, { M }), T(dcu, RAD_I32, { 2 }),
+              T(dsc, RAD_F32, { M, NE }) },
+            { PI("M", M), PI("heads", H), PI("dim", D), PI("ratio", ratio), PI("width", NE),
+              PF("wscale", 0.015625), PS("dtype", "bf16"), PS("key_format", "e4m3_ue8m0_32") });
+        std::printf("  index_score      H=%lld width=%lld KF8=1:               %8.3f ms/call\n",
+                    (long long)H, (long long)NE, us / 1e3);
+    }
+}
+
 /* The routed-expert GEMM at a prefill chunk, both projections, every prefill form.
  *
  * rad-kbench declares at world 1 (no width split) and does not serve the rotated w4 dtype, so the
@@ -43142,6 +43252,8 @@ static void usage(void) {
                 "  --perfdsa CTX [M] [iters]:  GLM's DSA indexer (dsa_score, qsa_select) at a\n"
                 "             real context length and M rows, whole and as one rank's run of a\n"
                 "             step split over 2, 4 and 8 ranks by rows.\n"
+                "  --perfds41 [M] [iters]:    DeepSeek-V4.1 attn_sparse_sink + index_score\n"
+                "             at TP4 prefill shapes (default M=4096, iters=10).\n"
                 "  --perfqsa CTX [M] [iters]:  the QSA indexer at a real context length. It is\n"
                 "             the only decode op that grows with context, and at 200K it is\n"
                 "             about a third of the step. M is 1 + n_spec.\n"
@@ -43165,6 +43277,8 @@ int main(int argc, char** argv) {
     long long sop_m = 0, sop_k = 0;
     int sop_it = 2000;
     long long qsa_ctx = 0, qsa_m = 4, dsa_ctx = 0, dsa_m = 6;
+    long long ds41_m = 0;
+    int ds41_it = 10;
     bool phys8 = st_phys8_env();
     int dsa_it = 100;
     long long mla_m = 0, mla_blocks = 0, mla_heads = 0;
@@ -43313,6 +43427,10 @@ int main(int argc, char** argv) {
             dsa_ctx = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) dsa_m = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) dsa_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--perfds41")) {
+            ds41_m = 4096;
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ds41_m = std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ds41_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfqsa")) {
             /* The indexer at a real context length (the only decode op that grows with it). */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -43688,6 +43806,16 @@ int main(int argc, char** argv) {
         dfree_all();
 #else
         skip("kda_update and mla_project timing", "built without HIP");
+#endif
+        return 0;
+    }
+    if (ds41_m) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        ds41_perf(pl, ds41_m, ds41_it);
+        dfree_all();
+#else
+        skip("ds41 sparse timing", "built without HIP");
 #endif
         return 0;
     }

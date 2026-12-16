@@ -168,6 +168,24 @@ __device__ __forceinline__ uint4 ds_kpiece(const uint16_t* p, int pc, bool f8) {
     const uint2 c = *(const uint2*)(b + pc * 8);
     return ds_f8x8(c.x, c.y, ds_e4m3s(b[kDsLatScales + (pc >> 1)]));
 }
+template <bool LF8>
+__device__ __forceinline__ uint4 ds_kpiece_lds(const uint16_t* p, int pc, bool f8, const float* se4) {
+    if (!LF8 || !f8) return *(const uint4*)(p + pc * 8);
+    const unsigned char* b = (const unsigned char*)p;
+    const uint2 c = *(const uint2*)(b + pc * 8);
+    const float sc = se4[b[kDsLatScales + (pc >> 1)]];
+    auto fw = [&](uint32_t code) -> uint32_t {
+        const uint32_t lo = __float_as_uint(se4[code & 0xffu] * sc);
+        const uint32_t hi = __float_as_uint(se4[(code >> 8) & 0xffu] * sc);
+        return (lo >> 16) | (hi & 0xffff0000u);
+    };
+    auto fwh = [&](uint32_t code) -> uint32_t {
+        const uint32_t lo = __float_as_uint(se4[(code >> 16) & 0xffu] * sc);
+        const uint32_t hi = __float_as_uint(se4[code >> 24] * sc);
+        return (lo >> 16) | (hi & 0xffff0000u);
+    };
+    return make_uint4(fw(c.x), fwh(c.x), fw(c.y), fwh(c.y));
+}
 /* A latent key's DPT (1 or 2) columns at dcol (even when 2) as a word, the first in the low half. */
 template <int DPT, bool LF8>
 __device__ __forceinline__ uint32_t ds_kcols(const uint16_t* p, int dcol, bool f8) {
@@ -176,6 +194,25 @@ __device__ __forceinline__ uint32_t ds_kcols(const uint16_t* p, int dcol, bool f
     const float sc = ds_e4m3s(b[kDsLatScales + dcol / 16]);
     const uint32_t c = DPT == 2 ? (uint32_t)*(const uint16_t*)(b + dcol) : (uint32_t)b[dcol];
     return ds_f8w<false>(c, sc) & (DPT == 2 ? 0xffffffffu : 0xffffu);
+}
+template <int DPT, bool LF8>
+__device__ __forceinline__ float2 ds_kcols_lds(const uint16_t* p, int dcol, bool f8, const float* se4) {
+    if (!LF8 || !f8) {
+        if constexpr (DPT == 2) {
+            const uint32_t w = *(const uint32_t*)(p + dcol);
+            return make_float2(bf16w_lo(w), bf16w_hi(w));
+        } else {
+            return make_float2(bf16_to_f32((uint16_t)ldg_u16(p + dcol)), 0.0f);
+        }
+    }
+    const unsigned char* b = (const unsigned char*)p;
+    const float sc = se4[b[kDsLatScales + (dcol >> 4)]];
+    if constexpr (DPT == 2) {
+        const uint32_t c = (uint32_t)*(const uint16_t*)(b + dcol);
+        return make_float2(se4[c & 0xffu] * sc, se4[c >> 8] * sc);
+    } else {
+        return make_float2(se4[b[dcol]] * sc, 0.0f);
+    }
 }
 
 /* Global (not flat) loads at a byte offset. */
@@ -704,9 +741,15 @@ constexpr int kDsTileBytes = 8 * 32 * kDsTileRow;    /* one 32-key tile a wave *
 __host__ __device__ constexpr long ds_attn_tile_off(int nkp, int hg) {
     return ((long)nkp * 8 + (long)hg * nkp * 4 + (long)hg * 8 + 15) / 16 * 16;
 }
+__host__ __device__ constexpr long ds_attn_q_off(int nkp, int hg) {
+    return ds_attn_tile_off(nkp, hg) + kDsTileBytes;
+}
+__host__ __device__ constexpr long ds_attn_lds_bytes(int nkp, int hg) {
+    return ds_attn_q_off(nkp, hg) + (long)hg * (kDsAttnD / 2) * 4 + 256 * 4;
+}
 
 /* Workgroup (d half, head group, row). LDS: the row's key pointers (null = no key), scores then p
- * [HG][nkp], max and den [HG], and the waves' transpose tiles. */
+ * [HG][nkp], max and den [HG], the waves' transpose tiles, Q slice [HG][D/2], and s_e4m3 [256]. */
 template <int HG, int DS, bool LF8, class CH>
 __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a) {
     constexpr int D = kDsAttnD, NW = 8, DPT = D / DS / 256;
@@ -717,11 +760,14 @@ __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a
     float* smx = sp + (long)HG * a.nkp;
     float* sden = smx + HG;
     unsigned char* tile = r2d_ds41_sparse_dyn + ds_attn_tile_off(a.nkp, HG);
+    uint32_t* sq = (uint32_t*)(r2d_ds41_sparse_dyn + ds_attn_q_off(a.nkp, HG));
+    float* se4 = (float*)(sq + (long)HG * (D / 2));
     const int tid = threadIdx.x, lane = tid & 31;
     const int wave = __builtin_amdgcn_readfirstlane((int)(tid >> 5));
     const int hg0 = blockIdx.y * HG;
     const int hmax = min(HG, a.H - hg0);
     const int dcol = blockIdx.x * (D / DS) + tid * DPT;
+    if constexpr (LF8) se4[tid] = ds_e4m3s((uint32_t)tid);
     for (long m = blockIdx.z; m < a.M; m += gridDim.z) {
         /* ---- the row's keys, in libref's order: the window, then the selections */
         const int s = ds_seq_of_row(a.cu, a.cs, a.S, m);
@@ -748,13 +794,20 @@ __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a
             }
             kp[k] = ptr;
         }
+        {
+            const uint32_t* qrow = (const uint32_t*)(a.q + m * a.qr) + (long)hg0 * (D / 2);
+            const int qn = hmax * (D / 2);
+            for (int qi = tid; qi < qn; qi += 256) sq[qi] = qrow[qi];
+        }
         __syncthreads();
 
         /* ---- scores: a lane a key, each dot in d order. A wave loads its 32 keys 32 columns at a
          * time (four lanes a key, 16 bytes each), transposes them through its tile and reads its own
-         * key's row back; q is uniform, so it comes through scalar loads. */
+         * key's row back; q is loaded from LDS. */
         {
-            const uint32_t* qrow = (const uint32_t*)(a.q + m * a.qr) + (long)hg0 * (D / 2);
+            const uint32_t* qh[HG];
+#pragma unroll
+            for (int h = 0; h < HG; ++h) qh[h] = sq + (long)(h < hmax ? h : 0) * (D / 2);
             unsigned char* tb = tile + wave * (32 * kDsTileRow);
             for (int kb = wave * 32; kb < a.nk; kb += NW * 32) {
                 const uint16_t* lp[4];
@@ -770,26 +823,27 @@ __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a
                     uint4 v[4];
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
-                        v[i] = lp[i] ? ds_kpiece<LF8>(lp[i], c * 4 + (lane & 3), kb + i * 8 + (lane >> 2) >= a.win)
+                        v[i] = lp[i] ? ds_kpiece_lds<LF8>(lp[i], c * 4 + (lane & 3),
+                                                          kb + i * 8 + (lane >> 2) >= a.win, se4)
                                      : make_uint4(0, 0, 0, 0);
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         *(uint4*)(tb + (i * 8 + (lane >> 2)) * kDsTileRow + (lane & 3) * 16) = v[i];
                     ds_wave_sync();
-                    /* Eight columns at a time keeps HG x 4 q words live, within the scalar file. */
+                    /* Eight columns at a time keeps HG x 4 q words live. */
 #pragma unroll 1
                     for (int i = 0; i < 4; ++i) {
                         const uint4 ri = *(const uint4*)(tb + lane * kDsTileRow + i * 16);
                         const uint32_t wk[4] = { ri.x, ri.y, ri.z, ri.w };
+                        const int qb = c * 16 + i * 4;
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) {
-                            const float k0 = bf16w_lo(wk[e]), k1 = bf16w_hi(wk[e]);
-                            const int qi = c * 16 + i * 4 + e;
+                        for (int h = 0; h < HG; ++h) {
+                            const uint4 qw4 = *(const uint4*)(qh[h] + qb);
+                            const uint32_t qw[4] = { qw4.x, qw4.y, qw4.z, qw4.w };
 #pragma unroll
-                            for (int h = 0; h < HG; ++h) {
-                                const uint32_t qw = qrow[(long)(h < hmax ? h : 0) * (D / 2) + qi];
-                                acc[h] = __builtin_fmaf(bf16w_lo(qw), k0, acc[h]);
-                                acc[h] = __builtin_fmaf(bf16w_hi(qw), k1, acc[h]);
+                            for (int e = 0; e < 4; ++e) {
+                                acc[h] = __builtin_fmaf(bf16w_lo(qw[e]), bf16w_lo(wk[e]), acc[h]);
+                                acc[h] = __builtin_fmaf(bf16w_hi(qw[e]), bf16w_hi(wk[e]), acc[h]);
                             }
                         }
                     }
@@ -831,20 +885,14 @@ __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a
         }
         for (int k = 0; k < a.nkp; k += 4) {
             float kv[4][DPT];
+            const bool all_f8 = k >= a.win;
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 const uint16_t* ptr = kp[k + u];
-                if constexpr (LF8) {
-                    const uint32_t w = ptr ? ds_kcols<DPT, true>(ptr, dcol, k + u >= a.win) : 0u;
-                    kv[u][0] = bf16w_lo(w);
-                    kv[u][DPT - 1] = DPT == 2 ? bf16w_hi(w) : bf16w_lo(w);
-                } else if constexpr (DPT == 2) {
-                    const uint32_t w = ptr ? *(const uint32_t*)(ptr + dcol) : 0u;
-                    kv[u][0] = bf16w_lo(w);
-                    kv[u][DPT - 1] = bf16w_hi(w);
-                } else {
-                    kv[u][0] = ptr ? bf16_to_f32((uint16_t)ldg_u16(ptr + dcol)) : 0.0f;
-                }
+                const float2 k2 = ptr ? ds_kcols_lds<DPT, LF8>(ptr, dcol, all_f8 || (k + u >= a.win), se4)
+                                      : make_float2(0.0f, 0.0f);
+                kv[u][0] = k2.x;
+                if constexpr (DPT == 2) kv[u][1] = k2.y;
             }
 #pragma unroll
             for (int h = 0; h < HG; ++h) {
@@ -1647,7 +1695,7 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
 
 template <int HG, int DS, bool LF8, class CH>
 int attn_emit(RadStream stream, const DsAttnArgs& s, unsigned gz) {
-    const uint32_t lds = (uint32_t)(ds_attn_tile_off(s.nkp, HG) + kDsTileBytes);
+    const uint32_t lds = (uint32_t)ds_attn_lds_bytes(s.nkp, HG);
     const dim3 grid((unsigned)DS, (unsigned)((s.H + HG - 1) / HG), gz);
     return R2D_EMIT(stream, (ds41_attn_sparse_sink_kernel<HG, DS, LF8, CH>), grid, dim3(256), lds, s);
 }
@@ -1717,8 +1765,8 @@ int attn_scalar_emit(RadStream stream, const DsAttnArgs& s) {
     int HG = 8, DS = 1;
     if (rows * s.H < 2048) HG = rows * s.H >= 512 ? 4 : 2;
     if (HG == 2) DS = 2;
-    while (HG > 1 && ds_attn_tile_off(s.nkp, HG) + kDsTileBytes > 65536) HG /= 2;
-    if (ds_attn_tile_off(s.nkp, HG) + kDsTileBytes > 65536) return R2D_NO(RAD_E_UNSUPPORTED);
+    while (HG > 1 && ds_attn_lds_bytes(s.nkp, HG) > 65536) HG /= 2;
+    if (ds_attn_lds_bytes(s.nkp, HG) > 65536) return R2D_NO(RAD_E_UNSUPPORTED);
     if (((long)s.H + HG - 1) / HG > 65535) return R2D_NO(RAD_E_UNSUPPORTED);
     const unsigned gz = (unsigned)(s.M < 65535 ? s.M : 65535);
     if (DS == 2) {
