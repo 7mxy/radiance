@@ -134,9 +134,9 @@ __device__ __forceinline__ int4 coded4_dec_fast(unsigned w0, unsigned w1, unsign
   return v;
 }
 
-template <bool PIECED, class CH = R2dUnchained>
+template <bool PIECED, bool HOST_BCAST = false, class CH = R2dUnchained>
 __global__ void twoshot_4rank_coded_u4_kernel(
-    const int4* __restrict__ in4, R2dArWidePeers<char, 3> peers, const char* __restrict__ my_base,
+    const int4* __restrict__ in4, R2dArWidePeers<char, 3> peers, char* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, int4* __restrict__ out4,
     unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
     long base_off_bytes, long shad_off_bytes, long b_off_bytes, int rank, int drain, int acq,
@@ -169,6 +169,8 @@ __global__ void twoshot_4rank_coded_u4_kernel(
 #pragma unroll
   for (int p = 0; p < NPEERS; ++p)
     pslot[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
+  char* const my_bcast = my_base +
+                         ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes + b_off_bytes;
 
   const int my_g_len = sh.off[rank + 1] - sh.off[rank];
   const int my_c_len = (my_g_len + kCg - 1) / kCg;
@@ -241,10 +243,14 @@ __global__ void twoshot_4rank_coded_u4_kernel(
         for (int p = 0; p < NPEERS; ++p) pbase[p] = peer_base[peers.rank[p]][c];
 
         auto push_u4 = [&](int u, uint4 q) {
+          if constexpr (HOST_BCAST) {
+            ((uint4*)my_bcast)[cbase + u * kWave] = q;
+          } else {
 #pragma unroll
-          for (int i = 0; i < NPEERS; ++i) {
-            const int p = (i + rank) % NPEERS;
-            ((uint4*)(pslot[p] + b_off_bytes))[cbase + u * kWave] = q;
+            for (int i = 0; i < NPEERS; ++i) {
+              const int p = (i + rank) % NPEERS;
+              ((uint4*)(pslot[p] + b_off_bytes))[cbase + u * kWave] = q;
+            }
           }
         };
 
@@ -284,10 +290,14 @@ __global__ void twoshot_4rank_coded_u4_kernel(
           if (live && e.base == 0xFFu) {
             e.w[0] = (unsigned)o.x; e.w[1] = (unsigned)o.y; e.w[2] = (unsigned)o.z;
             const size_t sh_idx = ((size_t)c * 4 + t) * kWave + lane;
+            if constexpr (HOST_BCAST) {
+              ((unsigned int*)(my_bcast + shad_off_bytes))[sh_idx] = (unsigned)o.w;
+            } else {
 #pragma unroll
-            for (int i = 0; i < NPEERS; ++i) {
-              const int p = (i + rank) % NPEERS;
-              ((unsigned int*)(pslot[p] + b_off_bytes + shad_off_bytes))[sh_idx] = (unsigned)o.w;
+              for (int i = 0; i < NPEERS; ++i) {
+                const int p = (i + rank) % NPEERS;
+                ((unsigned int*)(pslot[p] + b_off_bytes + shad_off_bytes))[sh_idx] = (unsigned)o.w;
+              }
             }
           }
           return e;
@@ -316,10 +326,14 @@ __global__ void twoshot_4rank_coded_u4_kernel(
         push_u4(2, make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]));
         if (lane == 0) {
           const uint4 bu = make_uint4(b0, b1, b2, b3);
+          if constexpr (HOST_BCAST) {
+            ((uint4*)(my_bcast + base_off_bytes))[c] = bu;
+          } else {
 #pragma unroll
-          for (int i = 0; i < NPEERS; ++i) {
-            const int p = (i + rank) % NPEERS;
-            ((uint4*)(pslot[p] + b_off_bytes + base_off_bytes))[c] = bu;
+            for (int i = 0; i < NPEERS; ++i) {
+              const int p = (i + rank) % NPEERS;
+              ((uint4*)(pslot[p] + b_off_bytes + base_off_bytes))[c] = bu;
+            }
           }
         }
       }
@@ -334,8 +348,10 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       const int c_len = (g_len + kCg - 1) / kCg;
       const int cE = pB < c_len ? pB : c_len;
       if (pA >= cE) continue;
-      const char* baseB = my_base +
-          ((size_t)parity * WS + owner) * (size_t)slot_stride_bytes + b_off_bytes;
+      const char* baseB = HOST_BCAST
+          ? (peers.scratch[p] + ((size_t)parity * WS + owner) * (size_t)slot_stride_bytes +
+             b_off_bytes)
+          : (my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride_bytes + b_off_bytes);
       const uint4*        src_pay   = (const uint4*)baseB;
       const uint4*        src_base  = (const uint4*)(baseB + base_off_bytes);
       const unsigned int* src_spill = (const unsigned int*)(baseB + shad_off_bytes);
@@ -414,7 +430,7 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
                                   long dtype, long rank, long stream_i, long nblocks,
                                   long nthreads, long drain, long acq, long pub, long gate,
                                   long gate_ctr, const int* shard_weights, long pieces,
-                                  bool chain = false) {
+                                  bool chain = false, bool host_bcast = false) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   if (rank < 0 || rank >= WS) throw std::runtime_error("coded_u4 ar: rank out of range");
@@ -475,15 +491,19 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
   }
 
   RadStream st = (RadStream)(uintptr_t)stream_i;
-#define R2D_CODED4_EMIT(PIECED_, CH_, NP_)                                                         \
-  R2D_EMIT(st, (twoshot_4rank_coded_u4_kernel<PIECED_, CH_>), dim3((unsigned)nb),                  \
-           dim3((unsigned)nt), 0, (const int4*)inp, peers, (const char*)my_scratch,                \
+#define R2D_CODED4_EMIT(PIECED_, HB_, CH_, NP_)                                                    \
+  R2D_EMIT(st, (twoshot_4rank_coded_u4_kernel<PIECED_, HB_, CH_>), dim3((unsigned)nb),             \
+           dim3((unsigned)nt), 0, (const int4*)inp, peers, (char*)my_scratch,                      \
            (unsigned int*)my_flags, (int4*)out, (unsigned int*)seq_ctrs, sh, slot_stride_bytes,    \
            base_off, shad_off, b_off, (int)rank, (int)drain, (int)acq, (int)pub,                   \
            (long long*)gate, (unsigned int*)gate_ctr, (int)(NP_))
+#define R2D_CODED4_DISPATCH(PIECED_, HB_, NP_)                                                     \
+  (chain ? R2D_CODED4_EMIT(PIECED_, HB_, r4dchain, NP_)                                            \
+         : R2D_CODED4_EMIT(PIECED_, HB_, R2dUnchained, NP_))
   const int rc = (np > 1)
-      ? (chain ? R2D_CODED4_EMIT(true, r4dchain, np) : R2D_CODED4_EMIT(true, R2dUnchained, np))
-      : (chain ? R2D_CODED4_EMIT(false, r4dchain, 1) : R2D_CODED4_EMIT(false, R2dUnchained, 1));
+      ? (host_bcast ? R2D_CODED4_DISPATCH(true, true, np) : R2D_CODED4_DISPATCH(true, false, np))
+      : (host_bcast ? R2D_CODED4_DISPATCH(false, true, 1) : R2D_CODED4_DISPATCH(false, false, 1));
+#undef R2D_CODED4_DISPATCH
 #undef R2D_CODED4_EMIT
   if (rc != RAD_OK) throw std::runtime_error("coded_u4 ar: R2D_EMIT failed");
 }

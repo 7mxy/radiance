@@ -379,12 +379,13 @@ void r2d_ar_twoshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long my_scratch, long my_flags, long seq_ctrs,
                                 long slot_stride16, long inp, long out, long n_elem, long dtype,
                                 long rank, long stream, long nblocks, long nthreads, long drain,
-                                long acq, long pub, long gate, long gate_ctr, long chain) {
+                                long acq, long pub, long gate, long gate_ctr, long chain,
+                                const int* shard_weights, long pieces) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_twoshot_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                        dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr,
-                       nullptr, 1L, 0L, 0L, chain != 0);
+                       shard_weights, pieces, 0L, 0L, chain != 0);
 }
 
 // ---- Split-kernel 4-rank coarse-scratch two-shot exact (gfx1030) ----
@@ -568,11 +569,18 @@ void r2d_ar_twoshot_4rank_exact_coarse(long peer_scratch0, long peer_scratch1, l
 #undef R2D_TS4_EXACT_C_LAUNCH
 }
 
-/* The coded form's conditions: bf16, a message that shards evenly into whole waves' 32 chunks
- * (256 values) a rank, and a slot that holds two coded_u4 regions. */
-int r2d_ar_twoshot_coded_ok(long n_elem, long dtype, long world, long slot_stride16) {
-  if (dtype != 0 || world <= 0 || n_elem % (world * 256) != 0) return 0;
-  return r2d_coded4::coded_u4_fits_slot(n_elem, slot_stride16 * 16) ? 1 : 0;
+/* The coded form's conditions: bf16, a message that shards into whole waves' 32 chunks (256
+ * values) a rank when even (or 64-elem groups when weighted), and a slot holding two coded_u4
+ * regions. */
+int r2d_ar_twoshot_coded_ok(long n_elem, long dtype, long world, long slot_stride16,
+                            const int* shard_weights) {
+  if (dtype != 0 || world <= 0) return 0;
+  if (!shard_weights) {
+    if (n_elem % (world * 256) != 0) return 0;
+  } else if (n_elem % 64 != 0) {
+    return 0;
+  }
+  return r2d_coded4::coded_u4_fits_slot(n_elem, slot_stride16 * 16, shard_weights) ? 1 : 0;
 }
 
 void r2d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -581,13 +589,14 @@ void r2d_ar_twoshot_4rank_exact_coded(long peer_scratch0, long peer_scratch1, lo
                                       long slot_stride16, long inp, long out, long n_elem,
                                       long rank, long stream, long nblocks, long nthreads,
                                       long drain, long acq, long pub, long gate, long gate_ctr,
-                                      long chain) {
+                                      long chain, const int* shard_weights, long pieces,
+                                      long host_bcast) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   r2d_coded4::launch_4rank_coded_u4(ps, pf, my_scratch, my_flags, seq_ctrs,
                                     slot_stride16 * 16, inp, out, n_elem, 0, rank, stream,
                                     nblocks, nthreads, drain, acq, pub, gate, gate_ctr,
-                                    nullptr, 1, chain != 0);
+                                    shard_weights, pieces, chain != 0, host_bcast != 0);
 }
 
 void r2d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,

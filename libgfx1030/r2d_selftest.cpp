@@ -36387,6 +36387,149 @@ static void ar8_perf(const Plugin& pl, int64_t numel, int iters, const char* dty
     }
 }
 
+struct Ar4Cfg { int pieces, host_bcast, nb; const char* tag; };
+struct Ar4PerfRank {
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0, iters = 15;
+    int64_t numel = 0;
+    const std::vector<Ar4Cfg>* cfgs = nullptr;
+    StBarrier* bar = nullptr;
+    int rc_init = RAD_OK;
+    std::vector<int> rc;
+    std::vector<int64_t> bad;
+    std::vector<float> period;
+};
+
+static void ar4_perf_worker(Ar4PerfRank* t) {
+    const size_t ncfg = t->cfgs->size();
+    t->rc.assign(ncfg, RAD_E_STATE);
+    t->bad.assign(ncfg, 0);
+    t->period.assign(ncfg, 0.0f);
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; }
+    std::vector<RadParam> ip = {
+        PI("world_size", 4), PI("numel", t->numel), PS("dtype", "bf16"), PI("exact", 1),
+    };
+    void* inst = nullptr;
+    if (t->rc_init == RAD_OK)
+        t->rc_init = t->row->init(ip.data(), (int)ip.size(), t->rank, 4, &inst);
+    void *in = nullptr, *out = nullptr;
+    if (t->rc_init == RAD_OK &&
+        (hipMalloc(&in, (size_t)t->numel * 2) != hipSuccess ||
+         hipMalloc(&out, (size_t)t->numel * 2) != hipSuccess))
+        t->rc_init = RAD_E_NOMEM;
+    t->bar->wait();
+    std::vector<uint8_t> h((size_t)t->numel * 2), want((size_t)t->numel * 2), got((size_t)t->numel * 2);
+    for (int64_t i = 0; i < t->numel; ++i) {
+        float acc = 0.0f;
+        for (int r = 0; r < 4; ++r) acc += h_bf16(h_to_bf16(ar_coded_value(r, i)));
+        const uint16_t b = h_to_bf16(ar_coded_value(t->rank, i));
+        const uint16_t w = h_to_bf16(acc);
+        std::memcpy(&h[(size_t)i * 2], &b, 2);
+        std::memcpy(&want[(size_t)i * 2], &w, 2);
+    }
+    if (t->rc_init == RAD_OK) st_memcpy(in, h.data(), (size_t)t->numel * 2, hipMemcpyHostToDevice);
+    hipEvent_t ev0 = nullptr, ev1 = nullptr;
+    st_ev_create(&ev0); st_ev_create(&ev1);
+    for (size_t ci = 0; ci < ncfg; ++ci) {
+        const Ar4Cfg& c = (*t->cfgs)[ci];
+        std::vector<RadParam> ps = {
+            PI("world_size", 4), PI("numel", t->numel), PS("dtype", "bf16"), PI("exact", 1),
+            PI("pieces", c.pieces), PI("host_bcast", c.host_bcast), PI("nblocks", c.nb),
+        };
+        RadTensor ts[2] = { T(in, RAD_BF16, { t->numel }), T(out, RAD_BF16, { t->numel }) };
+        RadArgs a{};
+        a.t = ts; a.n_t = 2; a.p = ps.data(); a.n_p = (int)ps.size();
+        a.instance = inst; a.rank = t->rank; a.world_size = 4;
+        t->bar->wait();
+        int rc = t->rc_init;
+        if (rc == RAD_OK) {
+            hip_ck(hipMemsetAsync(out, 0, (size_t)t->numel * 2, nullptr), "hipMemsetAsync", __LINE__);
+            rc = t->row->launch(&a, nullptr);
+            if (st_stream_sync(nullptr) != hipSuccess && rc == RAD_OK) rc = RAD_E_DEVICE;
+        }
+        t->rc[ci] = rc;
+        t->bar->wait();
+        if (rc == RAD_OK) {
+            st_memcpy(got.data(), out, (size_t)t->numel * 2, hipMemcpyDeviceToHost);
+            for (int64_t i = 0; i < t->numel; ++i)
+                t->bad[ci] += std::memcmp(&got[(size_t)i * 2], &want[(size_t)i * 2], 2) != 0;
+            for (int i = 0; i < 6; ++i) t->row->launch(&a, nullptr);
+            st_stream_sync(nullptr);
+            t->bar->wait();
+            st_ev_record(ev0, nullptr);
+            for (int i = 0; i < t->iters; ++i) t->row->launch(&a, nullptr);
+            st_ev_record(ev1, nullptr);
+            st_ev_sync(ev1);
+            float ms = 0.0f;
+            st_ev_elapsed(&ms, ev0, ev1);
+            t->period[ci] = ms / (float)t->iters;
+        } else {
+            t->bar->wait();
+        }
+        t->bar->wait();
+    }
+    st_ev_destroy(ev0); st_ev_destroy(ev1);
+    t->bar->wait();
+    if (inst && t->row->fini) t->row->fini(inst);
+    for (void* p : { in, out }) if (p) st_free(p);
+}
+
+static void ar4_perf(const Plugin& pl, int64_t numel, int iters) {
+    if (numel <= 0) numel = 41943040;
+    if (iters <= 0) iters = 15;
+    const RadKernelInfo* row = find(pl, "ar_twoshot_4rank_exact_host");
+    if (!row) { std::printf("--perfar4: ar_twoshot_4rank_exact_host absent\n"); return; }
+    int nd = 0;
+    if (hipGetDeviceCount(&nd) != hipSuccess) nd = 0;
+    std::vector<int> devs;
+    for (int d = 0; d < nd; ++d) {
+        hipDeviceProp_t p;
+        if (hipGetDeviceProperties(&p, d) == hipSuccess && st_r2d_arch(p.gcnArchName))
+            devs.push_back(d);
+    }
+    if ((int)devs.size() < 4) { std::printf("--perfar4: needs 4 gfx103x cards\n"); return; }
+    const double mib = (double)numel * 2.0 / (1024.0 * 1024.0);
+    std::printf("four-rank exact host-staged AR sweep: numel=%lld (%.2f MiB bf16 + coded spill), %d iters\n",
+                (long long)numel, mib, iters);
+    auto run_phase = [&](const char* wmode, const std::vector<Ar4Cfg>& cfgs) {
+        ScopedAr8 w(Ar8Set::weights, wmode);
+        StBarrier bar(4);
+        std::vector<Ar4PerfRank> t(4);
+        std::vector<std::thread> th;
+        for (int r = 0; r < 4; ++r) {
+            t[(size_t)r] = { row, r, devs[(size_t)r], iters, numel, &cfgs, &bar };
+            th.emplace_back(ar4_perf_worker, &t[(size_t)r]);
+        }
+        for (auto& x : th) x.join();
+        for (size_t ci = 0; ci < cfgs.size(); ++ci) {
+            const Ar4Cfg& c = cfgs[ci];
+            int64_t bad = 0;
+            double mx = 0.0;
+            std::string rs;
+            for (int r = 0; r < 4; ++r) {
+                bad += t[(size_t)r].bad[ci];
+                mx = std::max(mx, (double)t[(size_t)r].period[ci]);
+                rs += fmt(" %.2f", t[(size_t)r].period[ci]);
+            }
+            const double gbs = mx > 0.0 ? ((double)numel * 2.0 / (mx * 1e6)) : 0.0;
+            std::printf("  %-18s K=%2d hb=%d nb=%2d | %6.2f ms/call (%6.2f GB/s payload) | R:[%s] | %s\n",
+                        c.tag, c.pieces, c.host_bcast, c.nb, mx, gbs, rs.c_str(),
+                        t[0].rc[ci] != RAD_OK ? fmt("rc=%d", t[0].rc[ci]).c_str()
+                        : (bad ? fmt("BAD=%lld", (long long)bad).c_str() : "EXACT"));
+        }
+    };
+    run_phase("off", { { 1, 0, 24, "even-baseline" } });
+    std::vector<Ar4Cfg> dcfgs = {
+        { 0, 1,  0, "auto-rule" },
+        { 1, 0, 24, "duplex-K1-hb0" },
+    };
+    for (int k : { 2, 4, 8, 16 })
+        for (int hb : { 0, 1 })
+            for (int nb : { 8, 12, 16, 24 })
+                dcfgs.push_back({ k, hb, nb, "duplex" });
+    run_phase("auto", dcfgs);
+}
+
 /* The four-rank two-shot's lane row (overlap 1: the prefill's reductions beside compute) in both
  * its forms, which the `coded` launch parameter picks: the narrow plain launch (0), and the coded
  * one (1), whose pushes carry ~12.2 bits a bf16 value. Each must equal the fp32 ascending-rank
@@ -43215,6 +43358,8 @@ static void usage(void) {
                 "             or runs (S contiguous runs). a=bf16 (default) or a=fp8_e4m3 (scale\n"
                 "             every 128); y=bf16 (default), y=f16 or y=f32. Each row's t and y are\n"
                 "             compared with the first row's; --cold applies.\n"
+                "  --perfar4 numel [iters]:  time 4-rank exact host-staged AR across weights, pieces,\n"
+                "             host_bcast and nblocks, checking bf16 bit-exactness with coded spill.\n"
                 "  --perfar8 numel [iters] [dtype] [forms]:  the eight-rank exact all-reduce, one thread\n"
                 "             a card: one-shot and two-shot at the block rule and at 4..64 blocks,\n"
                 "             each checked against the rank-order fold; numel 0 runs the decode\n"
@@ -43323,6 +43468,8 @@ int main(int argc, char** argv) {
     int lo_it = 200;
     bool lo_fp8 = false;
     uint32_t lo_ydt = RAD_BF16;
+    long long ar4_n = -1;
+    int ar4_it = 15;
     long long ar8_n = -1;
     int ar8_it = 200;
     const char* ar8_dt = "bf16";
@@ -43525,6 +43672,10 @@ int main(int argc, char** argv) {
             }
         } else if (!std::strcmp(argv[i], "--phys8")) {
             phys8 = true;
+        } else if (!std::strcmp(argv[i], "--perfar4")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            ar4_n = std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar4_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfar8")) {
             /* The eight-rank exact all-reduce rows timed; numel 0 runs the default sizes. */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -43767,6 +43918,16 @@ int main(int argc, char** argv) {
         dfree_all();
 #else
         skip("bf16 expert GEMM timing", "built without HIP");
+#endif
+        return 0;
+    }
+    if (ar4_n >= 0) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        ar4_perf(pl, ar4_n, ar4_it);
+        dfree_all();
+#else
+        skip("four-rank all-reduce timing", "built without HIP");
 #endif
         return 0;
     }
