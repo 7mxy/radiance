@@ -117,6 +117,8 @@ struct ArInst {
     long host_slot16 = 0;
     int  owns_host_mb = 0;
     int  shared_host_mb = 0;
+    int  owns_flags = 0;
+    int  shared_host_flags = 0;
     long max_numel  = 0;      /* the declared bound the sizing was computed from     */
     int  esize      = 2;
     int  dtype      = 0;      /* libr2d code: 0 bf16, 1 fp16, 2 fp32                 */
@@ -363,7 +365,24 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
         if (host) {
             sc = r2d_ar_host_alloc((long)nslots * in->slot_bytes);
-            fl = r2d_ar_host_alloc((flag_words + 2L * maxb) * 4);
+            if (world == 4) {
+                in->shared_host_flags = 1;
+                if (rank == 0) {
+                    fl = r2d_ar_host_alloc((flag_words * 16L + 2L * maxb) * 4);
+                    in->owns_flags = 1;
+                }
+                in->host_slot_bytes = std::min(in->slot_bytes, 4194304L);
+                in->host_slot16 = in->host_slot_bytes / 16;
+                in->shared_host_mb = 1;
+                if (rank == 0) {
+                    sc_h = r2d_ar_host_alloc((long)nslots * in->host_slot_bytes);
+                    fl_h = r2d_ar_host_alloc((flag_words * 16L + 2L * maxb) * 4);
+                    in->owns_host_mb = 1;
+                }
+                sq_h = r2d_ar_ipc_alloc(kSeqWords(maxb) * 4, 0, handle, &hlen);
+            } else {
+                fl = r2d_ar_host_alloc((flag_words + 2L * maxb) * 4);
+            }
         } else {
             sc = r2d_ar_ipc_alloc((long)nslots * in->slot_bytes, 1, handle, &hlen);
             if (world == 4 && in->slot_bytes >= 131072) {
@@ -421,6 +440,10 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * integrated GPU), so the ordinal comes from the peer rather than the rank. A peer on this
      * rank's own card needs none (the runtime refuses to enable it): r2d_selftest runs eight ranks
      * on one card that way, each on its own stream. */
+    if (in->shared_host_flags) {
+        if (!g_rv.flags[0]) return RAD_E_STATE;
+        in->my_flags = g_rv.flags[0];
+    }
     if (in->shared_host_mb) {
         in->my_scratch_host = g_rv.scratch_host[0];
         in->my_flags_host   = g_rv.flags_host[0];
@@ -432,14 +455,14 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     int j = 0;
     for (int r = 0; r < world; ++r) {
         if (r == rank) continue;
-        if (!g_rv.scratch[r] || !g_rv.flags[r]) return RAD_E_STATE;
+        if (!g_rv.scratch[r] || (!in->shared_host_flags && !g_rv.flags[r])) return RAD_E_STATE;
         in->peer_scratch[j] = g_rv.scratch[r];
         in->peer_scratch_coarse[j] = g_rv.scratch_coarse[r];
         if (!in->shared_host_mb) {
             in->peer_scratch_host[j] = g_rv.scratch_host[r];
             in->peer_flags_host[j] = g_rv.flags_host[r];
         }
-        in->peer_flags[j]   = g_rv.flags[r];
+        in->peer_flags[j]   = in->shared_host_flags ? g_rv.flags[0] : g_rv.flags[r];
         ++j;
         if (!host && g_rv.dev[r] != dev)
             R2D_TRY("ar_ipc_enable_peer", r2d_ar_ipc_enable_peer((long)g_rv.dev[r]));
@@ -520,7 +543,10 @@ void release(ArInst* in) {
     /* Free only this rank's own allocations; peer pointers belong to the peer. */
     if (in->host) {
         r2d_ar_host_free(in->my_scratch);
-        r2d_ar_host_free(in->my_flags);
+        if (!in->shared_host_flags || in->owns_flags) r2d_ar_host_free(in->my_flags);
+        if (in->owns_host_mb && in->my_scratch_host) r2d_ar_host_free(in->my_scratch_host);
+        if (in->owns_host_mb && in->my_flags_host) r2d_ar_host_free(in->my_flags_host);
+        if (in->my_seq_host) r2d_ar_ipc_free(in->my_seq_host);
     } else {
         r2d_ar_ipc_free(in->my_scratch);
         r2d_ar_ipc_free(in->my_scratch_coarse);
@@ -936,10 +962,19 @@ extern "C" int r2d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
                 (long)(uintptr_t)s, nb, early, (long)dpitch, (long)spitch));
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
+    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+                             (long long)c.numel * in->esize <= in->host_slot_bytes;
     R2D_TRY("ar_gather_4rank",
-        r2d_ar_gather_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-                            in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
-                            in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+        r2d_ar_gather_4rank(use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
+                            use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
+                            use_host_mb ? in->peer_scratch_host[2] : in->peer_scratch[2],
+                            use_host_mb ? in->peer_flags_host[0] : in->peer_flags[0],
+                            use_host_mb ? in->peer_flags_host[1] : in->peer_flags[1],
+                            use_host_mb ? in->peer_flags_host[2] : in->peer_flags[2],
+                            use_host_mb ? in->my_scratch_host : in->my_scratch,
+                            use_host_mb ? in->my_flags_host : in->my_flags,
+                            use_host_mb ? in->my_seq_host : in->my_seq,
+                            use_host_mb ? in->host_slot16 : in->slot16,
                             c.inp, c.out, c.numel, in->dtype, in->rank, (long)row,
                             (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
                             early, early ? in->gate_ctr : 0L, (long)dpitch, (long)spitch,
@@ -1065,6 +1100,15 @@ extern "C" int r2d_rad_ar_oneshot_3rank_exact(const RadArgs* a, RadStream s) {
     return RAD_OK;
 }
 
+extern "C" void r2d_ar_twoshot_4rank_exact_host(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs,
+    long slot_stride16, long inp, long out, long n_elem, long dtype,
+    long rank, long stream, long nblocks, long nthreads, long drain,
+    long acq, long pub, long gate, long gate_ctr, long chain,
+    const int* shard_weights, long pieces);
+
 static int launch_4rank_exact_twoshot(const RadArgs* a, const ArCall& c, RadStream s,
                                       bool check_ts_nb) {
     const ArInst* in = c.in;
@@ -1108,7 +1152,9 @@ static int launch_4rank_exact_twoshot(const RadArgs* a, const ArCall& c, RadStre
         if (nb > in->max_blocks) nb = in->max_blocks;
     }
     R2D_TRY("ar_twoshot_4rank_exact",
-        r2d_ar_twoshot_4rank_exact(
+        (in->host && !use_host
+             ? r2d_ar_twoshot_4rank_exact_host
+             : r2d_ar_twoshot_4rank_exact)(
             use_host ? in->peer_scratch_host[0] : in->peer_scratch[0],
             use_host ? in->peer_scratch_host[1] : in->peer_scratch[1],
             use_host ? in->peer_scratch_host[2] : in->peer_scratch[2],
@@ -1138,7 +1184,7 @@ extern "C" int r2d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
      * a shard pair fits any slot that holds the whole message. */
     const long ts_min = r2d_cfg_ar_ts_min(a);
     const long msg_bytes = (long)c.numel * in->esize;
-    const bool host_mb_fast = !in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+    const bool host_mb_fast = in->shared_host_mb && in->my_scratch_host != 0 &&
                               msg_bytes <= 393216L && msg_bytes <= in->host_slot_bytes;
     const long words16 = msg_bytes / 16;
     const int* weights = ar8_weights_for(in, c.numel);
@@ -1153,7 +1199,7 @@ extern "C" int r2d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
      * itself once the peers' pushes have landed (the kernel after the handshake is local VRAM
      * traffic); through the host mailbox the reduce reads the bytes across the link, so early
      * stays 0 and the engine releases by barrier. */
-    const bool use_host = !in->host && in->my_scratch_host != 0 &&
+    const bool use_host = in->shared_host_mb && in->my_scratch_host != 0 &&
                           msg_bytes <= in->host_slot_bytes;
     int nb = c.nblocks;
     if (use_host && in->shared_host_mb &&
@@ -2282,9 +2328,14 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
     const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
+    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+                             in->world == 4 && tail_nbt == 0 &&
+                             rows * n * 2 <= in->host_slot_bytes;
 #define R2D_AMP_REST                                                                               \
-        in->my_scratch, in->my_flags, in->my_seq,                                                  \
-        in->slot16, r2d_addr(&xi), r2d_addr(&h), (long)h.stride[0],                                \
+        (use_host_mb ? in->my_scratch_host : in->my_scratch),                                      \
+        (use_host_mb ? in->my_flags_host : in->my_flags),                                          \
+        (use_host_mb ? in->my_seq_host : in->my_seq),                                              \
+        (use_host_mb ? in->host_slot16 : in->slot16), r2d_addr(&xi), r2d_addr(&h), (long)h.stride[0], \
         r2d_addr(&po), (long)po.stride[0], r2d_addr(&cb), (long)cb.stride[0],                      \
         r2d_addr(&o), (long)o.stride[0], r2d_addr(&pre), (long)pre.stride[0],                      \
         (long)pre.stride[1], r2d_addr(&xc), (long)xc.stride[0], r2d_addr(&w),                      \
@@ -2296,8 +2347,12 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     const int e = in->world == 3
         ? r2d_ar_mhc_pcn_3rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0],
                                in->peer_flags[1], R2D_AMP_REST)
-        : r2d_ar_mhc_pcn_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-                               in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+        : r2d_ar_mhc_pcn_4rank(use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
+                               use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
+                               use_host_mb ? in->peer_scratch_host[2] : in->peer_scratch[2],
+                               use_host_mb ? in->peer_flags_host[0] : in->peer_flags[0],
+                               use_host_mb ? in->peer_flags_host[1] : in->peer_flags[1],
+                               use_host_mb ? in->peer_flags_host[2] : in->peer_flags[2],
                                R2D_AMP_REST);
 #undef R2D_AMP_REST
     if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
@@ -2367,12 +2422,23 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
     const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
+    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+                             expect_world == 4 && tail_nbt == 0 &&
+                             rows * n * 2 <= in->host_slot_bytes;
     const int e =
         expect_world == 4
             ? r2d_ar_mhc_post_4rank(
-                  in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2], in->peer_flags[0],
-                  in->peer_flags[1], in->peer_flags[2], in->my_scratch, in->my_flags, in->my_seq,
-                  in->slot16, r2d_addr(&xi), r2d_addr(&h), (long)h.stride[0],
+                  use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
+                  use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
+                  use_host_mb ? in->peer_scratch_host[2] : in->peer_scratch[2],
+                  use_host_mb ? in->peer_flags_host[0] : in->peer_flags[0],
+                  use_host_mb ? in->peer_flags_host[1] : in->peer_flags[1],
+                  use_host_mb ? in->peer_flags_host[2] : in->peer_flags[2],
+                  use_host_mb ? in->my_scratch_host : in->my_scratch,
+                  use_host_mb ? in->my_flags_host : in->my_flags,
+                  use_host_mb ? in->my_seq_host : in->my_seq,
+                  use_host_mb ? in->host_slot16 : in->slot16, r2d_addr(&xi),
+                  r2d_addr(&h), (long)h.stride[0],
                   r2d_addr(&po), (long)po.stride[0], r2d_addr(&cb),
                   (long)cb.stride[0], r2d_addr(&o), (long)o.stride[0], (int)rows, (int)n,
                   (int)hc, (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq,

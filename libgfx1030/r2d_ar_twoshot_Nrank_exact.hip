@@ -60,10 +60,10 @@ struct R2dArShardOff {
 // PIECED false fixes pieces at 1, so the unpipelined launch keeps the straight-line kernel.
 // CHAIN: the chained form's wait (before the sequence take, so a block of the next launch on the
 // instance never starts ahead of this one's) and add (r2d_chain.h); no block returns early.
-template <typename T, int LANES, int WS, bool PIECED, int FORM, bool CHAIN>
+template <typename T, int LANES, int WS, bool PIECED, int FORM, bool CHAIN, bool HOST_BCAST = false>
 __device__ __forceinline__ void r2d_ar_twoshot_wide_exact_body(
     const int4* __restrict__ in4, R2dArWidePeers<int4, WS - 1> peers,
-    const int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,
+    int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,
     int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, R2dArShardOff<WS> sh,
     int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr, int pieces_arg, long long* tl_all) {
@@ -139,8 +139,12 @@ __device__ __forceinline__ void r2d_ar_twoshot_wide_exact_body(
 #pragma unroll
       for (int l = 0; l < LANES; ++l) r2d_ar_from_f(acc[l], po[l]);
       my_out[k] = o;
+      if constexpr (HOST_BCAST) {
+        my_base[((size_t)parity * WS + rank) * (size_t)slot_stride16 + sh_max + k] = o;
+      } else {
 #pragma unroll
-      for (int p = 0; p < NPEERS; ++p) pa[p][sh_max + k] = o;  // region B
+        for (int p = 0; p < NPEERS; ++p) pa[p][sh_max + k] = o;  // region B
+      }
     }
   };
   // every peer-owned shard from my region B copies
@@ -148,7 +152,9 @@ __device__ __forceinline__ void r2d_ar_twoshot_wide_exact_body(
     const int p0 = w0 + j * pw, p1 = p0 + pw < w1 ? p0 + pw : w1;
     for (int p = 0; p < NPEERS; ++p) {
       const int owner = peers.rank[p];
-      const int4* srcB = my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride16 + sh_max;
+      const int4* srcB = HOST_BCAST
+          ? (peers.scratch[p] + ((size_t)parity * WS + owner) * (size_t)slot_stride16 + sh_max)
+          : (my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride16 + sh_max);
       int4* dst = out4 + (size_t)R2D_TS_OFF(owner);
       const int lim = p1 < R2D_TS_LEN(owner) ? p1 : R2D_TS_LEN(owner);
       for (int k = p0 + tid; k < lim; k += nt) dst[k] = srcB[k];
@@ -222,19 +228,19 @@ __device__ __forceinline__ void r2d_ar_twoshot_wide_exact_body(
 }
 
 #define R2D_ARTS_PARAMS const int4* __restrict__ in4, R2dArWidePeers<int4, WS - 1> peers,       \
-    const int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,                      \
+    int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,                            \
     int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, R2dArShardOff<WS> sh,         \
     int slot_stride16, int rank, int drain, int acq, int pub, long long* gate,                  \
     unsigned int* gate_ctr, int pieces_arg, long long* tl_all
 #define R2D_ARTS_ARGS in4, peers, my_base, my_flags, out4, seq_ctrs, sh, slot_stride16, rank,    \
     drain, acq, pub, gate, gate_ctr, pieces_arg, tl_all
-template <typename T, int LANES, int WS, bool PIECED, int FORM>
+template <typename T, int LANES, int WS, bool PIECED, int FORM, bool HOST_BCAST = false>
 __global__ void r2d_ar_twoshot_wide_exact_kernel(R2D_ARTS_PARAMS) {
-  r2d_ar_twoshot_wide_exact_body<T, LANES, WS, PIECED, FORM, false>(R2D_ARTS_ARGS);
+  r2d_ar_twoshot_wide_exact_body<T, LANES, WS, PIECED, FORM, false, HOST_BCAST>(R2D_ARTS_ARGS);
 }
-template <typename T, int LANES, int WS, bool PIECED, int FORM>
+template <typename T, int LANES, int WS, bool PIECED, int FORM, bool HOST_BCAST = false>
 __global__ void r2d_r4dchain_ar_twoshot_wide_exact(R2D_ARTS_PARAMS) {
-  r2d_ar_twoshot_wide_exact_body<T, LANES, WS, PIECED, FORM, true>(R2D_ARTS_ARGS);
+  r2d_ar_twoshot_wide_exact_body<T, LANES, WS, PIECED, FORM, true, HOST_BCAST>(R2D_ARTS_ARGS);
 }
 #undef R2D_ARTS_ARGS
 #undef R2D_ARTS_PARAMS
@@ -246,7 +252,8 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
                               long out, long n_elem, long dtype, long rank, long stream_i,
                               long nblocks, long nthreads, long drain, long acq, long pub,
                               long gate, long gate_ctr, const int* shard_weights,
-                              long pieces, long timeline, long form, bool chain = false) {
+                              long pieces, long timeline, long form, bool chain = false,
+                              bool host_bcast = false) {
   constexpr int NPEERS = WS - 1;
   if (rank < 0 || rank >= WS)
     throw std::runtime_error("all_reduce: rank " + std::to_string(rank) +
@@ -327,13 +334,22 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
   }
 
   hipStream_t st = (hipStream_t)stream_i;
-#define R2D_AR_TS_LAUNCH_F(T, LN, P, F)                                               \
-  (chain ? r2d_r4dchain_ar_twoshot_wide_exact<T, LN, WS, P, F>                            \
-         : r2d_ar_twoshot_wide_exact_kernel<T, LN, WS, P, F>)<<<nb, nt, 0, st>>>(     \
-      (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,      \
+#define R2D_AR_TS_LAUNCH_FB(T, LN, P, F, HB)                                           \
+  (chain ? r2d_r4dchain_ar_twoshot_wide_exact<T, LN, WS, P, F, HB>                     \
+         : r2d_ar_twoshot_wide_exact_kernel<T, LN, WS, P, F, HB>)<<<nb, nt, 0, st>>>(  \
+      (const int4*)inp, peers, (int4*)my_scratch, (unsigned int*)my_flags,             \
       (int4*)out, (unsigned int*)seq_ctrs, sh, (int)slot_stride16,                    \
       (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate,                    \
       (unsigned int*)gate_ctr, np, (long long*)timeline)
+#define R2D_AR_TS_LAUNCH_F(T, LN, P, F)                                                \
+  do {                                                                                 \
+    if constexpr (WS == 4) {                                                           \
+      if (host_bcast) R2D_AR_TS_LAUNCH_FB(T, LN, P, F, true);                          \
+      else R2D_AR_TS_LAUNCH_FB(T, LN, P, F, false);                                    \
+    } else {                                                                           \
+      R2D_AR_TS_LAUNCH_FB(T, LN, P, F, false);                                         \
+    }                                                                                  \
+  } while (0)
 #define R2D_AR_TS_LAUNCH_P(T, LN, P)                                                  \
   do {                                                                                \
     if constexpr (WS == 8) {                                                          \
@@ -359,6 +375,7 @@ static void ar_twoshot_launch(const long* peer_scratch, const long* peer_flags, 
 #undef R2D_AR_TS_LAUNCH
 #undef R2D_AR_TS_LAUNCH_P
 #undef R2D_AR_TS_LAUNCH_F
+#undef R2D_AR_TS_LAUNCH_FB
 }
 
 void r2d_ar_twoshot_3rank_exact(long peer_scratch0, long peer_scratch1, long peer_flags0,
@@ -386,6 +403,21 @@ void r2d_ar_twoshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
   ar_twoshot_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                        dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr,
                        shard_weights, pieces, 0L, 0L, chain != 0);
+}
+
+extern "C" void r2d_ar_twoshot_4rank_exact_host(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs,
+    long slot_stride16, long inp, long out, long n_elem, long dtype,
+    long rank, long stream, long nblocks, long nthreads, long drain,
+    long acq, long pub, long gate, long gate_ctr, long chain,
+    const int* shard_weights, long pieces) {
+  const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  ar_twoshot_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
+                       dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr,
+                       shard_weights, pieces, 0L, 0L, chain != 0, true);
 }
 
 // ---- Split-kernel 4-rank coarse-scratch two-shot exact (gfx1030) ----

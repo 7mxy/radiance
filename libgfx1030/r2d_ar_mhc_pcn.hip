@@ -196,10 +196,16 @@ __device__ __forceinline__ void ar_mhc_pcn_wide_body(R2D_ARMHC_ARGS_DECL) {
         ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
     const int wpr = (int)(n >> 3);
     const int4* const in4 = (const int4*)x;
-    for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
-        const int4 v = in4[k];
+    const bool shared_mb = (peers.scratch[0] == my_base);
+    if (shared_mb) {
+        int4* const dst = ps[0];
+        for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) dst[k] = in4[k];
+    } else {
+        for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
+            const int4 v = in4[k];
 #pragma unroll
-        for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+            for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+        }
     }
 
     r2d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
@@ -931,10 +937,16 @@ __device__ __forceinline__ void ar_mhc_post_wide_body(R2D_AMP_POST_DECL) {
         ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
     const int wpr = (int)(n >> 3);
     const int4* const in4 = (const int4*)x;
-    for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
-        const int4 v = in4[k];
+    const bool shared_mb = (peers.scratch[0] == my_base);
+    if (shared_mb) {
+        int4* const dst = ps[0];
+        for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) dst[k] = in4[k];
+    } else {
+        for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
+            const int4 v = in4[k];
 #pragma unroll
-        for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+            for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+        }
     }
 
     r2d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);

@@ -1019,84 +1019,6 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
     if (CH::on) r2d_chain_done();
 }
 
-template <int HC, int R, int WV, class CH>
-__global__ __launch_bounds__(32 * WV) void mix_split_vec8_kernel(const uint16_t* h, long hp,
-                                                                 const float* fn, long fp,
-                                                                 float* part, int width,
-                                                                 int chunks, long rows) {
-    if (CH::on) r2d_chain_wait_vec();
-    constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV;
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, chunk = blockIdx.x;
-    const int c0 = chunk * kMixCols;
-    const bool sq = wave == MIX % WV;
-    const float* wr[JW];
-#pragma unroll
-    for (int q = 0; q < JW; ++q) {
-        const int j = wave + WV * q;
-        wr[q] = fn + (long)(j < MIX ? j : 0) * fp;
-    }
-    for (long g = blockIdx.y; g * R < rows; g += gridDim.y) {
-        const long r0 = g * R;
-        const int nr = (int)(rows - r0 < R ? rows - r0 : R);
-        float acc[JW + 1][R];
-#pragma unroll
-        for (int q = 0; q <= JW; ++q)
-#pragma unroll
-            for (int r = 0; r < R; ++r) acc[q][r] = 0.0f;
-#pragma unroll 1
-        for (int t = 0; t < kMixCols / 256; ++t) {
-            const int col0 = c0 + t * 256 + lane * 8;
-            uint4 hv[R];
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                const uint16_t* hr = h + (r0 + (r < nr ? r : 0)) * hp;
-                hv[r] = *reinterpret_cast<const uint4*>(hr + col0);
-            }
-#pragma unroll
-            for (int q = 0; q < JW; ++q) {
-                const float4 w0 = *reinterpret_cast<const float4*>(wr[q] + col0);
-                const float4 w1 = *reinterpret_cast<const float4*>(wr[q] + col0 + 4);
-                const float wf[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
-#pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    if (r < nr) {
-                        const uint32_t hw[4] = { hv[r].x, hv[r].y, hv[r].z, hv[r].w };
-#pragma unroll
-                        for (int e = 0; e < 8; ++e) {
-                            const float v = ds_bf((uint16_t)(hw[e >> 1] >> (16 * (e & 1))));
-                            acc[q][r] += v * wf[e];
-                        }
-                    }
-                }
-            }
-            if (sq) {
-#pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    if (r < nr) {
-                        const uint32_t hw[4] = { hv[r].x, hv[r].y, hv[r].z, hv[r].w };
-#pragma unroll
-                        for (int e = 0; e < 8; ++e) {
-                            const float v = ds_bf((uint16_t)(hw[e >> 1] >> (16 * (e & 1))));
-                            acc[JW][r] += v * v;
-                        }
-                    }
-                }
-            }
-        }
-#pragma unroll
-        for (int q = 0; q <= JW; ++q) {
-            const int j = q < JW ? wave + WV * q : MIX;
-            if (q < JW ? j >= MIX : !sq) continue;
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                const float s = r2d_wave_sum(acc[q][r]);
-                if (!lane && r < nr) part[((r0 + r) * S + j) * chunks + chunk] = s;
-            }
-        }
-    }
-    if (CH::on) r2d_chain_done();
-}
-
 #define DS_MIX_FINISH_PARAMS                                                                       \
     const float* part, int chunks, MixOut o, long rows
 template <int HC>
@@ -1201,20 +1123,11 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
         // Rows a wave keeps (its sums' registers), and the fastest split per height on gfx1201
         // (n 5120, hc 4): one row up to 8, four rows 4 steps up to 24, then eight.
         constexpr int RB = HC <= 4 ? 8 : HC <= 6 ? 4 : 2, RM = RB < 4 ? RB : 4;
-        const bool vec8 = (o.width % kMixCols == 0) && ((long)h.stride[0] & 7) == 0 &&
-                          ((long)fn.stride[0] & 7) == 0 &&
-                          (((uintptr_t)h.data | (uintptr_t)fn.data) & 15u) == 0u;
 #define MIX_SPLIT(RS, TS)                                                                          \
-    (vec8 ? R2D_CH_EMIT(chain, stream, (mix_split_vec8_kernel<HC, ((RS) <= 4 ? (RS) : 4), 8, CH>), \
-                        dim3((unsigned)chunks,                                                     \
-                             grid_rows((rows + ((RS) <= 4 ? (RS) : 4) - 1) / ((RS) <= 4 ? (RS) : 4))), \
-                        dim3(256), 0, (const uint16_t*)h.data, (long)h.stride[0],                  \
-                        (const float*)fn.data, (long)fn.stride[0], part, o.width, (int)chunks,     \
-                        rows)                                                                      \
-          : R2D_CH_EMIT(chain, stream, (mix_split_kernel<HC, RS, 8, TS, CH>),                      \
-                        dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), dim3(256), 0, \
-                        (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,         \
-                        (long)fn.stride[0], part, o.width, (int)chunks, rows))
+    R2D_CH_EMIT(chain, stream, (mix_split_kernel<HC, RS, 8, TS, CH>),                              \
+                dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), dim3(256), 0,         \
+                (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,                 \
+                (long)fn.stride[0], part, o.width, (int)chunks, rows)
         const int rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
                        : rows <= 24 ? MIX_SPLIT(RM, 4)
                                     : MIX_SPLIT(RB, 4);
