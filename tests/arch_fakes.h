@@ -520,6 +520,11 @@ extern "C" int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_
     for (int64_t e = 0; e < n && e < (int64_t)it->second.size(); ++e) share[e] = it->second[(size_t)e];
     return RAD_OK;
 }
+extern "C" int rad_expert_profile_prefill(RadBuilder* b, int layer, float* share, int64_t n) {
+    if (!b || !share || n < 0) return RAD_E_INVAL;
+    for (int64_t e = 0; e < n; ++e) share[e] = 0.0f;
+    return RAD_E_NOTFOUND;
+}
 extern "C" int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g) {
     if (!b || g == 0 || g > b->kv_groups.size()) return RAD_E_INVAL;
     if (b->kv_groups[g - 1].replicated) return RAD_E_INVAL;

@@ -1347,29 +1347,42 @@ static int embed_planes_impl(const RadArgs* a) {
     const int64_t ss = laststride(sc);
 #if AVX_LEVEL >= 3
     const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
+#elif AVX_LEVEL >= 2
+    const bool vec = cdt == RAD_U4 && tab && E % 8 == 0 && G % 8 == 0;
 #endif
 
-#ifdef _OPENMP
     const int ws = a->world_size > 1 ? a->world_size : 1;
+#ifdef _OPENMP
     const int ep_team = avx_par_forced() ? avx_team_size() : std::max(1, avx_team_size() / ws);
 #else
     const int ep_team = 1;
 #endif
-    const bool par_decode = M >= 192 && M * E >= 30720 && ep_team > 1;
+    const bool par_decode = M >= 32 && M * E >= 8192 && ep_team > 1;
 #if AVX_LEVEL >= 1
     const int64_t sb_bytes = ss > 0
         ? ((E / G - 1) * ss + 1) * std::max<int64_t>(1, rad_dtype_bits(sc->dtype) / 8)
         : 0;
 #endif
+    const int n_chunks = (ws > 1 && a->rank >= 0 && a->rank < ws && M >= ws) ? ws : 1;
 
+    /* Match row_prefetch_run's rank-quarter sharding so each rank faults its own prefetched slice
+     * first instead of all ranks colliding on the same cold pages or overtaking madvise. */
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if(par_decode || avx_par_forced()) num_threads(ep_team)
+    #pragma omp parallel if(par_decode || avx_par_forced()) num_threads(ep_team)
+    {
 #else
     (void)par_decode;
 #endif
-    for (int64_t m = 0; m < M; ++m) {
+    for (int q = 0; q < n_chunks; ++q) {
+        const int r = n_chunks > 1 ? (a->rank + q) % n_chunks : 0;
+        const int64_t q_lo = n_chunks > 1 ? (M * (int64_t)r) / (int64_t)n_chunks : 0;
+        const int64_t q_hi = n_chunks > 1 ? (M * (int64_t)(r + 1)) / (int64_t)n_chunks : M;
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int64_t m = q_lo; m < q_hi; ++m) {
 #if AVX_LEVEL >= 1
-        if (m + 4 < M) {
+            if (m + 4 < q_hi) {
             const int64_t pf_id = ldi(tok, offlin(tok, m + 4)) - voff;
             if (pf_id >= 0 && pf_id < V) {
                 const uint8_t* pf_row = (const uint8_t*)cd->data + pf_id * rb;
@@ -1411,6 +1424,31 @@ static int embed_planes_impl(const RadArgs* a) {
             out_row(x, xb, E, s);
             continue;
         }
+#elif AVX_LEVEL >= 2
+        if (vec) {
+            const __m256 lut_lo = _mm256_loadu_ps(lut);
+            const __m256 lut_hi = _mm256_loadu_ps(lut + 8);
+            const __m256 mv = _mm256_set1_ps(mult);
+            const __m256i lo4 = _mm256_set1_epi32(15);
+            const __m256i odd = _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4);
+            for (int64_t g = 0; g < E; g += G) {
+                const __m256 sv = _mm256_set1_ps(ldt(sc, sb + (g / G) * ss));
+                for (int64_t i = g; i < g + G; i += 8) {
+                    uint32_t w;
+                    std::memcpy(&w, row + i / 2, sizeof w);
+                    const __m128i b = _mm_cvtsi32_si128((int)w);
+                    const __m256i d = _mm256_cvtepu8_epi32(_mm_unpacklo_epi8(b, b));
+                    const __m256i ix = _mm256_and_si256(_mm256_srlv_epi32(d, odd), lo4);
+                    const __m256 lo = _mm256_permutevar8x32_ps(lut_lo, ix);
+                    const __m256 hi = _mm256_permutevar8x32_ps(lut_hi, ix);
+                    const __m256 mask = _mm256_castsi256_ps(_mm256_slli_epi32(ix, 28));
+                    const __m256 v = _mm256_blendv_ps(lo, hi, mask);
+                    _mm256_storeu_ps(s + i, _mm256_mul_ps(_mm256_mul_ps(v, sv), mv));
+                }
+            }
+            out_row(x, xb, E, s);
+            continue;
+        }
 #endif
         for (int64_t i = 0; i < E; ++i) {
             int code;
@@ -1424,7 +1462,11 @@ static int embed_planes_impl(const RadArgs* a) {
             s[i] = v * ldt(sc, sb + (i / G) * ss) * mult;
         }
         out_row(x, xb, E, s);
+        }
     }
+#ifdef _OPENMP
+    }
+#endif
     return RAD_OK;
 }
 

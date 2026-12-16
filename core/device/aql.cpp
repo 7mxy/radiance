@@ -3399,8 +3399,17 @@ struct KfdCreateQueue {
     uint32_t ctx_save_restore_size, ctl_stack_size, sdma_engine_id, metadata_ring_size;
 };
 static_assert(sizeof(KfdCreateQueue) == 96, "the KFD 1.22 create-queue layout");
+constexpr uint32_t kKfdQueueSdma = 0x1;
 constexpr uint32_t kKfdQueueSdmaByEngine = 0x4;
 constexpr unsigned long kKfdCreateQueue = _IOWR(AMDKFD_IOCTL_BASE, 0x02, KfdCreateQueue);
+struct KfdCreateQueue14 {
+    uint64_t ring_base_address, write_pointer_address, read_pointer_address, doorbell_offset;
+    uint32_t ring_size, gpu_id, queue_type, queue_percentage, queue_priority, queue_id;
+    uint64_t eop_buffer_address, eop_buffer_size, ctx_save_restore_address;
+    uint32_t ctx_save_restore_size, ctl_stack_size;
+};
+static_assert(sizeof(KfdCreateQueue14) == 88, "the KFD 1.14 create-queue layout");
+constexpr unsigned long kKfdCreateQueue14 = _IOWR(AMDKFD_IOCTL_BASE, 0x02, KfdCreateQueue14);
 
 struct DmaBo {
     char*    va = nullptr;
@@ -3580,10 +3589,36 @@ bool dma_open(int ord, DmaQueue* q, std::string* why, uint32_t engine = 0, bool 
     a.queue_percentage = KFD_MAX_QUEUE_PERCENTAGE;
     a.queue_priority = KFD_MAX_QUEUE_PRIORITY;
     if (ioctl(G().kfd, kKfdCreateQueue, &a) < 0) {
-        *why = fmt("the driver refused an SDMA queue: %s", std::strerror(errno));
-        dma_bo_free(gpu_id, &q->ptrs);
-        dma_bo_free(gpu_id, &q->ring);
-        return false;
+        const int err0 = errno;
+        bool created = false;
+        if (err0 == 524 || err0 == EOPNOTSUPP || err0 == EINVAL) {
+            a.queue_type = kKfdQueueSdma;
+            a.sdma_engine_id = 0;
+            if (ioctl(G().kfd, kKfdCreateQueue, &a) >= 0) {
+                created = true;
+            } else if (errno == 524 || errno == EOPNOTSUPP || errno == EINVAL) {
+                KfdCreateQueue14 a14{};
+                a14.ring_base_address = a.ring_base_address;
+                a14.ring_size = a.ring_size;
+                a14.read_pointer_address = a.read_pointer_address;
+                a14.write_pointer_address = a.write_pointer_address;
+                a14.gpu_id = a.gpu_id;
+                a14.queue_type = kKfdQueueSdma;
+                a14.queue_percentage = a.queue_percentage;
+                a14.queue_priority = a.queue_priority;
+                if (ioctl(G().kfd, kKfdCreateQueue14, &a14) >= 0) {
+                    a.queue_id = a14.queue_id;
+                    a.doorbell_offset = a14.doorbell_offset;
+                    created = true;
+                }
+            }
+        }
+        if (!created) {
+            *why = fmt("the driver refused an SDMA queue: %s", std::strerror(errno));
+            dma_bo_free(gpu_id, &q->ptrs);
+            dma_bo_free(gpu_id, &q->ring);
+            return false;
+        }
     }
     q->qid = a.queue_id;
     /* The offset names the process's doorbell page and, in its low bits, this queue's doorbell in it. */
@@ -5090,16 +5125,48 @@ int pinned_host_numa_node() {
     return env_node;
 }
 
-/* MPOL_PREFERRED | MPOL_F_STATIC_NODES, the policy ROCr's host allocations use. On refusal (seccomp
- * blocking mbind, a node without memory) pages land on the first-touching node, a placement cost
- * only: warn once and continue. */
+/* Reclaimable bytes on NUMA node `node` (MemFree + FilePages) from sysfs meminfo, or -1 if
+ * unavailable. Used to decide whether strict MPOL_BIND is safe without exhausting the node. */
+static int64_t numa_node_reclaimable_bytes(int node) {
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/meminfo", node);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return -1;
+    int64_t free_kb = 0, file_kb = 0;
+    bool have_free = false, have_file = false;
+    char line[256];
+    while (std::fgets(line, sizeof line, f)) {
+        long long kb = 0;
+        if (std::sscanf(line, "Node %*d MemFree: %lld kB", &kb) == 1) {
+            free_kb = kb;
+            have_free = true;
+        } else if (std::sscanf(line, "Node %*d FilePages: %lld kB", &kb) == 1) {
+            file_kb = kb;
+            have_file = true;
+        }
+    }
+    std::fclose(f);
+    if (!have_free) return -1;
+    return (free_kb + (have_file ? file_kb : 0)) * 1024LL;
+}
+
+/* Bind large pinned host pools locally to `node` (reclaiming clean page cache instead of spilling
+ * across sockets) when the node has >= len + 4 GiB reclaimable memory, falling back to
+ * MPOL_PREFERRED | MPOL_F_STATIC_NODES otherwise. */
 void prefer_numa_node(void* p, int64_t len, int node) {
     constexpr int kMaxNodes = 1024;
     constexpr int kBits = 8 * (int)sizeof(unsigned long);
     if (node < 0 || node >= kMaxNodes) return;
     unsigned long mask[kMaxNodes / kBits] = {};
     mask[node / kBits] |= 1ul << (node % kBits);
-    constexpr int kMpolPreferred = 1, kMpolStaticNodes = 1 << 15;
+    constexpr int kMpolPreferred = 1, kMpolBind = 2, kMpolStaticNodes = 1 << 15;
+    if (len >= (16LL << 20)) {
+        const int64_t avail = numa_node_reclaimable_bytes(node);
+        if (avail >= len + (4LL << 30) &&
+            ::syscall(SYS_mbind, p, (unsigned long)len, kMpolBind | kMpolStaticNodes, mask,
+                      (unsigned long)kMaxNodes + 1, 0u) == 0)
+            return;
+    }
     if (::syscall(SYS_mbind, p, (unsigned long)len, kMpolPreferred | kMpolStaticNodes, mask,
                   (unsigned long)kMaxNodes + 1, 0u) == 0)
         return;

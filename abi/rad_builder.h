@@ -754,6 +754,10 @@ int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order, int6
  * Additive export; RAD_ABI_VERSION does not move. */
 int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n);
 
+/* Prefill-hot counterpart from `--expert-profile` (zero where absent). Returns RAD_OK, or
+ * RAD_E_NOTFOUND when no prefill profile exists for the layer. Additive export. */
+int rad_expert_profile_prefill(RadBuilder* b, int layer, float* share, int64_t n);
+
 /* This rank keeps no cache for the group. The group is still declared as on every other rank (the
  * scheduler indexes groups by position and one block table serves every rank, so it must exist
  * with the same block size and layers), but no pool is carved for it. For a rank the geometry

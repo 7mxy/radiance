@@ -91,13 +91,22 @@ struct RowPrefetchScratch {
  * (nothing is emitted then). Without syscalls, so the page arithmetic is testable on its own.
  * An `emit` that returns bool stops the walk by returning false (the pages emitted so far are
  * returned); one that returns void sees every run. */
+/* Rows [0, m) of `ids` (or sub-range [i0, i1)) read through `rp` against bound tensors `t`. */
+template <class Emit>
+int64_t row_page_runs_range(const RowPrefetch& rp, const RadTensor& ids, int64_t i0, int64_t i1,
+                            const RadTensor* t, int64_t page, RowPrefetchScratch* s, Emit&& emit);
+
 template <class Emit>
 int64_t row_page_runs(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,
-                      int64_t page, RowPrefetchScratch* s, Emit&& emit);
+                      int64_t page, RowPrefetchScratch* s, Emit&& emit) {
+    return row_page_runs_range(rp, ids, 0, m, t, page, s, std::forward<Emit>(emit));
+}
 
-/* row_page_runs with madvise(MADV_WILLNEED) as the emitter: pages advised (>= 0), or -1. */
+/* row_page_runs / row_page_runs_range with madvise(MADV_WILLNEED) as the emitter. */
 int64_t row_prefetch(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,
                      RowPrefetchScratch* s);
+int64_t row_prefetch_range(const RowPrefetch& rp, const RadTensor& ids, int64_t i0, int64_t i1,
+                           const RadTensor* t, RowPrefetchScratch* s);
 
 /* The system's page size, read once. */
 int64_t row_prefetch_page();
@@ -124,7 +133,11 @@ public:
     RowPrefetchWorker(const RowPrefetchWorker&) = delete;
     RowPrefetchWorker& operator=(const RowPrefetchWorker&) = delete;
     ~RowPrefetchWorker();
-    void    start(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t);
+    void    start(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t) {
+        start_range(rp, ids, 0, m, t);
+    }
+    void    start_range(const RowPrefetch& rp, const RadTensor& ids, int64_t i0, int64_t i1,
+                        const RadTensor* t);
     int64_t finish();
     bool    busy() const { return busy_.load(std::memory_order_acquire); }
 
@@ -139,7 +152,7 @@ private:
     RowPrefetch             rp_{};
     RadTensor               ids_{};
     RadTensor               t_[kRowTablesMax]{};
-    int64_t                 m_ = 0, pages_ = 0;
+    int64_t                 i0_ = 0, i1_ = 0, pages_ = 0;
     RowPrefetchScratch      s_;
 };
 
@@ -152,9 +165,10 @@ bool row_id_at(const RadTensor& ids, int64_t i, int64_t* out);
 void row_runs_merge(std::vector<PageRun>* runs);
 
 template <class Emit>
-int64_t row_page_runs(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,
-                      int64_t page, RowPrefetchScratch* s, Emit&& emit) {
-    if (rp.n <= 0 || m <= 0 || page <= 0 || !ids.data) return 0;
+int64_t row_page_runs_range(const RowPrefetch& rp, const RadTensor& ids, int64_t i0, int64_t i1,
+                            const RadTensor* t, int64_t page, RowPrefetchScratch* s, Emit&& emit) {
+    if (i0 < 0) i0 = 0;
+    if (rp.n <= 0 || i1 <= i0 || page <= 0 || !ids.data) return 0;
     int64_t probe;
     if (!row_id_at(ids, 0, &probe)) return -1;
     const uintptr_t mask = ~(uintptr_t)(page - 1);
@@ -174,7 +188,7 @@ int64_t row_page_runs(const RowPrefetch& rp, const RadTensor& ids, int64_t m, co
         s->runs.clear();
     };
     const size_t cap = s->cap ? s->cap : 1024;
-    for (int64_t i = 0; i < m && go; ++i) {
+    for (int64_t i = i0; i < i1 && go; ++i) {
         int64_t id;
         row_id_at(ids, i, &id);
         id -= rp.voff;

@@ -271,12 +271,12 @@ struct Dec {
         }
     }
 
-    __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live) {
-        Raw r;
+    __device__ static void fetch_d(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live,
+                                 uint32_t (&d)[ND]) {
         constexpr size_t ub = 4u * LANE_BITS;
         const uint8_t* unit = c.W + ((size_t)rt * c.nkb + kb) * ub;
         if constexpr (ALIGNED) {
-            load_dw<ND>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
+            load_dw<ND>(d, unit + (size_t)lane * (LANE_BITS / 8u), live);
         } else {
             const uint32_t off = lane * (LANE_BITS / 8u);   /* LANE_BITS is whole bytes */
             uint32_t w[ND];
@@ -284,8 +284,14 @@ struct Dec {
             const uint32_t sh = (off & 3u) * 8u;
 #pragma unroll
             for (uint32_t i = 0; i < ND; ++i)
-                r.d[i] = __builtin_amdgcn_alignbit(i + 1u < ND ? w[i + 1u] : 0u, w[i], sh);
+                d[i] = __builtin_amdgcn_alignbit(i + 1u < ND ? w[i + 1u] : 0u, w[i], sh);
         }
+    }
+
+    __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live) {
+        Raw r;
+        constexpr size_t ub = 4u * LANE_BITS;
+        fetch_d(c, rt, kb, lane, live, r.d);
         if constexpr (TR) {
             static_assert(!TR || (pbit(1) + F::L - B <= 32u && pbit(2) + F::L - B <= 32u &&
                                   pbit(3) + F::L - B <= 32u),
@@ -293,8 +299,17 @@ struct Dec {
             const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
             const uint32_t R2D_IQR_GADDR* up = r2d_gptr<uint32_t>(c.W + ((size_t)rp * c.nkb + kb) * ub +
                                                                   (size_t)lane * (LANE_BITS / 8u));
+            if constexpr (B == 2u) {
+                if (live) {
+                    const uint4 v = *r2d_gptr<uint4>(up);
+                    r.p[0] = v.x; r.p[1] = v.y; r.p[2] = v.z; r.p[3] = v.w;
+                } else {
+                    r.p[0] = r.p[1] = r.p[2] = r.p[3] = 0u;
+                }
+            } else {
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
+                for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
+            }
         } else {
             r.p[0] = 0u;
         }

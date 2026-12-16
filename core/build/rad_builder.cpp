@@ -1138,6 +1138,19 @@ int Builder::expert_profile(int layer, float* share, int64_t n) const {
     return any ? RAD_OK : RAD_E_NOTFOUND;
 }
 
+int Builder::expert_profile_prefill(int layer, float* share, int64_t n) const {
+    if (!share || n < 0) return RAD_E_INVAL;
+    for (int64_t e = 0; e < n; ++e) share[e] = 0.0f;
+    bool any = false;
+    for (int64_t i = 0; i < n_profile_; ++i) {
+        const RadFileProfile& p = profile_[i];
+        if (p.layer != layer || p.expert < 0 || p.expert >= n || p.reserved <= 0.0f) continue;
+        share[p.expert] = p.reserved;
+        any = true;
+    }
+    return any ? RAD_OK : RAD_E_NOTFOUND;
+}
+
 int Builder::kv_group_zero(rad_kvgroup h) {
     if (finished_) { err(RAD_E_STATE, "kv_group_zero after declare finished"); return RAD_E_STATE; }
     if (h == 0 || h >= prog_.kv_groups.size()) return RAD_E_INVAL;
@@ -3227,6 +3240,11 @@ int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order, int6
 int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n) {
     if (!b) return RAD_E_INVAL;
     return B(b)->expert_profile(layer, share, n);
+}
+
+int rad_expert_profile_prefill(RadBuilder* b, int layer, float* share, int64_t n) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->expert_profile_prefill(layer, share, n);
 }
 
 int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g) {

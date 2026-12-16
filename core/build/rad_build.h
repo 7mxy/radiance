@@ -158,6 +158,7 @@ public:
                                 const int64_t* total, int n);
     int weight_row_order(rad_weight w, const int32_t* order, int64_t n);
     int expert_profile(int layer, float* share, int64_t n) const;
+    int expert_profile_prefill(int layer, float* share, int64_t n) const;
     /* --expert-profile's entries (layer, model-wide expert, share), which rad_expert_profile hands
      * the plugin. Set before the plugin declares; the caller keeps them alive. Null: none. */
     void set_expert_profile(const RadFileProfile* p, int64_t n) { profile_ = p; n_profile_ = n; }

@@ -536,9 +536,12 @@ int xs_profile_load(const std::string& path, std::vector<RadFileProfile>* out, i
     const Json* draft = j["counts"].contains("draft") && j["counts"]["draft"].is_array()
                             ? &j["counts"]["draft"]
                             : nullptr;
+    const Json* prefill = j["counts"].contains("prefill") && j["counts"]["prefill"].is_array()
+                              ? &j["counts"]["prefill"]
+                              : nullptr;
     int64_t kept = 0, from_draft = 0;
-    /* One layer's shares: false when the layer has no selections in `row`. */
-    auto layer = [&](const Json& row, const char* kind, size_t l, int* rc) {
+    /* One layer's shares: false when the layer has no decode selections in `row`. */
+    auto layer = [&](const Json& row, const Json* pf_row, const char* kind, size_t l, int* rc) {
         /* Counts are unsigned. The arithmetic read casts: a negative read as uint64_t wraps to
          * nearly 2^64, and a wrapped count reads as a share near 100%, steering the planner's
          * pinning at whatever the file's author named. The file is refused by name instead. */
@@ -552,27 +555,46 @@ int xs_profile_load(const std::string& path, std::vector<RadFileProfile>* out, i
             }
         uint64_t sum = 0;
         for (const auto& c : row) sum += c.get<uint64_t>();
-        if (sum == 0) return false;
+        const Json* pf_use = (pf_row && pf_row->is_array() && pf_row->size() == row.size())
+                                 ? pf_row
+                                 : nullptr;
+        uint64_t pf_sum = 0;
+        if (pf_use) {
+            for (size_t e = 0; e < pf_use->size(); ++e) {
+                if (!(*pf_use)[e].is_number_unsigned()) {
+                    RAD_ERR("--expert-profile: %s carries a negative or fractional count at prefill "
+                            "layer %zu expert %zu; the format's counts are unsigned",
+                            path.c_str(), l, e);
+                    *rc = RAD_E_INVAL;
+                    return false;
+                }
+                pf_sum += (*pf_use)[e].get<uint64_t>();
+            }
+        }
+        if (sum == 0 && pf_sum == 0) return false;
         for (size_t e = 0; e < row.size(); ++e) {
             const uint64_t n = row[e].get<uint64_t>();
-            if (n == 0) continue;
+            const uint64_t pn = pf_use ? (*pf_use)[e].get<uint64_t>() : 0;
+            if (n == 0 && pn == 0) continue;
             RadFileProfile p{};
             p.layer = (int32_t)l;
             p.expert = (int32_t)e;
-            p.share = (float)((double)n / (double)sum);
+            p.share = sum ? (float)((double)n / (double)sum) : 0.0f;
+            p.reserved = pf_sum ? (float)((double)pn / (double)pf_sum) : 0.0f;
             out->push_back(p);
             ++kept;
         }
-        return true;
+        return sum > 0;
     };
     for (size_t l = 0; l < rows.size(); ++l) {
         int rc = RAD_OK;
-        const bool got = rows[l].is_array() && layer(rows[l], "decode", l, &rc);
+        const Json* pf_l = (prefill && l < prefill->size()) ? &(*prefill)[l] : nullptr;
+        const bool got = rows[l].is_array() && layer(rows[l], pf_l, "decode", l, &rc);
         if (rc != RAD_OK) return rc;
         if (got || trunk < 0 || (int64_t)l < trunk || !draft || l >= draft->size() ||
             !(*draft)[l].is_array())
             continue;
-        if (layer((*draft)[l], "draft", l, &rc)) ++from_draft;
+        if (layer((*draft)[l], nullptr, "draft", l, &rc)) ++from_draft;
         if (rc != RAD_OK) return rc;
     }
     if (from_draft > 0)
