@@ -770,6 +770,7 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
 
     __shared__ __attribute__((aligned(16))) uint32_t sA[32][16];
     __shared__ __attribute__((aligned(16))) uint32_t sW[32][128];
+    __shared__ __attribute__((aligned(16))) uint32_t sP[8][32][4];
     __shared__ int32_t s_tok[16];
     __shared__ float s_xs[16];
 
@@ -786,6 +787,13 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
     const uint32_t A_mad = ab[0], B_mad = ab[1];
     const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
 
+    const uint32_t wm = wave >> 2, wn = wave & 3u;
+    const uint32_t ty = lane >> 3, tx = lane & 7u;
+    const bool w_act = (wm * 8u < nrows);
+    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
+    const bool w_live = (j0 + wave * 16u) < fc;
+    const bool sp_ok = (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
+
     if (tid < 16u) {
         int32_t tk = -1;
         if (tid < nrows) {
@@ -794,13 +802,17 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
         }
         s_tok[tid] = tk;
     }
+    typename D::Raw cur{};
+    if (c.nkb > 0u) {
+        if (sp_ok) {
+            D::fetch_d(c, rt, 0u, lane, w_live, cur.d);
+            *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                             cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+        } else {
+            cur = D::fetch(c, rt, 0u, lane, w_live);
+        }
+    }
     lds_barrier();
-
-    const uint32_t wm = wave >> 2, wn = wave & 3u;
-    const uint32_t ty = lane >> 3, tx = lane & 7u;
-    const bool w_act = (wm * 8u < nrows);
-    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
-    const bool w_live = (j0 + wave * 16u) < fc;
 
     const uint32_t arow = tid >> 3, aseg = tid & 7u;
     const uint32_t ax = arow ^ (aseg << 1), ak = aseg * 4u;
@@ -820,12 +832,21 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
     }
     uint32_t nflush = 0;
 
-    typename D::Raw cur = D::fetch(c, rt, 0u, lane, w_live && (c.nkb > 0u));
     v4u a_pre = (aok && c.nkb > 0u) ? *(iqr_g4)(asrc) : v4u{ 0u, 0u, 0u, 0u };
     float xs_pre = (aok_t && c.nkb > 0u) ? astp[0] : 0.0f;
 
     for (uint32_t kb = 0; kb < c.nkb; ++kb) {
-        if (kb > 0u) lds_barrier();
+        if (kb > 0u) {
+            if (sp_ok) {
+                *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                                 cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+            }
+            lds_barrier();
+        }
+        if (sp_ok) {
+            const v4u pv = *(const v4u*)&sP[(wave + 7u) & 7u][lane][0];
+            cur.p[0] = pv[0]; cur.p[1] = pv[1]; cur.p[2] = pv[2]; cur.p[3] = pv[3];
+        }
         const uint32_t xorb_w = (lane & 7u) << 2;
         if (w_live) {
             uint32_t cw[4][D::NW], mw[4][D::NW];
@@ -865,7 +886,11 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
 
         if (kb + 1u < c.nkb) {
             const uint32_t kbn = kb + 1u;
-            cur = D::fetch(c, rt, kbn, lane, w_live);
+            if (sp_ok) {
+                D::fetch_d(c, rt, kbn, lane, w_live, cur.d);
+            } else {
+                cur = D::fetch(c, rt, kbn, lane, w_live);
+            }
             if (aok) a_pre = *(iqr_g4)(asrc + kbn * 128u);
             if (aok_t) xs_pre = astp[kbn >> ash];
         }
@@ -1032,6 +1057,7 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
 
     __shared__ __attribute__((aligned(16))) uint32_t sA[32][32];
     __shared__ __attribute__((aligned(16))) uint32_t sW[32][128];
+    __shared__ __attribute__((aligned(16))) uint32_t sP[8][32][4];
     __shared__ int32_t s_tok[32];
     __shared__ float s_xs[32];
 
@@ -1048,6 +1074,13 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
     const uint32_t A_mad = ab[0], B_mad = ab[1];
     const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
 
+    const uint32_t wm = wave >> 1, wn = wave & 1u;
+    const uint32_t ty = lane >> 4, tx = lane & 15u;
+    const bool w_act = (wm * 8u < nrows);
+    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
+    const bool w_live = (j0 + wave * 16u) < fc;
+    const bool sp_ok = (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
+
     if (tid < 32u) {
         int32_t tk = -1;
         if (tid < nrows) {
@@ -1056,13 +1089,17 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
         }
         s_tok[tid] = tk;
     }
+    typename D::Raw cur{};
+    if (c.nkb > 0u) {
+        if (sp_ok) {
+            D::fetch_d(c, rt, 0u, lane, w_live, cur.d);
+            *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                             cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+        } else {
+            cur = D::fetch(c, rt, 0u, lane, w_live);
+        }
+    }
     lds_barrier();
-
-    const uint32_t wm = wave >> 1, wn = wave & 1u;
-    const uint32_t ty = lane >> 4, tx = lane & 15u;
-    const bool w_act = (wm * 8u < nrows);
-    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
-    const bool w_live = (j0 + wave * 16u) < fc;
 
     const uint32_t arow = tid >> 3, aseg = tid & 7u;
     const uint32_t ax = arow ^ (aseg << 2), ak = aseg * 4u;
@@ -1082,12 +1119,21 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
     }
     uint32_t nflush = 0;
 
-    typename D::Raw cur = D::fetch(c, rt, 0u, lane, w_live && (c.nkb > 0u));
     v4u a_pre = (aok && c.nkb > 0u) ? *(iqr_g4)(asrc) : v4u{ 0u, 0u, 0u, 0u };
     float xs_pre = (tid < 32u && aok_t && c.nkb > 0u) ? astp[0] : 0.0f;
 
     for (uint32_t kb = 0; kb < c.nkb; ++kb) {
-        if (kb > 0u) lds_barrier();
+        if (kb > 0u) {
+            if (sp_ok) {
+                *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                                 cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+            }
+            lds_barrier();
+        }
+        if (sp_ok) {
+            const v4u pv = *(const v4u*)&sP[(wave + 7u) & 7u][lane][0];
+            cur.p[0] = pv[0]; cur.p[1] = pv[1]; cur.p[2] = pv[2]; cur.p[3] = pv[3];
+        }
         const uint32_t xorb_w = (lane & 7u) << 2;
         if (w_live) {
             uint32_t cw[4][D::NW], mw[4][D::NW];
@@ -1125,7 +1171,11 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
 
         if (kb + 1u < c.nkb) {
             const uint32_t kbn = kb + 1u;
-            cur = D::fetch(c, rt, kbn, lane, w_live);
+            if (sp_ok) {
+                D::fetch_d(c, rt, kbn, lane, w_live, cur.d);
+            } else {
+                cur = D::fetch(c, rt, kbn, lane, w_live);
+            }
             if (aok) a_pre = *(iqr_g4)(asrc + kbn * 128u);
             if (tid < 32u && aok_t) xs_pre = astp[kbn >> ash];
         }
@@ -1298,6 +1348,7 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
 
     __shared__ __attribute__((aligned(16))) uint32_t sA[32][64];
     __shared__ __attribute__((aligned(16))) uint32_t sW[32][128];
+    __shared__ __attribute__((aligned(16))) uint32_t sP[8][32][4];
     __shared__ int32_t s_tok[64];
     __shared__ float s_xs[64];
 
@@ -1314,6 +1365,12 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     const uint32_t A_mad = ab[0], B_mad = ab[1];
     const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
 
+    const uint32_t wm = wave, ty = lane >> 4, tx = lane & 15u;
+    const bool w_act = (wm * 8u < nrows);
+    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
+    const bool w_live = (j0 + wave * 16u) < fc;
+    const bool sp_ok = (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
+
     if (tid < 64u) {
         int32_t tk = -1;
         if (tid < nrows) {
@@ -1322,12 +1379,17 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
         }
         s_tok[tid] = tk;
     }
+    typename D::Raw cur{};
+    if (c.nkb > 0u) {
+        if (sp_ok) {
+            D::fetch_d(c, rt, 0u, lane, w_live, cur.d);
+            *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                             cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+        } else {
+            cur = D::fetch(c, rt, 0u, lane, w_live);
+        }
+    }
     lds_barrier();
-
-    const uint32_t wm = wave, ty = lane >> 4, tx = lane & 15u;
-    const bool w_act = (wm * 8u < nrows);
-    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
-    const bool w_live = (j0 + wave * 16u) < fc;
 
     const uint32_t arow = tid >> 2, aseg = tid & 3u;
     const uint32_t ax = arow ^ (aseg << 3), ak = aseg * 8u;
@@ -1347,7 +1409,6 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     }
     uint32_t nflush = 0;
 
-    typename D::Raw cur = D::fetch(c, rt, 0u, lane, w_live && (c.nkb > 0u));
     v4u a_pre0{ 0u, 0u, 0u, 0u }, a_pre1{ 0u, 0u, 0u, 0u };
     if (w_act && aok && c.nkb > 0u) {
         a_pre0 = *(iqr_g4)(asrc);
@@ -1356,7 +1417,17 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     float xs_pre = (tid < 64u && aok_t && c.nkb > 0u) ? astp[0] : 0.0f;
 
     for (uint32_t kb = 0; kb < c.nkb; ++kb) {
-        if (kb > 0u) lds_barrier();
+        if (kb > 0u) {
+            if (sp_ok) {
+                *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                                 cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+            }
+            lds_barrier();
+        }
+        if (sp_ok) {
+            const v4u pv = *(const v4u*)&sP[(wave + 7u) & 7u][lane][0];
+            cur.p[0] = pv[0]; cur.p[1] = pv[1]; cur.p[2] = pv[2]; cur.p[3] = pv[3];
+        }
         const uint32_t xorb_w = (lane & 7u) << 2;
         if (w_live) {
             uint32_t cw[4][D::NW], mw[4][D::NW];
@@ -1398,7 +1469,11 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
 
         if (kb + 1u < c.nkb) {
             const uint32_t kbn = kb + 1u;
-            cur = D::fetch(c, rt, kbn, lane, w_live);
+            if (sp_ok) {
+                D::fetch_d(c, rt, kbn, lane, w_live, cur.d);
+            } else {
+                cur = D::fetch(c, rt, kbn, lane, w_live);
+            }
             if (w_act && aok) {
                 const uint32_t koff = kbn * 128u;
                 a_pre0 = *(iqr_g4)(asrc + koff);
