@@ -13,59 +13,56 @@ The shipped sample configuration is [deepseek41-tp4-gfx1030.radiance.yaml](../de
 
 ## Storage and memory sizing (256 GiB host RAM, NVMe Engram)
 
-1. **Engram PLE table on fast NVMe (`ngram-placement: disk`):** The ~103 GiB per-layer Engram table is consulted only twice per forward pass (`blk.1` and `blk.14`) via `pread`. Placing it on fast NVMe avoids consuming host pool memory while letting the OS page cache keep hot pages resident once warmed.
-2. **VRAM reclamation for 768K KV cache:** Replacing coarse `gpu-memory-mib` caps with `gpu-headroom-mib: 192` and `queue-reserve: 4` reclaims ~850 MiB per 32 GiB card, expanding KV capacity from 131K/262K to **786,432** tokens (`786,758` slots in `fp8`) with ~350 MiB free VRAM headroom per card.
-3. **Host RAM balance (768K vs 1M ceiling):** On a 256 GiB host (`251 GiB` usable), pinning `host-pool-mib: 106496` (104 GiB) + `prefix-cache-mib: 16384` (16 GiB) at `max-model-len: 786432` leaves ~107 GiB free (`108 GiB` buff/cache) with `VmSwap = 0`. Pushing to `max-model-len: 1048576` (`1M`, `host-pool-mib: 110592`) loads (`1,048,902` KV tokens, `VmSwap = 0`), but moves `16.71 GiB` of routed experts to host RAM and squeezes page cache down to the ~103 GiB Engram footprint, reducing decode and `c=4` throughput.
+1. **Engram PLE table on fast NVMe (`ngram-placement: disk`):** The ~103 GiB per-layer Engram table is consulted only twice per forward pass (`blk.1` and `blk.14`). Combining `runtime` rank-sharded `madvise` (extended to decode as well as prefill) with `libavx` AVX2 decoding and rank-quarter slice ordering in `embed_lookup_planes` eliminates cross-rank `folio_lock` contention and cuts decode read-ahead syscalls by ~73%.
+2. **VRAM reclamation for 768K KV cache + `copyless-residents`:** Reserving `gpu-headroom-mib: 96`, `queue-reserve: 4`, and `RADIANCE_PREFILL_RING_SCALE=1.5` reclaims VRAM while keeping an overflow-free prefill staging ring. Enabling `copyless-residents: true` with `host-pool-mib: 149504` (`~146 GiB`) and `prefix-cache-mib: 4096` (`4 GiB`) seeds 100% of movable resident copies in pinned host memory (`0.00 GiB` D2H eviction traffic), supports **786,432** tokens (`786,758` slots in `fp8`), and leaves ~76 GiB of host RAM available for Linux page cache (`~90 s` server load).
+3. **Safe `MPOL_BIND` NUMA placement (`core/device/aql.cpp`):** When one NUMA node holds heavy clean file page cache, `prefer_numa_node` checks available reclaimable headroom and binds cleanly so `0.00 GiB` of pinned host pool spills across sockets (eliminating >43 GiB cross-node spill measured earlier).
 
 ## Tuning findings on 4× Radeon PRO V620
 
-All experiments below were measured on 4× AMD Radeon PRO V620 (`gfx1030`, 32 GiB each, `p2p: "off"`, ROCm 10.2.0, `251 GiB` DDR4-2400) intentionally power-capped at **150 W** per card for cooling (`temp=1.0`, `top_p=0.95`, `top_k=20`, `seed=42`).
+Initial configuration sweeps (`T0`–`Final-768K`) were measured at **150 W** card cap; subsequent kernel, collective, DMA, and runtime optimizations (`Tracks A/B/C`) were measured on the same 4× Radeon PRO V620 node (`gfx1030`, 32 GiB each, PCIe Gen3 `{x16, x8, x16, x16}`, `p2p: "off"`, ROCm 10.2.0, Linux kernel 6.8 / KFD 1.14, `251 GiB` DDR4-2400) at **180 W** card cap (`temp=1.0`, `top_p=0.95`, `top_k=20`, `tp-wire: exact`).
+
+### Kernel & runtime optimizations
+
+- **`libgfx1030` attention, indexer & MoE (`r2d_ds41_sparse.hip`, `r2d_moe_iqr.hip`, `r2d_moe_mxfp4.hip`, `r2d_gemm_nt_f32.hip`, `r2d_ds41_elem.hip`):** LDS-tiled Q slice & E4M3 LUT and direct score/`P*V` in `ds41_attn_sparse_sink`; LDS-tiled `ds41_index_score` + `H=32` `tiled8` (`h+=8` batched LDS loads, `-13.1%` microbench / `-12.3%` on-model); vectorized `B=2` trellis continuation & double-buffered IQR prefill LDS; native wave32 F32 decode path for DSpark `moe_gemm_mxfp4a8`; `M>=8, N>=8` tiled `gemm_nt_f32`; vectorized `mhc_post_collapse_rmsnorm_vec8` & split `mix_vec8`.
+- **Host-staged TP4 collectives at `--p2p off` (`r2d_ar_twoshot_*`, `r2d_ar_mhc_pcn.hip`, `r2d_ar_entry.hip`):** Coalesced uint4 coded 4-rank AR, shared host mailbox & cache-line-padded rendezvous flags (`-72.9%` collective wire time), shard weights for asymmetric links (`w64, w0, w64, w64`), auto piecing, and host broadcast.
+- **KFD SDMA fallback (`core/device/aql.cpp`):** Adds `KFD_IOC_QUEUE_TYPE_SDMA` ioctl fallback on KFD `< 1.17` kernels so hardware SDMA queues replace blit compute shaders on host↔card streaming.
+- **2D load-balanced EP expert dealing & prefill staging (`arch/deepseek41/deepseek41.cpp`, `core/place/xstats.cpp`):** Prefill+decode 2D LPT expert dealing, non-EP `skip_tail` graph hash fix, and `RADIANCE_PREFILL_RING_SCALE`.
+- **Host Engram gather (`core/runtime/`, `libavx/avx_gemm.cpp`):** AVX2 vectorized `embed_lookup_planes`, `131072`-entry dedup scratch, decode+prefill rank-sharded `row_prefetch`, and rotating rank-quarter slice execution in `embed_planes_impl`.
 
 ### Environment knobs
 
-| Knob | Tested Value | Effect on `gfx1030` | Disposition |
+| Knob | Value | Effect on `gfx1030` | Disposition |
 |---|---|---|---|
-| `RADIANCE_DS41_DSPARK_CAND`, `RADIANCE_DS41_COUPLE_QTEMP` | `32`, `0.95` | Raised draft acceptance (`0.3335` -> `0.3467` quick acc) and 4-category decode | **Kept** |
-| `RADIANCE_DS41_CHAIN` | `1` | `-13%` decode (`27.49` vs `31.60` w4), slower `c=4` (`50.13` vs `56.03`) | **Reverted** |
-| `RADIANCE_DS41_STEP_TRIM` | `7` | Regressed decode (`30.92`), prefill (`733.3`), and `c=4` (`51.68`) | **Reverted** |
-| `RADIANCE_DS41_DEDUP_Q` | `1` | Regressed decode (`29.26`) and `c=4` (`47.94`) | **Reverted** |
-| `max-num-batched-tokens` / `busy-prefill-chunk` | `8192` | Shifted `+2.12 GiB` experts off-card, slowed steps (`92.50 ms`) and `64K` prefill | **Reverted to `4096`** |
+| `RADIANCE_DS41_CHAIN` | `0` (`1` tested) | Enabling `1` regressed decode and prefill | **Keep `0`** |
+| `RADIANCE_DS41_STEP_TRIM` | `7` | Trims DSpark draft tree width | **Kept** |
+| `RADIANCE_DS41_DEDUP_Q` | `1` | Deduplicates verify query work | **Kept** |
+| `RADIANCE_DS41_DSPARK_CAND`, `RADIANCE_DS41_COUPLE_QTEMP` | `32`, `0.95` | Adaptive depth 5 DSpark acceptance (`~0.58–0.64`) | **Kept** |
+| `RADIANCE_PREFILL_RING_SCALE` | `1.5` | Balances coalesced prefill staging against VRAM resident count (`1.0` overflows stager; `1.7` evicts residents) | **Kept** |
 
-### Collective wire threshold (`tp-wire: wht6` + `tp-wire-min-kb: 1024`)
+### Collective wire threshold (`tp-wire: exact` vs `wht6`)
 
-Enabling `tp-wire: wht6` boosts large prefill (`714.8` -> `776.5 tok/s` @ 16K), but its default `tp-wire-min-kb: 128` threshold causes concurrent decode at `c=4` (`24` rows × `10 KiB` ≈ `240 KiB` > `128 KiB`) to cross into `ti8` and drop `c=4` aggregate decode (`52.84` -> `44.65 tok/s`). Setting **`tp-wire-min-kb: 1024`** keeps decode (`c <= 8`) on lossless `exact` wire while using `ti8` on large prefill chunks (`c=4` recovered to `56.86 tok/s`, and `60.08 tok/s` in the final tuned configuration).
+After adding host shared-mailbox rendezvous, 4-rank coalesced exact transfers, `RADIANCE_PREFILL_RING_SCALE=1.5`, and `copyless-residents`, keeping lossless **`tp-wire: exact`** with `num-speculative-tokens: 5` and `draft-depth: adaptive` delivers the highest concurrent decode throughput without quantization loss on collective hops.
 
 ### Asymmetric PCIe links (`--profile-ops` and `expert-split`)
 
-When one rank runs on a narrower PCIe link (`8.0 GT/s x8`) while the remaining three ranks run at `8.0 GT/s x16`, `--profile-ops` shows the x8 rank spending `4,565.4 ms` in `moe_gemm_q` vs `2,482.9–2,779.1 ms` on the x16 ranks, stalling the fast ranks for ~36% of runtime in `ar_mhc_post_collapse_rmsnorm` and ~8–10% in `all_reduce`. Shifting routed-expert host allocation off the x8 rank with `expert-split: "104,72,104,104"` leaves only `2.02 GiB` of routed experts on host RAM for the slower rank and lifts 4-category decode (`32.69` -> `33.58 tok/s`) and 16K prefill (`760.6` -> `784.7 tok/s`). Symmetric `x16` rigs do not need `expert-split`.
+When one rank runs on a narrower PCIe link (`8.0 GT/s x8`) while the remaining three ranks run at `8.0 GT/s x16`, shifting routed-expert host allocation off the slower rank with `expert-split: "104,72,104,104"` keeps >70% of Rank 1's experts permanently VRAM-resident (`5.17 GiB` off-card vs `15.6–15.9 GiB` on `x16` ranks) and minimizes single-stream step latency and concurrent PCIe contention. Re-sweeping `100,84,100,100` (`1344.2 tok/s` prefill) and `98,90,98,98` (`1347.3 tok/s` prefill) showed `+7 ms` single-stream step latency regression (`69.8 -> 76.9 ms`); `"104,72,104,104"` remains the best balanced default for `3× x16 + 1× x8`. Symmetric `x16` rigs do not need `expert-split`.
 
 ## Observed benchmark progression
 
-- `w4_eng`: weighted engine decode across 4 quick categories (`code`, `json`, `prose`, `math`).
-- `w6_eng`: weighted engine decode across all 6 full-suite categories (adds `reasoning` and `summarization`).
+| Configuration / Milestone | Card Cap | Context / Wire | Decode `w_eng` (tok/s) | Step (`ms`) | 16K Prefill (`pp16k_eng`) | `c=4` Agg (tok/s) | `c=4` Step (`ms`) |
+|---|---|---|---:|---:|---:|---:|---:|
+| 150 W Baseline (`T0` stock) | 150 W | 131K / `exact` | 30.54 (`w4`: 31.60) | — | 776.6 | 56.03 | — |
+| 150 W PR #28 Tuned (`Final-768K`) | 150 W | 768K / `wht6` | 31.32 | — | 864.8 | 60.08 | — |
+| 180 W Baseline (before kernel opt) | 180 W | 768K / `exact` | 32.70 | 82.8 | 796.5 | 50.56 | — |
+| + `C1–C12` (`KFD SDMA`, `mailbox AR`, `2D LPT`, `attn/MoE`) | 180 W | 768K / `exact` | ~34.0 | 69.2 | 1,300.7 | ~65.0 | — |
+| + `C13–C15` (`tiled8 index_score`, `copyless`, `RING_SCALE=1.5`) | 180 W | 768K / `exact` | 34.05 | 71.3 | 1,321.4 | **70.80** | 124.4 |
+| + **`C16a` (final, decode shard + slice Engram)** | **180 W** | **768K / `exact`** | **35.18** | **69.8** | **1,334.0** | **70.32** | **128.4** |
 
-| Run | Key Setting | Context | Suite | Decode `w_eng` (tok/s) | 16K Prefill (tok/s) | `c=4` Agg Client (tok/s) | `c=4` Mean Eng (tok/s) |
-|---|---|---:|---|---:|---:|---:|---:|
-| `T0` | Stock baseline | 131K / 4 | Full (6) | 30.54 (`w4`: 31.60) | 776.62 | 56.03 | 14.93 |
-| `T6-v1` | Tuned env + 262K | 262K / 8 | Full (6) | 31.19 (`w4`: 30.88) | 789.25 | 58.69 | 16.05 |
-| `P1` | `gpu-headroom-mib: 192`, `queue-reserve: 4` | 512K / 8 | Quick (4) | 31.05 | 714.82 | 52.84 | 14.73 |
-| `P2` | + `tp-wire: wht6` (`128 KiB` default floor) | 512K / 8 | Quick (4) | 31.49 | 776.48 | 44.65 | 12.06 |
-| `P2b` | + `tp-wire-min-kb: 1024` | 512K / 8 | Quick (4) | 32.69 | 760.64 | 56.86 | 15.02 |
-| `P5c` | + `expert-split: "104,72,104,104"` | 512K / 8 | Quick (4) | 33.58 | 784.69 | 56.48 | 15.40 |
-| `P6` | + `lane1_=1` rebuild (`exp2`) | 512K / 8 | Quick (4) | 33.11 | 765.59 | 55.60 | 15.72 |
-| `P7-1m` | Context sweep `1048576` (`1M`) | 1M / 8 | Quick (4) | 31.86 | 742.68 | 50.39 | 13.67 |
-| `P7-768k` | Context sweep `786432` (`768K`) | 768K / 8 | Quick (4) | 34.06 | 786.06 | 55.46 | 15.01 |
-| **`Final-768K`** | **`786432`, `lane1_=1`, `wht6` 1M, balanced split** | **768K / 8** | **Full (6)** | **31.32** (`cli` 31.44) | **864.83** | **60.08** | **16.15** |
-
-Full cold-prefill curve at 768K (`T0` 131K -> `Final` 768K):
-- `2K` (`1,963` tok): `767.42` -> **`867.25 tok/s`** (`+13.0%`)
-- `8K` (`7,741` tok): `760.32` -> **`860.30 tok/s`** (`+13.1%`)
-- `16K` (`15,463` tok): `776.62` -> **`864.83 tok/s`** (`+11.4%`)
-- `32K` (`30,880` tok): `758.67` -> **`800.43 tok/s`** (`+5.5%`)
-- `64K` (`61,741` tok): `698.45` -> **`722.24 tok/s`** (`+3.4%`)
+Across 180 W baseline -> final promoted build, **16K prefill improved `+67.5%` (`796.5 -> 1,334.0 tok/s`)**, **4-stream concurrent decode improved `+39.1%` (`50.56 -> 70.32 tok/s`, peaking at `70.80 tok/s`)**, and **single-stream step time dropped `-15.7%` (`82.8 -> 69.8 ms`)** while eliminating `43.9 GiB` of NUMA spill and `2.85 GiB/card` of D2H expert evictions.
 
 ## Verification
 
-- **Host & unit suites:** `206/206` host CTests passed (`TEST_EXCLUDE='^plugin_test$'`, ROCm 10.2.0 toolchain build).
-- **`r2d_selftest`:** `3,031` single-card `ok` assertions (`0` failures); targeted DeepSeek-V4.1 & 4-rank host-collective `--case` suite passed (`0` failures outside P2P-only `ar_gather_4rank`, as expected when `can_access_peer=0`; `ar_gather_4rank_host` passed).
-- **End-to-end 768K gates:** Smoke (`25.74 tok/s`, `4/5` draft accept), thinking toggle (`reasoning_tokens` on vs off), DSML tool calling (2-turn `get_weather`), seed determinism (`474` chars exact match), 32-layer ViT vision nonce (`213` prompt tokens, exact recognition), and 115K multi-turn KV prefix cache recall (`114,835` prefilled @ `608.8 tok/s`, `114,688` cached @ `99.9%` hit, `0.95–2.37 s` follow-up TTFT, up to `47.09 tok/s`).
+- **Static & schema checks:** `python3 tests/gpu_kernel_audit.py .` (`573` kernel files clean), `kernel_table_selftest`, `plugin_symbols`, `deepseek41_test` (`3,361` checks across `11` cases).
+- **Host AVX oracle (`rad-avx-check --op embed_lookup_planes`):** `0.000e+00` worst relative L2 across scalar, AVX, and AVX2 (`4`-thread byte-identical determinism).
+- **`r2d_selftest` on 4× V620 (`gfx1030`, `p2p: off`):** `ds41_attn_sparse_sink_d512_bf16`, `ds41_index_score_d128_bf16`, `ds41_rope_rows_bf16`, `ds41_vit_rope2d_bf16`, `gemm_nt_f32_bf16`, `mhc_post_collapse_rmsnorm_bf16`, `mhc_mix_bf16`, `moe_gemm_mxfp4a8`, `moe_gemm_iqr`, `ar_twoshot_4rank_exact_host`, `ar_twoshot_4rank_exact_lane_host`, `ar_gather_4rank_host`, `--perfar4` (`EXACT`), and `--perfds41` (`attn_sparse_sink` `19.4 ms`, `index_score` `50.3 ms`).
+- **End-to-end 768K gates:** `/health` 200, canary exact-match gate, `VmSwap = 0`, `0.00 GiB` NUMA cross-node spill, `fn-fault = clean`.
