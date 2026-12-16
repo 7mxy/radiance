@@ -553,25 +553,32 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
             if (((kt + 1u) & 1u) == 0u && tid < 64u) rs = sp[(kt + 1u) >> 1];
         }
 
+        r2d_u32x4 a4 = *(const r2d_u32x4*)(&sA[0][a_col0]);
+        r2d_u32x4 w0 = *(const r2d_u32x4*)(&sW[0][w_col0]);
+        r2d_u32x4 w1 = *(const r2d_u32x4*)(&sW[0][w_col1]);
 #pragma unroll 1
-        for (uint32_t kg = 0u; kg < 4u; ++kg) {
-            const uint32_t sw = kg << 3;
-            const uint32_t* pa  = &sA[kg * 4u][a_col0 ^ sw];
-            const uint32_t* pw0 = &sW[kg * 4u][w_col0 ^ sw];
-            const uint32_t* pw1 = &sW[kg * 4u][w_col1 ^ sw];
-#pragma unroll 2
-            for (int t = 0; t < 4; ++t) {
-                const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa  + t * 64);
-                const r2d_u32x4 w0 = *(const r2d_u32x4*)(pw0 + t * 128);
-                const r2d_u32x4 w1 = *(const r2d_u32x4*)(pw1 + t * 128);
+        for (uint32_t step = 0u; step < 15u; ++step) {
+            const uint32_t sn = step + 1u;
+            const uint32_t kg_n = sn >> 2, t_n = sn & 3u, sw_n = kg_n << 3;
+            const r2d_u32x4 a4_n = *(const r2d_u32x4*)(&sA[kg_n * 4u + t_n][a_col0 ^ sw_n]);
+            const r2d_u32x4 w0_n = *(const r2d_u32x4*)(&sW[kg_n * 4u + t_n][w_col0 ^ sw_n]);
+            const r2d_u32x4 w1_n = *(const r2d_u32x4*)(&sW[kg_n * 4u + t_n][w_col1 ^ sw_n]);
 #pragma unroll
-                for (int im = 0; im < 4; ++im) {
+            for (int im = 0; im < 4; ++im) {
 #pragma unroll
-                    for (int in = 0; in < 4; ++in) {
-                        tmp[im][in]     = r2d_sdot4((int)a4[im], (int)w0[in], tmp[im][in]);
-                        tmp[im][in + 4] = r2d_sdot4((int)a4[im], (int)w1[in], tmp[im][in + 4]);
-                    }
+                for (int in = 0; in < 4; ++in) {
+                    tmp[im][in]     = r2d_sdot4((int)a4[im], (int)w0[in], tmp[im][in]);
+                    tmp[im][in + 4] = r2d_sdot4((int)a4[im], (int)w1[in], tmp[im][in + 4]);
                 }
+            }
+            a4 = a4_n; w0 = w0_n; w1 = w1_n;
+        }
+#pragma unroll
+        for (int im = 0; im < 4; ++im) {
+#pragma unroll
+            for (int in = 0; in < 4; ++in) {
+                tmp[im][in]     = r2d_sdot4((int)a4[im], (int)w0[in], tmp[im][in]);
+                tmp[im][in + 4] = r2d_sdot4((int)a4[im], (int)w1[in], tmp[im][in + 4]);
             }
         }
 

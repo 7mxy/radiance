@@ -598,6 +598,7 @@ static bool g_moe_tp1 = false;
  * w4nl32a8i8h) instead of moe_gemm_w4a8; --moedown times the down projection alone. */
 static bool g_moe_i8 = false;
 static bool g_moe_down_only = false;
+static bool g_moe_ds41 = false;
 /* --dumpdir DIR: cases that support it also write their outputs to DIR (one file a case), so two
  * builds' outputs can be compared byte for byte. */
 static const char* g_dumpdir = nullptr;
@@ -8286,11 +8287,20 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                 (long long)Mtok, (long long)Tr, (long long)E, (long long)runs, (long long)runs1,
                 (long long)runs2, (long long)rot, iters);
     struct Proj { const char* what; int64_t n0, n1, k0, k1, parts, run; bool srt; };
-    static const Proj kProj[] = { { "gate_up 768:512 x 2560", 768, 512, 2560, 2560, 2, 128, false },
-                                  { "down 2560 x 384:256", 2560, 2560, 384, 256, 1, 256, true } };
+    static const Proj kQwenProj[] = { { "gate_up 768:512 x 2560", 768, 512, 2560, 2560, 2, 128, false },
+                                      { "down 2560 x 384:256", 2560, 2560, 384, 256, 1, 256, true } };
+    static const Proj kDs41Proj[] = { { "ds41 gate_up 4608 x 5120", 4608, 4608, 5120, 5120, 2, 128, false },
+                                      { "ds41 down 5120 x 2304", 5120, 5120, 2304, 2304, 1, 128, true } };
+    struct Bl { int B, L; };
+    static const Bl kQwenBl[] = { { 3, 16 }, { 4, 16 }, { 5, 16 } };
+    static const Bl kDs41Bl[] = { { 2, 15 }, { 2, 16 }, { 3, 16 } };
+    const Proj* projs = g_moe_ds41 ? kDs41Proj : kQwenProj;
+    const Bl* bls = g_moe_ds41 ? kDs41Bl : kQwenBl;
     static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7 };
-    for (const int B : { 3, 4, 5 })
-        for (const Proj& P : kProj) {
+    for (int bi = 0; bi < 3; ++bi) {
+        const int B = bls[bi].B, L = bls[bi].L;
+        for (int pi = 0; pi < 2; ++pi) {
+            const Proj& P = projs[pi];
             const int64_t Nc[2] = { P.n0, P.n1 }, Kc[2] = { P.k0, P.k1 };
             const int64_t N = std::max(P.n0, P.n1), K = std::max(P.k0, P.k1), nkb = K / 128;
             std::vector<RadParam> lp = { PI("N", Nc[0]), PI("K", Kc[0]), PI("N_odd", Nc[1]),
@@ -8307,7 +8317,7 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                 rad_enc_copy_str(p.enc.scheme, "trellis");
                 rad_enc_add_plane(&p.enc, "codes", kU[B], 1, 1);
                 rad_enc_add_plane(&p.enc, "scale", RAD_F32, 1, 0);
-                const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << 16, 1);
+                const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << L, 1);
                 p.enc.plane[t].block[0] = P.run;
                 p.enc.plane[t].block[1] = 0;
                 rad_enc_add_table(&p.enc, "trellis.mad", RAD_U32, 2, 1);
@@ -8320,7 +8330,7 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                 ab[0] = A;
                 ab[1] = Bc;
                 const int ia = p.find("trellis");
-                for (uint32_t st = 0; st < (1u << 16); ++st) {
+                for (uint32_t st = 0; st < (1u << L); ++st) {
                     const uint32_t h = ((st & 0xFFFFFFu) * A + Bc) & 0x3F3F3F3Fu;
                     p.data[(size_t)ia][st] = (uint8_t)(int8_t)((int)((h & 0xFFu) + ((h >> 8) & 0xFFu) +
                                                                      ((h >> 16) & 0xFFu) + (h >> 24)) - 126);
@@ -8411,9 +8421,10 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
             for (int i = 0; i < iters; ++i) (void)r->launch(&aR[(size_t)(i % rot)], (RadStream) nullptr);
             (void)st_stream_sync(nullptr);
             const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
-            std::printf("  moe_gemm_iqr %-24s B=%d  %8.1f us a launch\n", P.what, B, us);
+            std::printf("  moe_gemm_iqr %-26s B=%d L=%d  %8.1f us a launch\n", P.what, B, L, us);
             dfree_all();
         }
+    }
     dfree_all();
 }
 
@@ -22945,6 +22956,116 @@ static void dsa_perf(const Plugin& pl, int64_t ctx, int64_t M, int iters) {
     }
 }
 
+/* DeepSeek-V4.1 TP4 prefill shapes for attn_sparse_sink (e4m3_e4m3_16) and index_score
+ * (e4m3_ue8m0_32), timed via HIP events with clocks warmed first. */
+static void ds41_perf(const Plugin& pl, int64_t M, int iters) {
+    using au::randv; using au::up_bf16; using au::up_i32; using au::up_f32; using au::launch;
+    if (M <= 0) M = 4096;
+    if (iters <= 0) iters = 10;
+    const RadKernelInfo* r_attn = find(pl, "ds41_attn_sparse_sink_d512_bf16");
+    const RadKernelInfo* r_score = find(pl, "ds41_index_score_d128_bf16");
+    const RadKernelInfo* r_store = find(pl, "entry_store_bf16");
+    if (!r_attn || !r_score || !r_store) {
+        std::printf("--perfds41: required kernel row missing\n");
+        return;
+    }
+    auto warm_and_time = [&](const RadKernelInfo* r, std::vector<RadTensor> ts,
+                             std::vector<RadParam> ps) {
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        if (r->launch(&a, nullptr) != RAD_OK || st_stream_sync(nullptr) != hipSuccess) return -1.0;
+        hipEvent_t w0, w1;
+        st_ev_create(&w0); st_ev_create(&w1);
+        st_ev_record(w0, nullptr);
+        float wms = 0.0f;
+        for (int g = 0; g < 100 && wms < 250.0f; ++g) {
+            for (int i = 0; i < 4; ++i) r->launch(&a, nullptr);
+            st_ev_record(w1, nullptr); st_ev_sync(w1);
+            st_ev_elapsed(&wms, w0, w1);
+        }
+        st_ev_destroy(w0); st_ev_destroy(w1);
+        return st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+    };
+    std::printf("ds41 prefill microbench: M=%lld, %d iters\n", (long long)M, iters);
+    /* 1. attn_sparse_sink_d512_bf16 (e4m3_e4m3_16): H=16, D=512, win=128, topk=512, ratio=1|2 */
+    for (int64_t ratio : { (int64_t)1, (int64_t)2 }) {
+        const int64_t H = 16, D = 512, win = 128, topk = 512, bs = 16, NE = 4096;
+        const int64_t eb = rad_kvf_bytes(RAD_KVF_E4M3_E4M3_16, D);
+        const int64_t used = win + M - 1, nwbt = (used + bs - 1) / bs;
+        std::vector<int32_t> perm(NE);
+        for (int64_t e = 0; e < NE; ++e) perm[(size_t)e] = (int32_t)((e * 7 + 3) % NE);
+        std::vector<float> src = randv((size_t)(NE * D), 1.0f);
+        void* dsrc = up_bf16(src), *dperm = up_i32(perm), *dcc = dalloc((size_t)(NE * eb));
+        if (launch(r_store,
+                   { T(dsrc, RAD_BF16, { NE, D }), T(dperm, RAD_I32, { NE }),
+                     T(dcc, RAD_F8E4M3, { NE, 1, ratio, eb / ratio }) },
+                   { PI("M", NE), PI("n", D), PI("block_size", ratio), PS("dtype", "bf16"),
+                     PS("format", "e4m3_e4m3_16") }) != RAD_OK) {
+            std::printf("  attn store failed\n"); return;
+        }
+        std::vector<float> wcv = randv((size_t)(nwbt * bs * D), 1.0f),
+                           q = randv((size_t)(M * H * D), 1.0f),
+                           sink = randv((size_t)H, 1.0f);
+        std::vector<int32_t> wbt((size_t)nwbt), sel((size_t)(M * topk)), pos((size_t)M),
+                             cu = { 0, (int32_t)M }, wu = { (int32_t)used };
+        for (int64_t i = 0; i < nwbt; ++i) wbt[(size_t)i] = (int32_t)(nwbt - 1 - i);
+        for (int64_t m = 0; m < M; ++m) {
+            pos[(size_t)m] = (int32_t)(2000 + m);
+            for (int64_t t = 0; t < topk; ++t)
+                sel[(size_t)(m * topk + t)] = (int32_t)((m * 13 + t * 7) % NE);
+        }
+        void *dq = up_bf16(q), *dwc = up_bf16(wcv), *dwbt = up_i32(wbt), *dwu = up_i32(wu),
+             *dsel = up_i32(sel), *dpos = up_i32(pos), *dcu = up_i32(cu), *dsk = up_f32(sink),
+             *dout = dalloc((size_t)(M * H * D * 2));
+        const double us = warm_and_time(
+            r_attn,
+            { T(dq, RAD_BF16, { M, H * D }), T(dwc, RAD_BF16, { nwbt, 1, bs, D }),
+              T(dwbt, RAD_I32, { 1, nwbt }), T(dwu, RAD_I32, { 1 }),
+              T(dcc, RAD_F8E4M3, { NE, 1, ratio, eb / ratio }),
+              T(dperm, RAD_I32, { 1, NE }), T(dsel, RAD_I32, { M, topk }),
+              T(dpos, RAD_I32, { M }), T(dcu, RAD_I32, { 2 }), T(dsk, RAD_F32, { H }),
+              T(dout, RAD_BF16, { M, H * D }) },
+            { PI("M", M), PI("heads", H), PI("dim", D), PI("window", win), PI("ratio", ratio),
+              PI("topk", topk), PF("scale", 0.0441941738), PS("dtype", "bf16"),
+              PS("latent_format", "e4m3_e4m3_16") });
+        std::printf("  attn_sparse_sink ratio=%lld H=%lld win=%lld topk=%lld LF8=1: %8.3f ms/call\n",
+                    (long long)ratio, (long long)H, (long long)win, (long long)topk, us / 1e3);
+    }
+    /* 2. index_score_d128_bf16 (e4m3_ue8m0_32): H=32, D=128, ratio=1, width=20480 */
+    {
+        const int64_t H = 32, D = 128, ratio = 1, NE = 20480;
+        const int64_t eb = rad_kvf_bytes(RAD_KVF_E4M3_UE8M0_32, D);
+        std::vector<int32_t> perm(NE);
+        for (int64_t e = 0; e < NE; ++e) perm[(size_t)e] = (int32_t)((e * 7 + 3) % NE);
+        std::vector<float> src = randv((size_t)(NE * D), 1.0f);
+        void* dsrc = up_bf16(src), *dperm = up_i32(perm), *dkc = dalloc((size_t)(NE * eb));
+        if (launch(r_store,
+                   { T(dsrc, RAD_BF16, { NE, D }), T(dperm, RAD_I32, { NE }),
+                     T(dkc, RAD_F8E4M3, { NE, 1, ratio, eb / ratio }) },
+                   { PI("M", NE), PI("n", D), PI("block_size", ratio), PS("dtype", "bf16"),
+                     PS("format", "e4m3_ue8m0_32") }) != RAD_OK) {
+            std::printf("  index store failed\n"); return;
+        }
+        std::vector<float> q = randv((size_t)(M * H * D), 1.0f), w = randv((size_t)(M * H), 1.0f);
+        std::vector<int32_t> pos((size_t)M), cu = { 0, (int32_t)M };
+        for (int64_t m = 0; m < M; ++m) pos[(size_t)m] = (int32_t)(16384 + m);
+        void *dq = up_bf16(q), *dw = up_bf16(w), *dpos = up_i32(pos), *dcu = up_i32(cu),
+             *dsc = dalloc((size_t)(M * NE * 4));
+        const double us = warm_and_time(
+            r_score,
+            { T(dq, RAD_BF16, { M, H * D }), T(dw, RAD_BF16, { M, H }),
+              T(dkc, RAD_F8E4M3, { NE, 1, ratio, eb / ratio }),
+              T(dperm, RAD_I32, { 1, NE }), T(dpos, RAD_I32, { M }), T(dcu, RAD_I32, { 2 }),
+              T(dsc, RAD_F32, { M, NE }) },
+            { PI("M", M), PI("heads", H), PI("dim", D), PI("ratio", ratio), PI("width", NE),
+              PF("wscale", 0.015625), PS("dtype", "bf16"), PS("key_format", "e4m3_ue8m0_32") });
+        std::printf("  index_score      H=%lld width=%lld KF8=1:               %8.3f ms/call\n",
+                    (long long)H, (long long)NE, us / 1e3);
+    }
+}
+
 /* The routed-expert GEMM at a prefill chunk, both projections, every prefill form.
  *
  * rad-kbench declares at world 1 (no width split) and does not serve the rotated w4 dtype, so the
@@ -36266,6 +36387,149 @@ static void ar8_perf(const Plugin& pl, int64_t numel, int iters, const char* dty
     }
 }
 
+struct Ar4Cfg { int pieces, host_bcast, nb; const char* tag; };
+struct Ar4PerfRank {
+    const RadKernelInfo* row = nullptr;
+    int rank = 0, dev = 0, iters = 15;
+    int64_t numel = 0;
+    const std::vector<Ar4Cfg>* cfgs = nullptr;
+    StBarrier* bar = nullptr;
+    int rc_init = RAD_OK;
+    std::vector<int> rc;
+    std::vector<int64_t> bad;
+    std::vector<float> period;
+};
+
+static void ar4_perf_worker(Ar4PerfRank* t) {
+    const size_t ncfg = t->cfgs->size();
+    t->rc.assign(ncfg, RAD_E_STATE);
+    t->bad.assign(ncfg, 0);
+    t->period.assign(ncfg, 0.0f);
+    if (st_set_device(t->dev) != hipSuccess) { t->rc_init = RAD_E_DEVICE; }
+    std::vector<RadParam> ip = {
+        PI("world_size", 4), PI("numel", t->numel), PS("dtype", "bf16"), PI("exact", 1),
+    };
+    void* inst = nullptr;
+    if (t->rc_init == RAD_OK)
+        t->rc_init = t->row->init(ip.data(), (int)ip.size(), t->rank, 4, &inst);
+    void *in = nullptr, *out = nullptr;
+    if (t->rc_init == RAD_OK &&
+        (hipMalloc(&in, (size_t)t->numel * 2) != hipSuccess ||
+         hipMalloc(&out, (size_t)t->numel * 2) != hipSuccess))
+        t->rc_init = RAD_E_NOMEM;
+    t->bar->wait();
+    std::vector<uint8_t> h((size_t)t->numel * 2), want((size_t)t->numel * 2), got((size_t)t->numel * 2);
+    for (int64_t i = 0; i < t->numel; ++i) {
+        float acc = 0.0f;
+        for (int r = 0; r < 4; ++r) acc += h_bf16(h_to_bf16(ar_coded_value(r, i)));
+        const uint16_t b = h_to_bf16(ar_coded_value(t->rank, i));
+        const uint16_t w = h_to_bf16(acc);
+        std::memcpy(&h[(size_t)i * 2], &b, 2);
+        std::memcpy(&want[(size_t)i * 2], &w, 2);
+    }
+    if (t->rc_init == RAD_OK) st_memcpy(in, h.data(), (size_t)t->numel * 2, hipMemcpyHostToDevice);
+    hipEvent_t ev0 = nullptr, ev1 = nullptr;
+    st_ev_create(&ev0); st_ev_create(&ev1);
+    for (size_t ci = 0; ci < ncfg; ++ci) {
+        const Ar4Cfg& c = (*t->cfgs)[ci];
+        std::vector<RadParam> ps = {
+            PI("world_size", 4), PI("numel", t->numel), PS("dtype", "bf16"), PI("exact", 1),
+            PI("pieces", c.pieces), PI("host_bcast", c.host_bcast), PI("nblocks", c.nb),
+        };
+        RadTensor ts[2] = { T(in, RAD_BF16, { t->numel }), T(out, RAD_BF16, { t->numel }) };
+        RadArgs a{};
+        a.t = ts; a.n_t = 2; a.p = ps.data(); a.n_p = (int)ps.size();
+        a.instance = inst; a.rank = t->rank; a.world_size = 4;
+        t->bar->wait();
+        int rc = t->rc_init;
+        if (rc == RAD_OK) {
+            hip_ck(hipMemsetAsync(out, 0, (size_t)t->numel * 2, nullptr), "hipMemsetAsync", __LINE__);
+            rc = t->row->launch(&a, nullptr);
+            if (st_stream_sync(nullptr) != hipSuccess && rc == RAD_OK) rc = RAD_E_DEVICE;
+        }
+        t->rc[ci] = rc;
+        t->bar->wait();
+        if (rc == RAD_OK) {
+            st_memcpy(got.data(), out, (size_t)t->numel * 2, hipMemcpyDeviceToHost);
+            for (int64_t i = 0; i < t->numel; ++i)
+                t->bad[ci] += std::memcmp(&got[(size_t)i * 2], &want[(size_t)i * 2], 2) != 0;
+            for (int i = 0; i < 6; ++i) t->row->launch(&a, nullptr);
+            st_stream_sync(nullptr);
+            t->bar->wait();
+            st_ev_record(ev0, nullptr);
+            for (int i = 0; i < t->iters; ++i) t->row->launch(&a, nullptr);
+            st_ev_record(ev1, nullptr);
+            st_ev_sync(ev1);
+            float ms = 0.0f;
+            st_ev_elapsed(&ms, ev0, ev1);
+            t->period[ci] = ms / (float)t->iters;
+        } else {
+            t->bar->wait();
+        }
+        t->bar->wait();
+    }
+    st_ev_destroy(ev0); st_ev_destroy(ev1);
+    t->bar->wait();
+    if (inst && t->row->fini) t->row->fini(inst);
+    for (void* p : { in, out }) if (p) st_free(p);
+}
+
+static void ar4_perf(const Plugin& pl, int64_t numel, int iters) {
+    if (numel <= 0) numel = 41943040;
+    if (iters <= 0) iters = 15;
+    const RadKernelInfo* row = find(pl, "ar_twoshot_4rank_exact_host");
+    if (!row) { std::printf("--perfar4: ar_twoshot_4rank_exact_host absent\n"); return; }
+    int nd = 0;
+    if (hipGetDeviceCount(&nd) != hipSuccess) nd = 0;
+    std::vector<int> devs;
+    for (int d = 0; d < nd; ++d) {
+        hipDeviceProp_t p;
+        if (hipGetDeviceProperties(&p, d) == hipSuccess && st_r2d_arch(p.gcnArchName))
+            devs.push_back(d);
+    }
+    if ((int)devs.size() < 4) { std::printf("--perfar4: needs 4 gfx103x cards\n"); return; }
+    const double mib = (double)numel * 2.0 / (1024.0 * 1024.0);
+    std::printf("four-rank exact host-staged AR sweep: numel=%lld (%.2f MiB bf16 + coded spill), %d iters\n",
+                (long long)numel, mib, iters);
+    auto run_phase = [&](const char* wmode, const std::vector<Ar4Cfg>& cfgs) {
+        ScopedAr8 w(Ar8Set::weights, wmode);
+        StBarrier bar(4);
+        std::vector<Ar4PerfRank> t(4);
+        std::vector<std::thread> th;
+        for (int r = 0; r < 4; ++r) {
+            t[(size_t)r] = { row, r, devs[(size_t)r], iters, numel, &cfgs, &bar };
+            th.emplace_back(ar4_perf_worker, &t[(size_t)r]);
+        }
+        for (auto& x : th) x.join();
+        for (size_t ci = 0; ci < cfgs.size(); ++ci) {
+            const Ar4Cfg& c = cfgs[ci];
+            int64_t bad = 0;
+            double mx = 0.0;
+            std::string rs;
+            for (int r = 0; r < 4; ++r) {
+                bad += t[(size_t)r].bad[ci];
+                mx = std::max(mx, (double)t[(size_t)r].period[ci]);
+                rs += fmt(" %.2f", t[(size_t)r].period[ci]);
+            }
+            const double gbs = mx > 0.0 ? ((double)numel * 2.0 / (mx * 1e6)) : 0.0;
+            std::printf("  %-18s K=%2d hb=%d nb=%2d | %6.2f ms/call (%6.2f GB/s payload) | R:[%s] | %s\n",
+                        c.tag, c.pieces, c.host_bcast, c.nb, mx, gbs, rs.c_str(),
+                        t[0].rc[ci] != RAD_OK ? fmt("rc=%d", t[0].rc[ci]).c_str()
+                        : (bad ? fmt("BAD=%lld", (long long)bad).c_str() : "EXACT"));
+        }
+    };
+    run_phase("off", { { 1, 0, 24, "even-baseline" } });
+    std::vector<Ar4Cfg> dcfgs = {
+        { 0, 1,  0, "auto-rule" },
+        { 1, 0, 24, "duplex-K1-hb0" },
+    };
+    for (int k : { 2, 4, 8, 16 })
+        for (int hb : { 0, 1 })
+            for (int nb : { 8, 12, 16, 24 })
+                dcfgs.push_back({ k, hb, nb, "duplex" });
+    run_phase("auto", dcfgs);
+}
+
 /* The four-rank two-shot's lane row (overlap 1: the prefill's reductions beside compute) in both
  * its forms, which the `coded` launch parameter picks: the narrow plain launch (0), and the coded
  * one (1), whose pushes carry ~12.2 bits a bf16 value. Each must equal the fp32 ascending-rank
@@ -43094,6 +43358,8 @@ static void usage(void) {
                 "             or runs (S contiguous runs). a=bf16 (default) or a=fp8_e4m3 (scale\n"
                 "             every 128); y=bf16 (default), y=f16 or y=f32. Each row's t and y are\n"
                 "             compared with the first row's; --cold applies.\n"
+                "  --perfar4 numel [iters]:  time 4-rank exact host-staged AR across weights, pieces,\n"
+                "             host_bcast and nblocks, checking bf16 bit-exactness with coded spill.\n"
                 "  --perfar8 numel [iters] [dtype] [forms]:  the eight-rank exact all-reduce, one thread\n"
                 "             a card: one-shot and two-shot at the block rule and at 4..64 blocks,\n"
                 "             each checked against the rank-order fold; numel 0 runs the decode\n"
@@ -43142,6 +43408,8 @@ static void usage(void) {
                 "  --perfdsa CTX [M] [iters]:  GLM's DSA indexer (dsa_score, qsa_select) at a\n"
                 "             real context length and M rows, whole and as one rank's run of a\n"
                 "             step split over 2, 4 and 8 ranks by rows.\n"
+                "  --perfds41 [M] [iters]:    DeepSeek-V4.1 attn_sparse_sink + index_score\n"
+                "             at TP4 prefill shapes (default M=4096, iters=10).\n"
                 "  --perfqsa CTX [M] [iters]:  the QSA indexer at a real context length. It is\n"
                 "             the only decode op that grows with context, and at 200K it is\n"
                 "             about a third of the step. M is 1 + n_spec.\n"
@@ -43165,6 +43433,8 @@ int main(int argc, char** argv) {
     long long sop_m = 0, sop_k = 0;
     int sop_it = 2000;
     long long qsa_ctx = 0, qsa_m = 4, dsa_ctx = 0, dsa_m = 6;
+    long long ds41_m = 0;
+    int ds41_it = 10;
     bool phys8 = st_phys8_env();
     int dsa_it = 100;
     long long mla_m = 0, mla_blocks = 0, mla_heads = 0;
@@ -43198,6 +43468,8 @@ int main(int argc, char** argv) {
     int lo_it = 200;
     bool lo_fp8 = false;
     uint32_t lo_ydt = RAD_BF16;
+    long long ar4_n = -1;
+    int ar4_it = 15;
     long long ar8_n = -1;
     int ar8_it = 200;
     const char* ar8_dt = "bf16";
@@ -43313,6 +43585,10 @@ int main(int argc, char** argv) {
             dsa_ctx = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) dsa_m = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) dsa_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--perfds41")) {
+            ds41_m = 4096;
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ds41_m = std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ds41_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfqsa")) {
             /* The indexer at a real context length (the only decode op that grows with it). */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -43342,6 +43618,8 @@ int main(int argc, char** argv) {
             g_moe_i8 = true;
         } else if (!std::strcmp(argv[i], "--moedown")) {
             g_moe_down_only = true;
+        } else if (!std::strcmp(argv[i], "--moeds41")) {
+            g_moe_ds41 = true;
         } else if (!std::strcmp(argv[i], "--perfmoeiqr")) {
             /* The IQR rows of --perfmoe alone, and how many experts its routing draws from. */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -43394,6 +43672,10 @@ int main(int argc, char** argv) {
             }
         } else if (!std::strcmp(argv[i], "--phys8")) {
             phys8 = true;
+        } else if (!std::strcmp(argv[i], "--perfar4")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            ar4_n = std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && argv[i + 1][0] != 0x2d) ar4_it = (int)std::strtol(argv[++i], nullptr, 0);
         } else if (!std::strcmp(argv[i], "--perfar8")) {
             /* The eight-rank exact all-reduce rows timed; numel 0 runs the default sizes. */
             if (i + 1 >= argc) { usage(); return 2; }
@@ -43639,6 +43921,16 @@ int main(int argc, char** argv) {
 #endif
         return 0;
     }
+    if (ar4_n >= 0) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        ar4_perf(pl, ar4_n, ar4_it);
+        dfree_all();
+#else
+        skip("four-rank all-reduce timing", "built without HIP");
+#endif
+        return 0;
+    }
     if (ar8_n >= 0) {
         if (!load(&pl, path)) return 1;
 #ifdef RAD_HAVE_HIP
@@ -43688,6 +43980,16 @@ int main(int argc, char** argv) {
         dfree_all();
 #else
         skip("kda_update and mla_project timing", "built without HIP");
+#endif
+        return 0;
+    }
+    if (ds41_m) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        ds41_perf(pl, ds41_m, ds41_it);
+        dfree_all();
+#else
+        skip("ds41 sparse timing", "built without HIP");
 #endif
         return 0;
     }

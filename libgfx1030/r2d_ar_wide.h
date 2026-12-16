@@ -133,7 +133,16 @@ __device__ __forceinline__ void r2d_ar_publish(const R2dArWidePeers<S, NPEERS>& 
   __syncthreads();
   if (threadIdx.x == 0) {
     if (drain == 2) __threadfence_system();
-    if (pub) {
+    const bool shared_mb = (NPEERS >= 2) && (peers.flags[0] == peers.flags[1]);
+    if (shared_mb) {
+      unsigned int* dst_f = &peers.flags[0][((size_t)b * WS + rank) * 16];
+      if (pub) {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+        r2d_ar_store_sys_rlx(dst_f, val);
+      } else {
+        r2d_ar_store_sys_rel(dst_f, val);
+      }
+    } else if (pub) {
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p)
@@ -205,12 +214,16 @@ __device__ __forceinline__ void r2d_ar_await(const R2dArWidePeers<S, NPEERS>& pe
                                              unsigned int* __restrict__ my_flags, int b,
                                              unsigned int val, int acq, long long* tl = nullptr) {
   const int tid = threadIdx.x;
+  const bool shared_mb = (peers.flags[0] == my_flags);
   if (tl && tid == 0) tl[0] = (long long)wall_clock64();
   if (tid < NPEERS) {
-    const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
+    const unsigned int* f = shared_mb
+        ? &my_flags[((size_t)b * WS + peers.rank[tid]) * 16]
+        : &my_flags[(size_t)b * WS + peers.rank[tid]];
     unsigned long long z = 0;
     while ((int)(r2d_ar_load_sys_rlx(f) - val) < 0) {
-      __builtin_amdgcn_s_sleep(2);
+      if (shared_mb) __builtin_amdgcn_s_sleep(1);
+      else __builtin_amdgcn_s_sleep(2);
       if (++z > R2D_AR_SPIN_MAX) __builtin_trap();  // lockstep violation
     }
   }

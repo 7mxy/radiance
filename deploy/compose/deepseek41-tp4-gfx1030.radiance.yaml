@@ -6,21 +6,26 @@
 #
 #   RADIANCE_API_KEY=x radiance --config deepseek41-tp4-gfx1030.radiance.yaml --check
 #
-# Reclaiming host headroom and reserving 192 MiB/card VRAM (`queue-reserve: 4`) supports 786,432
-# tokens of fp8 KV cache (786,758 slots) across 104 GiB of pinned routed-expert host pool while
-# leaving >100 GiB of host RAM for OS page cache over the ~103 GiB disk-backed Engram PLE table.
+# Using copyless-residents with gpu-headroom-mib: 96 and host-pool-mib: 149504 keeps 100% of
+# movable resident copies seeded in pinned host memory (0.00 GiB D2H eviction traffic), supports
+# 786,432 tokens of fp8 KV cache across 8 sequences, and leaves ~76 GiB of host RAM for Linux
+# page cache over the ~103 GiB disk-backed Engram PLE table.
 #
-# Recommended environment variables for DSpark speculation on gfx1030:
+# Recommended environment variables for DSpark speculation and prefill staging on gfx1030:
+#   RADIANCE_DS41_CHAIN=0
+#   RADIANCE_DS41_STEP_TRIM=7
+#   RADIANCE_DS41_DEDUP_Q=1
 #   RADIANCE_DS41_DSPARK_CAND=32
 #   RADIANCE_DS41_COUPLE_QTEMP=0.95
+#   RADIANCE_PREFILL_RING_SCALE=1.5
 #
-# Optional: on asymmetric PCIe topologies (e.g. one rank at x8 and three at x16), shift routed
-# experts away from the narrower-link rank to eliminate collective barriers:
+# Optional: on asymmetric PCIe topologies (e.g. one rank at Gen3 x8 and three at x16), shift
+# routed experts away from the narrower-link rank to avoid collective barriers:
 #   expert-split: "104,72,104,104"
 #
-# Measured on 4x AMD Radeon PRO V620 (32 GiB each, 256 GiB host RAM, p2p off, 150 W card cap):
-# ~31.3 tok/s weighted 6-category single-stream decode (34.1 tok/s 4-category), ~60.1 tok/s agg
-# c=4 decode (16.2 tok/s/stream engine), 860-867 tok/s cold prefill (2K-16K). See docs/DEEPSEEK41-GFX1030.md.
+# Measured on 4x AMD Radeon PRO V620 (32 GiB each, 256 GiB host RAM, p2p off, 180 W card cap):
+# ~35.2 tok/s weighted 4-category decode (~69.8 ms/step), ~70.3–70.8 tok/s agg c=4 concurrent
+# decode, ~1,334 tok/s 16K prefill. See docs/DEEPSEEK41-GFX1030.md.
 
 server:
   host: "::"
@@ -30,12 +35,13 @@ server:
   kernels: libgfx1030,spechub,libavx,libgeneric
 
 memory:
-  gpu-headroom-mib: 192
+  gpu-headroom-mib: 96
   queue-reserve: 4
-  host-mib: 215040
+  host-mib: 208896
 
 scheduler:
   load-timeout: 1800s
+  drain-timeout: 30s
 
 models:
   deepseek-v4.1-flash:
@@ -43,18 +49,35 @@ models:
     override-chat-template: /models/deepseek41-1214-minja.jinja
     tp: 4
     p2p: "off"
-    tp-wire: wht6
-    tp-wire-min-kb: 1024
+    tp-wire: exact
     placement: expert_tiered
+    draft-expert-placement: auto
+    embedding-placement: ram
+    vision-tower-placement: ram
     expert-profile: /models/ds41-1214-live-expert-profile-43l.json
     expert-pin-top: 0.0245
     ngram-placement: disk
-    host-pool-mib: 106496
+    host-pool-mib: 149504
+    copyless-residents: true
+    weights-disk-tier: false
     max-model-len: 786432
     max-num-seqs: 8
-    max-num-batched-tokens: 4096
-    busy-prefill-chunk: 4096
-    prefill-interleave: 4
-    prefix-cache-mib: 16384
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 4096
+    checkpoint-draft-window: true
+    prefill-span: 4
+    prefill-span-min: 0
+    prefill-span-first: "on"
+    busy-prefill-chunk: 8192
+    prefill-span-pass: step
+    prefix-cache-mib: 4096
+    prefix-cache-ttl: 0
+    prefix-resume: nearest
     kv-cache-dtype: fp8
-    num-speculative-tokens: 3
+    num-speculative-tokens: 5
+    draft-coupling: "on"
+    draft-verify: traversal
+    draft-depth: adaptive
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20

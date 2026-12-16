@@ -851,9 +851,9 @@ static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, ra
                  { out, x, y });
 }
 
-/* Row cap of libr4d's ar_mhc_post_collapse_rmsnorm. Declaration and the row the MoE block hands
- * off share this bound, so a prefill wider than it keeps the separate all-reduce. */
-static constexpr int64_t kArPcnMaxRows = 32;
+/* Row cap of the fused ar_mhc_post_collapse_rmsnorm collective. Declaration and the row the MoE
+ * block hands off share this bound, so a prefill wider than it keeps the separate all-reduce. */
+static constexpr int64_t kArPcnMaxRows = 96;
 
 /* The worlds the fused form below runs at: four, and three where opted in on the exact wire (the
  * three-rank row has no lossy form, and its fold is the three-rank all_reduce's). */
@@ -1042,15 +1042,16 @@ static void copy_probed_moe(const MoeQ::Config& from, MoeQ::Config* to) {
     to->expert_f32_scale = from.expert_f32_scale;
 }
 
-/* Rate-first and heat-ordered expert dealing across ranks (mirroring arch/ernie55's ep_order):
- * single-rate layers without attention-free ranks keep stock checkpoint numbering untouched;
- * multi-rate layers deal even pairs of each rate cohort across ranks so every rank's owned slice
- * holds contiguous even-sized cohorts and GlmRouter reorders its rows to match. */
+/* Rate-first and 2D load-balanced expert dealing across ranks:
+ * single-rate layers without profile keep stock checkpoint numbering untouched; otherwise
+ * multi-rate layers keep each rate cohort contiguous per rank (even pairs when cohort size is even)
+ * while balancing prefill + decode traffic across ranks via paired 2D LPT. */
 static int ep_order_build(RadBuilder* b, Model& m, const char* split_spec) {
     m.ep_order.clear();
     const Geom& g = m.g;
     const auto& c = m.c;
     const int world = g.world;
+    if (world < 2) return RAD_OK;
     Names nm = m.nm;
     std::vector<int64_t> base((size_t)world), count((size_t)world);
     for (int r = 0; r < world; ++r) {
@@ -1059,61 +1060,136 @@ static int ep_order_build(RadBuilder* b, Model& m, const char* split_spec) {
                               &base[(size_t)r], &given))
             return RAD_E_INVAL;
     }
-    std::vector<float> share((size_t)c.n_expert);
+    std::vector<float> share((size_t)c.n_expert), pf_share((size_t)c.n_expert);
     bool any = false;
     for (int l = 0; l < (int)c.n_layer; ++l) {
         std::vector<int> rate((size_t)c.n_expert, 0);
         DS_TRY(MoeQ::rate_groups(b, nm, l, c.n_expert, &rate));
         size_t n_rate = 0;
         for (int t : rate) n_rate = std::max(n_rate, (size_t)t + 1);
-        if (n_rate < 2 && (world < 2 || g.attn_world >= world)) continue;
-        /* At TP1 without attention-free ranks MoeQ::declare's own relabel handles multi-rate. */
-        if (world < 2) continue;
-        const int st = rad_expert_profile(b, l, share.data(), (int)c.n_expert);
-        if (st == RAD_E_NOTFOUND && n_rate < 2) continue;
-        if (st < 0 && st != RAD_E_NOTFOUND) return st;
-        if (st == RAD_E_NOTFOUND) std::fill(share.begin(), share.end(), 0.0f);
+        const int st_dc = rad_expert_profile(b, l, share.data(), (int)c.n_expert);
+        if (st_dc < 0 && st_dc != RAD_E_NOTFOUND) return st_dc;
+        const int st_pf = rad_expert_profile_prefill(b, l, pf_share.data(), (int)c.n_expert);
+        if (st_pf < 0 && st_pf != RAD_E_NOTFOUND) return st_pf;
+        if (n_rate < 2 && g.attn_world >= world &&
+            st_dc == RAD_E_NOTFOUND && st_pf == RAD_E_NOTFOUND)
+            continue;
+        if (st_dc == RAD_E_NOTFOUND) std::fill(share.begin(), share.end(), 0.0f);
+        if (st_pf == RAD_E_NOTFOUND) std::fill(pf_share.begin(), pf_share.end(), 0.0f);
+
         std::vector<double> tsum(n_rate, 0.0);
         for (int32_t e = 0; e < (int32_t)c.n_expert; ++e)
-            tsum[(size_t)rate[(size_t)e]] += share[(size_t)e];
+            tsum[(size_t)rate[(size_t)e]] += (double)share[(size_t)e] + (double)pf_share[(size_t)e];
         std::vector<size_t> tord(n_rate);
         for (size_t t = 0; t < n_rate; ++t) tord[t] = t;
         std::stable_sort(tord.begin(), tord.end(),
                          [&](size_t x, size_t y) { return tsum[x] > tsum[y]; });
-        std::vector<int32_t> hot;
-        hot.reserve((size_t)c.n_expert);
-        for (size_t t : tord) {
-            const size_t begin = hot.size();
-            for (int32_t e = 0; e < (int32_t)c.n_expert; ++e)
-                if ((size_t)rate[(size_t)e] == t) hot.push_back(e);
-            std::stable_sort(hot.begin() + (long)begin, hot.end(), [&](int32_t a, int32_t d) {
-                return share[(size_t)a] > share[(size_t)d];
-            });
-        }
+
         std::vector<std::vector<int32_t>> held((size_t)world);
-        size_t next = 0;
-        for (int r = g.attn_world; r < world; ++r)
-            while ((int64_t)held[(size_t)r].size() < count[(size_t)r])
-                held[(size_t)r].push_back(hot[next++]);
-        auto pick_rank = [&](int64_t need) {
-            int pick = -1;
-            for (int r = 0; r < g.attn_world; ++r) {
-                const int64_t have = (int64_t)held[(size_t)r].size();
-                if (have + need > count[(size_t)r]) continue;
-                if (pick < 0 || have * count[(size_t)pick] <
-                                    (int64_t)held[(size_t)pick].size() * count[(size_t)r])
-                    pick = r;
+        if (g.attn_world < world) {
+            std::vector<int32_t> hot;
+            hot.reserve((size_t)c.n_expert);
+            for (size_t t : tord) {
+                const size_t begin = hot.size();
+                for (int32_t e = 0; e < (int32_t)c.n_expert; ++e)
+                    if ((size_t)rate[(size_t)e] == t) hot.push_back(e);
+                std::stable_sort(hot.begin() + (long)begin, hot.end(), [&](int32_t a, int32_t d) {
+                    return share[(size_t)a] > share[(size_t)d];
+                });
             }
-            return pick;
-        };
-        for (; next < hot.size();) {
-            const bool pair = n_rate >= 2 && next + 1 < hot.size() &&
-                              rate[(size_t)hot[next]] == rate[(size_t)hot[next + 1]];
-            int64_t take = pair ? 2 : 1;
-            int pick = pick_rank(take);
-            if (pick < 0 && take == 2) { take = 1; pick = pick_rank(1); }
-            if (pick < 0) return RAD_E_INVAL;
-            for (int64_t k = 0; k < take; ++k) held[(size_t)pick].push_back(hot[next++]);
+            size_t next = 0;
+            for (int r = g.attn_world; r < world; ++r)
+                while ((int64_t)held[(size_t)r].size() < count[(size_t)r])
+                    held[(size_t)r].push_back(hot[next++]);
+            auto pick_rank = [&](int64_t need) {
+                int pick = -1;
+                for (int r = 0; r < g.attn_world; ++r) {
+                    const int64_t have = (int64_t)held[(size_t)r].size();
+                    if (have + need > count[(size_t)r]) continue;
+                    if (pick < 0 || have * count[(size_t)pick] <
+                                        (int64_t)held[(size_t)pick].size() * count[(size_t)r])
+                        pick = r;
+                }
+                return pick;
+            };
+            for (; next < hot.size();) {
+                const bool pair = n_rate >= 2 && next + 1 < hot.size() &&
+                                  rate[(size_t)hot[next]] == rate[(size_t)hot[next + 1]];
+                int64_t take = pair ? 2 : 1;
+                int pick = pick_rank(take);
+                if (pick < 0 && take == 2) { take = 1; pick = pick_rank(1); }
+                if (pick < 0) return RAD_E_INVAL;
+                for (int64_t k = 0; k < take; ++k) held[(size_t)pick].push_back(hot[next++]);
+            }
+        } else {
+            struct Unit {
+                int32_t e0 = -1, e1 = -1;
+                int take = 0;
+                double pa = 0.0, da = 0.0;
+            };
+            std::vector<size_t> coh_pos(n_rate, 0);
+            for (size_t i = 0; i < tord.size(); ++i) coh_pos[tord[i]] = i;
+
+            std::vector<Unit> units;
+            units.reserve((size_t)(c.n_expert + 1) / 2);
+            for (size_t t : tord) {
+                std::vector<int32_t> coh;
+                for (int32_t e = 0; e < (int32_t)c.n_expert; ++e)
+                    if ((size_t)rate[(size_t)e] == t) coh.push_back(e);
+                std::stable_sort(coh.begin(), coh.end(), [&](int32_t a, int32_t d) {
+                    return ((double)pf_share[(size_t)a] + (double)share[(size_t)a]) >
+                           ((double)pf_share[(size_t)d] + (double)share[(size_t)d]);
+                });
+                const size_t sz = coh.size();
+                for (size_t k = 0; k < sz / 2; ++k) {
+                    const int32_t a = coh[k], b_e = coh[sz - 1 - k];
+                    units.push_back({ a, b_e, 2,
+                                      (double)pf_share[(size_t)a] + (double)pf_share[(size_t)b_e],
+                                      (double)share[(size_t)a] + (double)share[(size_t)b_e] });
+                }
+                if (sz & 1) {
+                    const int32_t a = coh[sz / 2];
+                    units.push_back({ a, -1, 1, (double)pf_share[(size_t)a],
+                                      (double)share[(size_t)a] });
+                }
+            }
+            std::stable_sort(units.begin(), units.end(), [](const Unit& x, const Unit& y) {
+                if (x.take != y.take) return x.take > y.take;
+                const double wx = x.pa + x.da, wy = y.pa + y.da;
+                return wx > wy;
+            });
+
+            std::vector<double> pl((size_t)world, 0.0), dl((size_t)world, 0.0);
+            for (const Unit& u : units) {
+                int pick = -1;
+                double best_cost = 0.0;
+                for (int r = 0; r < world; ++r) {
+                    const int64_t have = (int64_t)held[(size_t)r].size();
+                    if (have + u.take > count[(size_t)r]) continue;
+                    const double np = pl[(size_t)r] + u.pa;
+                    const double nd = dl[(size_t)r] + u.da;
+                    const double cost = np * np + nd * nd;
+                    if (pick < 0 || cost < best_cost ||
+                        (cost == best_cost &&
+                         have * count[(size_t)pick] <
+                             (int64_t)held[(size_t)pick].size() * count[(size_t)r])) {
+                        pick = r;
+                        best_cost = cost;
+                    }
+                }
+                if (pick < 0) return RAD_E_INVAL;
+                held[(size_t)pick].push_back(u.e0);
+                if (u.take == 2) held[(size_t)pick].push_back(u.e1);
+                pl[(size_t)pick] += u.pa;
+                dl[(size_t)pick] += u.da;
+            }
+            for (int r = 0; r < world; ++r) {
+                std::stable_sort(held[(size_t)r].begin(), held[(size_t)r].end(),
+                                 [&](int32_t a, int32_t d) {
+                                     return coh_pos[(size_t)rate[(size_t)a]] <
+                                            coh_pos[(size_t)rate[(size_t)d]];
+                                 });
+            }
         }
         if (m.ep_order.empty()) m.ep_order.assign((size_t)c.n_layer, {});
         std::vector<int32_t>& o = m.ep_order[(size_t)l];
