@@ -40,7 +40,7 @@ int Ctx::init(const CtxDesc& d) {
      * (runtime/rowprefetch.h). The scratch is sized once, off the step path. */
     row_prefetch_on_ = d.row_prefetch;
     row_prefetch_shard_ = d.row_prefetch_shard;
-    rowpf_.reserve(4096);
+    rowpf_.reserve(131072);
 
     /* The rank owns one device. Set it here so allocation lands on the right card, and again from
      * the rank thread in bind_thread() because the backend's current device is thread-local. */

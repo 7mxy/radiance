@@ -1351,8 +1351,8 @@ static int embed_planes_impl(const RadArgs* a) {
     const bool vec = cdt == RAD_U4 && tab && E % 8 == 0 && G % 8 == 0;
 #endif
 
-#ifdef _OPENMP
     const int ws = a->world_size > 1 ? a->world_size : 1;
+#ifdef _OPENMP
     const int ep_team = avx_par_forced() ? avx_team_size() : std::max(1, avx_team_size() / ws);
 #else
     const int ep_team = 1;
@@ -1363,15 +1363,26 @@ static int embed_planes_impl(const RadArgs* a) {
         ? ((E / G - 1) * ss + 1) * std::max<int64_t>(1, rad_dtype_bits(sc->dtype) / 8)
         : 0;
 #endif
+    const int n_chunks = (ws > 1 && a->rank >= 0 && a->rank < ws && M >= ws) ? ws : 1;
 
+    /* Match row_prefetch_run's rank-quarter sharding so each rank faults its own prefetched slice
+     * first instead of all ranks colliding on the same cold pages or overtaking madvise. */
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if(par_decode || avx_par_forced()) num_threads(ep_team)
+    #pragma omp parallel if(par_decode || avx_par_forced()) num_threads(ep_team)
+    {
 #else
     (void)par_decode;
 #endif
-    for (int64_t m = 0; m < M; ++m) {
+    for (int q = 0; q < n_chunks; ++q) {
+        const int r = n_chunks > 1 ? (a->rank + q) % n_chunks : 0;
+        const int64_t q_lo = n_chunks > 1 ? (M * (int64_t)r) / (int64_t)n_chunks : 0;
+        const int64_t q_hi = n_chunks > 1 ? (M * (int64_t)(r + 1)) / (int64_t)n_chunks : M;
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int64_t m = q_lo; m < q_hi; ++m) {
 #if AVX_LEVEL >= 1
-        if (m + 4 < M) {
+            if (m + 4 < q_hi) {
             const int64_t pf_id = ldi(tok, offlin(tok, m + 4)) - voff;
             if (pf_id >= 0 && pf_id < V) {
                 const uint8_t* pf_row = (const uint8_t*)cd->data + pf_id * rb;
@@ -1451,7 +1462,11 @@ static int embed_planes_impl(const RadArgs* a) {
             s[i] = v * ldt(sc, sb + (i / G) * ss) * mult;
         }
         out_row(x, xb, E, s);
+        }
     }
+#ifdef _OPENMP
+    }
+#endif
     return RAD_OK;
 }
 
