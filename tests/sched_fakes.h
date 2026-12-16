@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -486,10 +487,14 @@ struct FakePC : IPrefixCache {
     std::vector<bool> restores_whole;     /* each call's whole_only */
     bool decline_whole = false;           /* a whole_only restore is declined */
     RestoreResult restore_result = RestoreResult::Whole;   /* any other restore */
+    std::function<void(const Request&)> on_restore;
     RestoreResult restore(const Request& r, bool whole_only) override {
         restores.push_back(r.id);
         restores_whole.push_back(whole_only);
-        return whole_only && decline_whole ? RestoreResult::Declined : restore_result;
+        const RestoreResult rr =
+            whole_only && decline_whole ? RestoreResult::Declined : restore_result;
+        if (rr != RestoreResult::Declined && on_restore) on_restore(r);
+        return rr;
     }
 
     mutable int64_t lookups = 0;

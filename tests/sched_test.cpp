@@ -10711,6 +10711,374 @@ TEST(throughput_scores_a_request_waiting_on_its_encoder_by_its_hit) {
     CHECK_EQ((int)f.sch.find(x)->state, (int)ReqState::Running);
 }
 
+/* Demoted conversation on idle tiers: probe() reports restorable off-device tokens, so
+ * media_resume skips the pictures inside the restorable prefix and admission restores them
+ * without running the encoder. */
+TEST(a_demoted_prefix_hit_skips_encoding_and_admits_after_restore) {
+    Fixture f;
+    media_fixture(f);
+    CHECK_OK(f.start());
+    f.pc.attn = 0;
+    std::shared_ptr<mm::PromptMedia> pm;
+    auto req = picture_request(f, 400, 4, { 16, 200 }, &pm);
+    const uint64_t a = req->id;
+    f.pc.probes[a] = { 0, 320 };
+    f.pc.on_restore = [&](const Request&) { f.pc.seed(320); };
+    REQUIRE_EQ(f.add(std::move(req)), a);
+
+    const RadBatch* b = f.step_req();
+    REQUIRE(b != nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.find(a)->n_computed, 320);
+    CHECK_EQ(f.pc.restores.size(), 1u);
+    CHECK(!f.sch.encodes_pending());
+    f.commit_plain();
+    run_to_end(f, a);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.metrics().encode_items, 0);
+}
+
+/* When the restore comes back cut shorter than probe() predicted, admit_one gives the admission
+ * back and queues only the pictures reached past the cut, not the ones still inside it. */
+TEST(a_cut_restore_gives_back_and_encodes_only_newly_reached_pictures) {
+    Fixture f;
+    media_fixture(f);
+    CHECK_OK(f.start());
+    f.pc.attn = 0;
+    std::shared_ptr<mm::PromptMedia> pm;
+    auto req = picture_request(f, 400, 4, { 16, 200 }, &pm);
+    const uint64_t a = req->id;
+    const std::shared_ptr<mm::Item> p1 = pm->items[0].item, p2 = pm->items[1].item;
+    f.pc.probes[a] = { 0, 320 };
+    f.pc.restore_result = RestoreResult::Cut;
+    f.pc.on_restore = [&](const Request&) { f.pc.seed(128); };
+    REQUIRE_EQ(f.add(std::move(req)), a);
+
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Waiting);
+    CHECK(std::find(f.pc.holds.begin(), f.pc.holds.end(), a) != f.pc.holds.end());
+    CHECK(!p1->queued);
+    CHECK(p2->queued);
+    REQUIRE_EQ(encode_queued(f), 1);
+
+    const RadBatch* b = f.step_req();
+    REQUIRE(b != nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.find(a)->n_computed, 128);
+    const auto rows = staged_rows(b);
+    REQUIRE_EQ(rows.size(), 4u);
+    for (int k = 0; k < 4; ++k) {
+        CHECK_EQ(rows[(size_t)k].first, 201 - 128 + k);
+        CHECK_EQ(rows[(size_t)k].second, 2000 + 4 * k);
+    }
+    f.commit_plain();
+    run_to_end(f, a);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK(!p1->encoded);
+    CHECK_EQ(f.sch.metrics().encode_items, 1);
+}
+
+/* media_below checks the last encoder-row run end, not expand.size(): a trailing end marker
+ * crossing `from` does not force an encode, while a straddling placeholder row does. */
+TEST(media_below_skips_trailing_marker_cross_and_encodes_straddling_placeholder) {
+    /* 1a. seg_at layout: placeholders at [316..319], end marker at 320, hit=320 -> skipped. */
+    {
+        Fixture f;
+        media_fixture(f);
+        CHECK_OK(f.start());
+        f.pc.seed(320);
+        std::shared_ptr<mm::PromptMedia> pm;
+        const uint64_t a = f.add(picture_request(f, 400, 2, { 315 }, &pm));
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->n_mm_rows, 0);
+        CHECK(!f.sch.encodes_pending());
+        f.commit_plain();
+        run_to_end(f, a);
+        CHECK_EQ(f.sch.metrics().encode_items, 0);
+    }
+    /* 1b. seg_at layout: placeholders at [317..320], row 3 at 320 == from -> encoded, stages row 3. */
+    {
+        Fixture f;
+        media_fixture(f);
+        CHECK_OK(f.start());
+        f.pc.seed(320);
+        std::shared_ptr<mm::PromptMedia> pm;
+        const uint64_t a = f.add(picture_request(f, 400, 2, { 316 }, &pm));
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ(f.sch.metrics().encode_pending, 1);
+        REQUIRE_EQ(encode_queued(f), 1);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->ctx_lens[0], 320);
+        const auto rows = staged_rows(b);
+        REQUIRE_EQ(rows.size(), 1u);
+        CHECK_EQ(rows[0].first, 0);
+        CHECK_EQ(rows[0].second, 1000 + 12);
+        f.commit_plain();
+        run_to_end(f, a);
+        CHECK_EQ(f.sch.metrics().encode_items, 1);
+    }
+    /* 2. Explicit row_tokens layout: { 90, 91, 93, 91, 92 } with row_tokens = { 1, 3 }. */
+    auto make_rt = [&]() {
+        auto it = std::make_shared<mm::Item>();
+        it->kind = mm::Kind::Image;
+        it->grid_t = 1; it->grid_h = 1; it->grid_w = 2;
+        it->rows_h = 1; it->rows_w = 2;
+        it->n_seg = 1; it->seg_rows = 2;
+        it->n_patch = 2; it->patch_dim = 4;
+        it->pixels.assign(8, 1);
+        it->expand = { 90, 91, 93, 91, 92 };
+        it->seg_at = { 1 };
+        it->row_tokens = { 1, 3 };
+        it->key_hi = 1; it->key_lo = 1000;
+        return it;
+    };
+    auto submit_rt = [&](Fixture& f, int32_t tok, std::shared_ptr<mm::PromptMedia>* pm) {
+        auto r = f.request(400, 2);
+        *pm = std::make_shared<mm::PromptMedia>();
+        (*pm)->items.push_back(mm::Placed{ make_rt(), tok });
+        (*pm)->layout();
+        for (size_t k = 0; k < (*pm)->items[0].item->expand.size(); ++k)
+            r->prompt[(size_t)tok + k] = (*pm)->items[0].item->expand[k];
+        r->media = *pm;
+        return f.add(std::move(r));
+    };
+    /* 2a. tok=316 -> last row_token at 319 (< 320), end marker at 320 -> skipped. */
+    {
+        Fixture f;
+        media_fixture(f);
+        CHECK_OK(f.start());
+        f.pc.seed(320);
+        std::shared_ptr<mm::PromptMedia> pm;
+        const uint64_t a = submit_rt(f, 316, &pm);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->n_mm_rows, 0);
+        CHECK(!f.sch.encodes_pending());
+        f.commit_plain();
+        run_to_end(f, a);
+        CHECK_EQ(f.sch.metrics().encode_items, 0);
+    }
+    /* 2b. tok=317 -> last row_token at 320 (== from) -> encoded, stages row 1 at batch row 0. */
+    {
+        Fixture f;
+        media_fixture(f);
+        CHECK_OK(f.start());
+        f.pc.seed(320);
+        std::shared_ptr<mm::PromptMedia> pm;
+        const uint64_t a = submit_rt(f, 317, &pm);
+        CHECK(f.sch.step() == nullptr);
+        REQUIRE_EQ(encode_queued(f), 1);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        const auto rows = staged_rows(b);
+        REQUIRE_EQ(rows.size(), 1u);
+        CHECK_EQ(rows[0].first, 0);
+        CHECK_EQ(rows[0].second, 1000 + 4);
+        f.commit_plain();
+        run_to_end(f, a);
+        CHECK_EQ(f.sch.metrics().encode_items, 1);
+    }
+}
+
+/* media_resume mirrors admit_one's exact-grid, linear-checkpoint/no-snapshot, and
+ * windowed-trunk/window-snapshot cuts so it neither under-queues nor over-encodes. */
+TEST(media_resume_honors_exact_linear_and_window_cuts) {
+    /* 1. Exact grid: max_tok=256 -> grid=256; hit=320 cuts to 256 so picture at 270 is queued. */
+    {
+        Fixture f(4096, 64, 256, 4096, /*windowed=*/false, /*linear=*/false);
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4; f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1; f.prog.encoder.max_patches = 128;
+        f.cfg.prefix_exact = true;
+        CHECK_OK(f.start());
+        REQUIRE_EQ(f.sch.geometry().grid, 256);
+        f.pc.seed(320);
+        std::shared_ptr<mm::PromptMedia> pm;
+        const uint64_t a = f.add(picture_request(f, 400, 2, { 16, 270 }, &pm));
+        CHECK(f.sch.step() == nullptr);
+        CHECK(!pm->items[0].item->queued);
+        CHECK(pm->items[1].item->queued);
+        REQUIRE_EQ(encode_queued(f), 1);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.find(a)->n_computed, 256);
+        f.commit_plain();
+        run_to_end(f, a);
+        CHECK_EQ(f.sch.metrics().encode_items, 1);
+    }
+    /* 2a. Linear state with checkpoint at 256: skips 16, queues 270, admits at 256. */
+    {
+        Fixture f(4096, 64, 512, 4096, /*windowed=*/false, /*linear=*/true);
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4; f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1; f.prog.encoder.max_patches = 128;
+        CHECK_OK(f.start());
+        f.pc.seed(320); f.pc.lin = 256; f.pc.src = 0;
+        std::shared_ptr<mm::PromptMedia> pm;
+        const uint64_t a = f.add(picture_request(f, 400, 2, { 16, 270 }, &pm));
+        CHECK(f.sch.step() == nullptr);
+        CHECK(!pm->items[0].item->queued);
+        CHECK(pm->items[1].item->queued);
+        REQUIRE_EQ(encode_queued(f), 1);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.find(a)->n_computed, 256);
+        f.commit_plain();
+        run_to_end(f, a);
+        CHECK_EQ(f.sch.metrics().encode_items, 1);
+    }
+    /* 2b. Linear state without snapshot: predicts 0, queues 16 immediately, admits at 0. */
+    {
+        Fixture f(4096, 64, 512, 4096, /*windowed=*/false, /*linear=*/true);
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4; f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1; f.prog.encoder.max_patches = 128;
+        CHECK_OK(f.start());
+        f.pc.seed(320); f.pc.lin = 0; f.pc.src = -1;
+        std::shared_ptr<mm::PromptMedia> pm;
+        const uint64_t a = f.add(picture_request(f, 400, 2, { 16 }, &pm));
+        CHECK(f.sch.step() == nullptr);
+        CHECK(pm->items[0].item->queued);
+        REQUIRE_EQ(encode_queued(f), 1);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.find(a)->n_computed, 0);
+        f.commit_plain();
+        run_to_end(f, a);
+        CHECK_EQ(f.sch.metrics().encode_items, 1);
+    }
+    /* 3a. Windowed trunk without window snapshot: predicts 0, queues 16, admits at 0. */
+    {
+        Fixture f(4096, 64, 512, 4096, /*windowed=*/true, /*linear=*/false);
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4; f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1; f.prog.encoder.max_patches = 128;
+        f.pc.groups = { 0 };
+        CHECK_OK(f.start());
+        f.pc.seed(320);
+        std::shared_ptr<mm::PromptMedia> pm;
+        const uint64_t a = f.add(picture_request(f, 400, 2, { 16 }, &pm));
+        CHECK(f.sch.step() == nullptr);
+        CHECK(pm->items[0].item->queued);
+        REQUIRE_EQ(encode_queued(f), 1);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.find(a)->n_computed, 0);
+        f.commit_plain();
+        run_to_end(f, a);
+        CHECK_EQ(f.sch.metrics().encode_items, 1);
+    }
+    /* 3b. Windowed trunk with window snapshot (group 1 = swa): predicts 256, skips 16, queues 270. */
+    {
+        Fixture f(4096, 64, 512, 4096, /*windowed=*/true, /*linear=*/false);
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.n_embd = 4; f.prog.encoder.patch_dim = 4;
+        f.prog.encoder.merge = 1; f.prog.encoder.max_patches = 128;
+        f.kv.snap = { 1 };
+        f.pc.groups = { 0 };
+        CHECK_OK(f.start());
+        f.pc.seed(320); f.pc.lin = 256; f.pc.src = 0;
+        std::shared_ptr<mm::PromptMedia> pm;
+        const uint64_t a = f.add(picture_request(f, 400, 2, { 16, 270 }, &pm));
+        CHECK(f.sch.step() == nullptr);
+        CHECK(!pm->items[0].item->queued);
+        CHECK(pm->items[1].item->queued);
+        REQUIRE_EQ(encode_queued(f), 1);
+        const RadBatch* b = f.step_req();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.find(a)->n_computed, 256);
+        f.commit_plain();
+        run_to_end(f, a);
+        CHECK_EQ(f.sch.metrics().encode_items, 1);
+    }
+}
+
+/* A prefix hit that grows between media_ready and admission adopts the longer hit cleanly and
+ * skips staging the already-encoded picture inside it. */
+TEST(a_prefix_hit_that_grows_before_admission_admits_cleanly) {
+    Fixture f;
+    media_fixture(f);
+    CHECK_OK(f.start());
+    f.pc.seed(128);
+    std::shared_ptr<mm::PromptMedia> pm;
+    const uint64_t a = f.add(picture_request(f, 400, 2, { 16, 200 }, &pm));
+    CHECK(f.sch.step() == nullptr);
+    CHECK(!pm->items[0].item->queued);
+    CHECK(pm->items[1].item->queued);
+    REQUIRE_EQ(encode_queued(f), 1);
+
+    f.pc.seed(320);
+    const RadBatch* b = f.step_req();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(f.sch.find(a)->n_computed, 320);
+    CHECK_EQ(b->n_mm_rows, 0);
+    f.commit_plain();
+    run_to_end(f, a);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK(!pm->items[0].item->encoded);
+    CHECK_EQ(f.sch.metrics().encode_items, 1);
+}
+
+/* Audio items follow the same media_ready / give-back rules, and repeated hit shrinks at
+ * admission progressively queue newly reached items and still finish with one admission count. */
+TEST(audio_item_and_repeated_give_backs_finish_cleanly) {
+    Fixture f;
+    media_fixture(f);
+    f.prog.audio_encoder = f.prog.encoder;
+    f.prog.audio_encoder.modalities = RAD_MM_AUDIO;
+    CHECK_OK(f.start());
+    f.pc.seed(320);
+
+    auto pm = std::make_shared<mm::PromptMedia>();
+    auto pic1 = picture(1000);
+    auto aud = picture(2000);
+    aud->kind = mm::Kind::Audio;
+    auto pic2 = picture(3000);
+    auto pic3 = picture(4000);
+    pm->items = { mm::Placed{ pic1, 16 }, mm::Placed{ aud, 140 },
+                  mm::Placed{ pic2, 260 }, mm::Placed{ pic3, 330 } };
+    pm->layout();
+    auto r = f.request(400, 2);
+    for (const mm::Placed& p : pm->items)
+        for (size_t k = 0; k < p.item->expand.size(); ++k)
+            r->prompt[(size_t)p.tok + k] = p.item->expand[k];
+    r->media = pm;
+    const uint64_t a = f.add(std::move(r));
+
+    CHECK(f.sch.step() == nullptr);
+    REQUIRE_EQ(encode_queued(f), 1);              /* 330 */
+
+    f.pc.attn = 192;                              /* give-back #1: reaches 260 */
+    CHECK(f.sch.step() == nullptr);
+    CHECK(!pic1->queued);
+    CHECK(!aud->queued);
+    CHECK(pic2->queued);
+    REQUIRE_EQ(encode_queued(f), 1);
+
+    f.pc.attn = 64;                               /* give-back #2: reaches 140 (audio) */
+    CHECK(f.sch.step() == nullptr);
+    CHECK(!pic1->queued);
+    CHECK(aud->queued);
+    REQUIRE_EQ(encode_queued(f), 1);
+
+    const RadBatch* b = f.step_req();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(f.sch.find(a)->n_computed, 64);
+    const auto rows = staged_rows(b);
+    REQUIRE_EQ(rows.size(), 12u);
+    CHECK_EQ(f.sch.metrics().admitted, 1);
+    CHECK_EQ(f.sch.metrics().prompt_tokens, 400);
+    CHECK_EQ(f.sch.metrics().attn_cached_tokens, 64);
+    f.commit_plain();
+    run_to_end(f, a);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK(!pic1->encoded);
+    CHECK_EQ(f.sch.metrics().encode_items, 3);
+    CHECK_EQ(f.sch.metrics().failed, 0);
+}
+
 
 /* DeepStack features belong to each request's encoded item, not to the last
  * vision pass. Chunk A, chunk B, then A again; every TP rank receives the taps,

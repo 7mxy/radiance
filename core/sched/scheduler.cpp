@@ -3584,10 +3584,29 @@ bool Scheduler::prefill_continues() const {
     return false;
 }
 
-/* Whether item `p` lies wholly below `from`, where the prefill resumes: every token of its
- * expansion is in the reused prefix and no chunk reads its rows. */
+/* Whether every encoder-row token of item `p` lies below `from`, where prefill resumes.
+ * Only placeholder runs (`row_tokens` or each segment's `seg_at` span, matching
+ * PromptMedia::layout / BatchBuilder::stage_mm_rows) read `Item::embd`; surrounding start/end
+ * markers are ordinary text tokens. */
 static bool media_below(const mm::Placed& p, int64_t from) {
-    return from > 0 && (int64_t)p.tok + (int64_t)p.item->expand.size() <= from;
+    if (from <= 0) return false;
+    const mm::Item& it = *p.item;
+    if (!it.row_tokens.empty()) {
+        int32_t last = it.row_tokens[0];
+        for (int32_t t : it.row_tokens)
+            if (t > last) last = t;
+        return (int64_t)p.tok + (int64_t)last + 1 <= from;
+    }
+    if (it.n_seg > 0 && it.seg_at.size() >= (size_t)it.n_seg) {
+        int64_t end = 0;
+        for (int32_t s = 0; s < it.n_seg; ++s) {
+            const int64_t seg_end =
+                (int64_t)p.tok + it.seg_at[(size_t)s] + (it.row_at(s + 1) - it.row_at(s));
+            if (seg_end > end) end = seg_end;
+        }
+        return end <= from;
+    }
+    return (int64_t)p.tok + (int64_t)it.expand.size() <= from;
 }
 
 bool Scheduler::media_ready(SchedReq& s) {
@@ -3634,20 +3653,22 @@ bool Scheduler::media_ready(SchedReq& s) {
 
 int64_t Scheduler::media_resume(const SchedReq& s) const {
     const Request& r = *s.req;
-    /* A hit kept from an earlier attempt is where admission resumes (admit_one). */
-    if (r.n_computed > 0) return r.n_computed;
-    /* An embedding input is never resumed from the cache for its media: it reads all of it. */
+    /* Waiting media requests arrive here with n_computed == 0: every refusal or preemption undoes
+     * any adopted hit. An embedding input is never resumed from the cache for its media: it reads
+     * all of it. */
     if (!cfg_.prefix_cache || !pc_ || r.embed) return 0;
     /* admit_one's cuts in its order, on what it would adopt: the drafter refill's cap, the linear
      * state's snapshot, one token left for the logits, the exact-resume grid, a linear model
-     * without a snapshot, a windowed trunk group no window snapshot covers. The restore that runs
-     * first at admission can only lengthen the hit, and eviction before it is caught there. */
+     * without a snapshot, a windowed trunk group no window snapshot covers. When idle tiers are
+     * active, also include restorable off-device tokens via probe(); any shorter actual hit
+     * (e.g. a cut restore or eviction) is caught by admit_one's give-back. */
     HitCap cap;
     const bool capped = refill_cap(r, &cap);
     const CacheHit h = pc_->lookup(r, nullptr, capped ? &cap : nullptr);
+    const int64_t last = std::max<int64_t>((int64_t)r.prompt.size() - 1, 0);
     int64_t reuse = h.n_attn_tokens;
     if (geo_.checkpoints() && h.n_linear_tokens < reuse) reuse = h.n_linear_tokens;
-    reuse = std::clamp<int64_t>(reuse, 0, std::max<int64_t>((int64_t)r.prompt.size() - 1, 0));
+    reuse = std::clamp<int64_t>(reuse, 0, last);
     if (geo_.exact && reuse > 0 &&
         !(geo_.checkpoints() && h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens))
         reuse = geo_.grid_floor(reuse);
@@ -3655,6 +3676,17 @@ int64_t Scheduler::media_resume(const SchedReq& s) const {
     const bool win_hit = geo_.checkpoints() && kv_->has_window_snapshot() && reuse > 0 &&
                          h.checkpoint_slot >= 0 && reuse == h.n_linear_tokens;
     if (reuse > 0 && (hit_holes_trunk_ || (hit_needs_window_ && !win_hit))) reuse = 0;
+    if (!hit_holes_trunk_ &&
+        (!hit_needs_window_ || (geo_.checkpoints() && kv_->has_window_snapshot()))) {
+        int64_t off = 0;
+        const CacheHit hp = pc_->probe(r, &off);
+        if (off > 0) {
+            int64_t restorable = std::clamp<int64_t>((int64_t)hp.n_attn_tokens + off, 0, last);
+            if (geo_.exact && !geo_.checkpoints() && restorable > 0)
+                restorable = geo_.grid_floor(restorable);
+            reuse = std::max(reuse, restorable);
+        }
+    }
     return reuse;
 }
 

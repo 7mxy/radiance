@@ -938,8 +938,9 @@ private:
      * SchedReq::media_from? The ones that are not are queued for the encoder. */
     bool media_ready(SchedReq& s);
     /* The position a waiting request's prefill would resume at if it were admitted now: the
-     * adoptable part of a read-only prefix lookup, cut as admit_one cuts it, and 0 with the cache
-     * off or for an embedding input. A prediction only: admit_one checks the hit it takes. */
+     * adoptable part of a read-only prefix lookup (plus restorable off-device tokens via probe()
+     * when idle tiers are on), cut as admit_one cuts it, and 0 with the cache off or for an
+     * embedding input. A prediction only: admit_one checks the hit it takes. */
     int64_t media_resume(const SchedReq& s) const;
 
     /* Set by shutdown(); add() refuses from then on. */
