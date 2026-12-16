@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -486,16 +487,23 @@ struct FakePC : IPrefixCache {
     std::vector<bool> restores_whole;     /* each call's whole_only */
     bool decline_whole = false;           /* a whole_only restore is declined */
     RestoreResult restore_result = RestoreResult::Whole;   /* any other restore */
+    std::function<void(const Request&)> on_restore;
     RestoreResult restore(const Request& r, bool whole_only) override {
         restores.push_back(r.id);
         restores_whole.push_back(whole_only);
-        return whole_only && decline_whole ? RestoreResult::Declined : restore_result;
+        const RestoreResult rr =
+            whole_only && decline_whole ? RestoreResult::Declined : restore_result;
+        if (rr != RestoreResult::Declined && on_restore) on_restore(r);
+        return rr;
     }
 
     mutable int64_t lookups = 0;
     /* Lookups that only probe (no blocks asked for) and carried a cap: the preempted-prefill gate's
      * credit under a drafter refill. */
     mutable int64_t capped_probes = 0;
+    /* Every lookup that only probes: those two, and the resume point a request waiting on its
+     * encoder is asked for (Scheduler::media_resume). */
+    mutable int64_t read_only_lookups = 0;
     /* A cap (HitCap) as prefix.cpp applies one: attention ends at a block at or below it, the
      * linear state at the deepest checkpoint under that (checkpoints at multiples of `interval`,
      * none below `ckpt_lo`), and the whole hit stands if that gives back too much. */
@@ -504,6 +512,7 @@ struct FakePC : IPrefixCache {
                     const HitCap* cap) const override {
         ++lookups;
         if (!out && cap) ++capped_probes;
+        if (!out) ++read_only_lookups;
         if (out) {
             out->resize(groups.size());
             for (size_t i = 0; i < groups.size() && i < seeded.size(); ++i)
