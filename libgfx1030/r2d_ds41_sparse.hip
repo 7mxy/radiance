@@ -509,6 +509,151 @@ __global__ __launch_bounds__(256) void ds41_index_score_tiled8_kernel(DsScoreArg
     if (CH::on) r2d_chain_done();
 }
 
+template <class T>
+__device__ __forceinline__ const T* ds_rfl_ptr(const T* p) {
+    const uintptr_t u = (uintptr_t)p;
+    const uint32_t lo = __builtin_amdgcn_readfirstlane((uint32_t)(u & 0xffffffffu));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane((uint32_t)(u >> 32));
+    return (const T*)((uintptr_t)lo | ((uintptr_t)hi << 32));
+}
+
+/* H=32 batched-LDS 8-head tiled index_score for HS == 1, S == 1: keeps wave-uniform scalar Q
+ * loads (zero dh[32] live state), halves sk LDS read trips via h += 8, and batches 8 key loads
+ * (4x ds_read2_b32) per waitcnt in i += 4 steps. Bit-identical to ds41_index_score_tiled8_kernel. */
+template <bool KF8, class CH>
+__global__ __launch_bounds__(256, 3) void ds41_index_score_tiled8_h32_kernel(DsScoreArgs a) {
+    if (CH::on) r2d_chain_wait();
+    constexpr int DM = 128;
+    __shared__ float sk[DM][33];
+    __shared__ long s_reach[8];
+    __shared__ uint8_t s_valid[32];
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int k_idx = tid >> 3;
+    const int ch = tid & 7;
+    const long jb = (long)blockIdx.x * 32;
+    const long jk = jb + k_idx;
+    const long j = jb + lane;
+
+    for (long m0 = (long)blockIdx.y * 8; m0 < a.M; m0 += (long)gridDim.y * 8) {
+        if (tid < 8) {
+            const long mm = m0 + tid;
+            s_reach[tid] = (mm < a.Mv) ? ((long)a.pos[mm * a.ps] + 1) / a.ratio : 0;
+        }
+        __syncthreads();
+        long max_reach = 0;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) max_reach = s_reach[r] > max_reach ? s_reach[r] : max_reach;
+
+        if (jb >= max_reach) {
+            const long mm = m0 + wave;
+            if (mm < a.M && j < a.C) a.sc[mm * a.sr + j * a.scs] = -kDsInf;
+            __syncthreads();
+            continue;
+        }
+
+        const uint16_t* kp = nullptr;
+        if (jk < a.C && jk < max_reach) {
+            const long col = (jk * a.ratio) / a.cbs;
+            if (col < a.nbt) {
+                const long blk = a.bt[col * a.btc];
+                if (blk >= 0 && blk < a.nblk) kp = ds_iptr<KF8>(a, blk, jk);
+            }
+        }
+        if (ch == 0) s_valid[k_idx] = kp ? 1u : 0u;
+        if (kp) {
+            if constexpr (KF8) {
+                const unsigned char* b = (const unsigned char*)kp;
+                const uint32_t s4 = *(const uint32_t*)(b + kDsIdxScales);
+                const float sc = ds_ue8m0s(s4 >> (8 * (ch >> 1)));
+                const uint4 v = *(const uint4*)(b + ch * 16);
+                const uint32_t cw[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+                for (int ei = 0; ei < 4; ++ei) {
+                    const float2 lo = ds_e4m3x2<false>(cw[ei]), hi = ds_e4m3x2<true>(cw[ei]);
+                    sk[ch * 16 + ei * 4 + 0][k_idx] = lo.x * sc;
+                    sk[ch * 16 + ei * 4 + 1][k_idx] = lo.y * sc;
+                    sk[ch * 16 + ei * 4 + 2][k_idx] = hi.x * sc;
+                    sk[ch * 16 + ei * 4 + 3][k_idx] = hi.y * sc;
+                }
+            } else {
+                const uint4 v0 = *(const uint4*)(kp + ch * 16);
+                const uint4 v1 = *(const uint4*)(kp + ch * 16 + 8);
+                sk[ch * 16 +  0][k_idx] = bf16w_lo(v0.x); sk[ch * 16 +  1][k_idx] = bf16w_hi(v0.x);
+                sk[ch * 16 +  2][k_idx] = bf16w_lo(v0.y); sk[ch * 16 +  3][k_idx] = bf16w_hi(v0.y);
+                sk[ch * 16 +  4][k_idx] = bf16w_lo(v0.z); sk[ch * 16 +  5][k_idx] = bf16w_hi(v0.z);
+                sk[ch * 16 +  6][k_idx] = bf16w_lo(v0.w); sk[ch * 16 +  7][k_idx] = bf16w_hi(v0.w);
+                sk[ch * 16 +  8][k_idx] = bf16w_lo(v1.x); sk[ch * 16 +  9][k_idx] = bf16w_hi(v1.x);
+                sk[ch * 16 + 10][k_idx] = bf16w_lo(v1.y); sk[ch * 16 + 11][k_idx] = bf16w_hi(v1.y);
+                sk[ch * 16 + 12][k_idx] = bf16w_lo(v1.z); sk[ch * 16 + 13][k_idx] = bf16w_hi(v1.z);
+                sk[ch * 16 + 14][k_idx] = bf16w_lo(v1.w); sk[ch * 16 + 15][k_idx] = bf16w_hi(v1.w);
+            }
+        }
+        __syncthreads();
+
+        const long m = m0 + wave;
+        const long reach = s_reach[wave];
+        const bool active = m < a.M && j < a.C && j < reach && s_valid[lane];
+        float acc = 0.0f;
+        if (active) {
+            const uint32_t* qrow = (const uint32_t*)(a.q + m * a.qr);
+            const uint16_t* wrow = a.w + m * a.wr;
+            for (int h = 0; h < 32; h += 8) {
+                const uint32_t* qh = qrow + (long)h * (DM / 2);
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+#pragma unroll 2
+                for (int i = 0; i < DM / 2; i += 4) {
+                    const float kv[8] = {
+                        sk[2 * i + 0][lane], sk[2 * i + 1][lane],
+                        sk[2 * i + 2][lane], sk[2 * i + 3][lane],
+                        sk[2 * i + 4][lane], sk[2 * i + 5][lane],
+                        sk[2 * i + 6][lane], sk[2 * i + 7][lane],
+                    };
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const uint32_t* qi = qh + i + u;
+                        const uint32_t w0 = qi[0 * 64], w1 = qi[1 * 64];
+                        const uint32_t w2 = qi[2 * 64], w3 = qi[3 * 64];
+                        const uint32_t w4 = qi[4 * 64], w5 = qi[5 * 64];
+                        const uint32_t w6 = qi[6 * 64], w7 = qi[7 * 64];
+                        const float k0 = kv[2 * u], k1 = kv[2 * u + 1];
+                        d0 = __builtin_fmaf(bf16w_lo(w0), k0, d0);
+                        d1 = __builtin_fmaf(bf16w_lo(w1), k0, d1);
+                        d2 = __builtin_fmaf(bf16w_lo(w2), k0, d2);
+                        d3 = __builtin_fmaf(bf16w_lo(w3), k0, d3);
+                        d4 = __builtin_fmaf(bf16w_lo(w4), k0, d4);
+                        d5 = __builtin_fmaf(bf16w_lo(w5), k0, d5);
+                        d6 = __builtin_fmaf(bf16w_lo(w6), k0, d6);
+                        d7 = __builtin_fmaf(bf16w_lo(w7), k0, d7);
+                        d0 = __builtin_fmaf(bf16w_hi(w0), k1, d0);
+                        d1 = __builtin_fmaf(bf16w_hi(w1), k1, d1);
+                        d2 = __builtin_fmaf(bf16w_hi(w2), k1, d2);
+                        d3 = __builtin_fmaf(bf16w_hi(w3), k1, d3);
+                        d4 = __builtin_fmaf(bf16w_hi(w4), k1, d4);
+                        d5 = __builtin_fmaf(bf16w_hi(w5), k1, d5);
+                        d6 = __builtin_fmaf(bf16w_hi(w6), k1, d6);
+                        d7 = __builtin_fmaf(bf16w_hi(w7), k1, d7);
+                    }
+                }
+                const float dd[8] = { d0, d1, d2, d3, d4, d5, d6, d7 };
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const float dot = ds_round_bf16(dd[u]);
+                    const float wh = ds_round_bf16(ds_bf(wrow[(long)(h + u) * a.wc]) * a.wscale);
+                    const float cv = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
+                    acc = acc + cv;
+                }
+            }
+        }
+        if (m < a.M && j < a.C) a.sc[m * a.sr + j * a.scs] = active ? ds_round_bf16(acc) : -kDsInf;
+        __syncthreads();
+    }
+    if (CH::on) r2d_chain_done();
+}
+
 /* ================================================================== exact top-k by radix select
  *
  * One block of 1024 threads selects, among n keys (0 = not a candidate), the K largest under (key
@@ -1976,6 +2121,17 @@ int index_score_body(const RadArgs* a, RadStream stream) {
         const dim3 gt((unsigned)((s.C + 31) / 32),
                       (unsigned)(((s.M + 7) / 8) < 65535 ? ((s.M + 7) / 8) : 65535));
         const bool chain = ds_chain(a, s.M);
+        if (s.H == 32) {
+            if (kf8)
+                return chain ? R2D_EMIT(stream, (ds41_index_score_tiled8_h32_kernel<true, r4dchain>), gt,
+                                        dim3(256), 0u, s)
+                             : R2D_EMIT(stream, (ds41_index_score_tiled8_h32_kernel<true, R2dUnchained>), gt,
+                                        dim3(256), 0u, s);
+            return chain ? R2D_EMIT(stream, (ds41_index_score_tiled8_h32_kernel<false, r4dchain>), gt,
+                                    dim3(256), 0u, s)
+                         : R2D_EMIT(stream, (ds41_index_score_tiled8_h32_kernel<false, R2dUnchained>), gt,
+                                    dim3(256), 0u, s);
+        }
         if (kf8)
             return chain ? R2D_EMIT(stream, (ds41_index_score_tiled8_kernel<true, r4dchain>), gt,
                                     dim3(256), 0u, s)
