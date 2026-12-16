@@ -1429,18 +1429,24 @@ void Ctx::row_prefetch_plan(const RadArgs& a, const RadOperand* opd, int n_opd, 
 void Ctx::row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n) {
     const int64_t have = rad_tensor_numel(&t[0]);
     const int64_t m = have > 0 && have < n ? have : n;
-    if (m > 0 && rp.n > 0 && m * rp.n > kRowAheadInline && t[0].data &&
-        row_pages_resident(rp, t[0], m, t)) {
-        /* Long and its sampled rows resident: beside the kernel (rowprefetch.h);
-         * row_prefetch_done() after its launch. */
-        if (!rowpf_worker_) rowpf_worker_ = std::make_unique<RowPrefetchWorker>();
-        rowpf_worker_->start(rp, t[0], m, t);
-        rowpf_beside_ = true;
-        ++rowpf_calls_;
-        ++rowpf_beside_calls_;
-        return;
+    int64_t i0 = 0, i1 = m;
+    if (m > 0 && rp.n > 0 && m * rp.n > kRowAheadInline && t[0].data) {
+        if (row_prefetch_shard_ && world_size_ > 1 && rank_ >= 0 && rank_ < world_size_) {
+            i0 = (m * (int64_t)rank_) / (int64_t)world_size_;
+            i1 = (m * (int64_t)(rank_ + 1)) / (int64_t)world_size_;
+        }
+        if (row_pages_resident(rp, t[0], m, t)) {
+            /* Long and its sampled rows resident: beside the kernel (rowprefetch.h);
+             * row_prefetch_done() after its launch. */
+            if (!rowpf_worker_) rowpf_worker_ = std::make_unique<RowPrefetchWorker>();
+            rowpf_worker_->start_range(rp, t[0], i0, i1, t);
+            rowpf_beside_ = true;
+            ++rowpf_calls_;
+            ++rowpf_beside_calls_;
+            return;
+        }
     }
-    const int64_t pages = row_prefetch(rp, t[0], m, t, &rowpf_);
+    const int64_t pages = row_prefetch_range(rp, t[0], i0, i1, t, &rowpf_);
     if (pages < 0) return;
     ++rowpf_calls_;
     rowpf_pages_ += pages;

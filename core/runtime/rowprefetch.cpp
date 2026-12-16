@@ -57,13 +57,18 @@ void row_runs_merge(std::vector<PageRun>* runs) {
     v.resize(w + 1);
 }
 
-int64_t row_prefetch(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,
-                     RowPrefetchScratch* s) {
-    return row_page_runs(rp, ids, m, t, row_prefetch_page(), s, [](const PageRun& r) {
+int64_t row_prefetch_range(const RowPrefetch& rp, const RadTensor& ids, int64_t i0, int64_t i1,
+                           const RadTensor* t, RowPrefetchScratch* s) {
+    return row_page_runs_range(rp, ids, i0, i1, t, row_prefetch_page(), s, [](const PageRun& r) {
         /* The table is read-only and mapped; a failure (a range the kernel will not read ahead)
          * leaves the read to the fault, as without the hint. */
         (void)::madvise((void*)r.first, (size_t)(r.second - r.first), MADV_WILLNEED);
     });
+}
+
+int64_t row_prefetch(const RowPrefetch& rp, const RadTensor& ids, int64_t m, const RadTensor* t,
+                     RowPrefetchScratch* s) {
+    return row_prefetch_range(rp, ids, 0, m, t, s);
 }
 
 /* ------------------------------------------------------------------ beside the kernel */
@@ -103,8 +108,8 @@ RowPrefetchWorker::~RowPrefetchWorker() {
     th_.join();
 }
 
-void RowPrefetchWorker::start(const RowPrefetch& rp, const RadTensor& ids, int64_t m,
-                              const RadTensor* t) {
+void RowPrefetchWorker::start_range(const RowPrefetch& rp, const RadTensor& ids, int64_t i0,
+                                    int64_t i1, const RadTensor* t) {
     /* finish() ran for the previous job, so the helper is idle: the job is ours to write. */
     rp_ = rp;
     rp_.n = 0;
@@ -115,7 +120,8 @@ void RowPrefetchWorker::start(const RowPrefetch& rp, const RadTensor& ids, int64
         ++rp_.n;
     }
     ids_ = ids;
-    m_ = m;
+    i0_ = i0;
+    i1_ = i1;
     pages_ = 0;
     stop_.store(false, std::memory_order_relaxed);
     busy_.store(true, std::memory_order_release);
@@ -138,8 +144,8 @@ void RowPrefetchWorker::loop() {
             if (quit_) return;
             have_ = false;
         }
-        const int64_t pages = row_page_runs(rp_, ids_, m_, t_, row_prefetch_page(), &s_,
-                                            [&](const PageRun& r) {
+        const int64_t pages = row_page_runs_range(rp_, ids_, i0_, i1_, t_, row_prefetch_page(), &s_,
+                                                  [&](const PageRun& r) {
             if (stop_.load(std::memory_order_relaxed)) return false;
             (void)::madvise((void*)r.first, (size_t)(r.second - r.first), MADV_WILLNEED);
             return true;

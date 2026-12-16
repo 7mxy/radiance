@@ -39,6 +39,7 @@ int Ctx::init(const CtxDesc& d) {
     /* A host gather's rows on the mapped tier are read ahead unless --row-prefetch off
      * (runtime/rowprefetch.h). The scratch is sized once, off the step path. */
     row_prefetch_on_ = d.row_prefetch;
+    row_prefetch_shard_ = d.row_prefetch_shard;
     rowpf_.reserve(4096);
 
     /* The rank owns one device. Set it here so allocation lands on the right card, and again from
