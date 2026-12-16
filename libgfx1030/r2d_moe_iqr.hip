@@ -276,6 +276,7 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
     static_assert(NT == 1u || (MAP && KW == 1u),
                   "several token tiles a block: the run map's grid, a wave a weight tile");
     static_assert(TPW == 1u || KW == 1u, "several weight tiles a wave: a wave a tile's whole K");
+    static_assert(!DOT_ONLY || TPW == 1u, "DOT_ONLY serves single-tile-per-wave launches");
     constexpr uint32_t NW = KW * RTB, NTHR = NW * kWave, kCols = RTB * TPW * 16u;
     /* `mode`: bit 0 `a_sorted`, bits 1-2 the class shift, bit 3 the activation's scale per 256 of
      * K, bits 8+ `parts` (r4d_moe.hip's). */
@@ -400,26 +401,28 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
     bool dok[kDotRows];
     uint32_t xtok[NT][4];
     bool okr[NT][4];
-    if (dot) {
+    if constexpr (!DOT_ONLY) {
+        if (dot) {
 #pragma unroll
-        for (uint32_t m = 0; m < kDotRows; ++m) {
-            const uint32_t sr = rs + (m < nrows ? m : nrows - 1u);
-            const int32_t fr = (int32_t)__builtin_amdgcn_readfirstlane((uint32_t)sorted[sr]);
-            const uint32_t tk = a_sorted ? sr : (fr < 0 ? 0u : slot_token((uint32_t)fr, inv_k));
-            dok[m] = a_sorted || fr >= 0;
-            drow[m] = X + (size_t)tk * x_ld;
-            dsr[m] = XS + (size_t)tk * xs_ld;
-        }
-    } else if constexpr (!DOT_ONLY) {
+            for (uint32_t m = 0; m < kDotRows; ++m) {
+                const uint32_t sr = rs + (m < nrows ? m : nrows - 1u);
+                const int32_t fr = (int32_t)__builtin_amdgcn_readfirstlane((uint32_t)sorted[sr]);
+                const uint32_t tk = a_sorted ? sr : (fr < 0 ? 0u : slot_token((uint32_t)fr, inv_k));
+                dok[m] = a_sorted || fr >= 0;
+                drow[m] = X + (size_t)tk * x_ld;
+                dsr[m] = XS + (size_t)tk * xs_ld;
+            }
+        } else {
 #pragma unroll
-        for (uint32_t j = 0; j < NT; ++j) {
+            for (uint32_t j = 0; j < NT; ++j) {
 #pragma unroll
-            for (uint32_t q = 0; q < 4u; ++q) {
-                const uint32_t rj = j * kRows + lc * 4u + q;
-                const uint32_t srow = rs + (rj < nrows ? rj : nrows - 1u);
-                const int32_t f = sorted[srow];
-                xtok[j][q] = a_sorted ? srow : (f < 0 ? 0u : slot_token((uint32_t)f, inv_k));
-                okr[j][q] = a_sorted || f >= 0;
+                for (uint32_t q = 0; q < 4u; ++q) {
+                    const uint32_t rj = j * kRows + lc * 4u + q;
+                    const uint32_t srow = rs + (rj < nrows ? rj : nrows - 1u);
+                    const int32_t f = sorted[srow];
+                    xtok[j][q] = a_sorted ? srow : (f < 0 ? 0u : slot_token((uint32_t)f, inv_k));
+                    okr[j][q] = a_sorted || f >= 0;
+                }
             }
         }
     }
@@ -430,7 +433,52 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
     const bool pad = tin * 16u >= fc;
     const uint32_t rt = part * (fc / 16u) + tin, row0 = rt * 16u;
 
-    /* ---- a run of one or two rows: the dot path, no tile. */
+    /* ---- a run of one or two rows (or chunked in pairs under DOT_ONLY): the dot path, no tile. */
+    if constexpr (DOT_ONLY) {
+        for (uint32_t base = 0u; base < nrows; base += kDotRows) {
+            const uint32_t rem = nrows - base < kDotRows ? nrows - base : kDotRows;
+            const int8_t* bdrow[kDotRows];
+            const float* bdsr[kDotRows];
+            bool bdok[kDotRows];
+#pragma unroll
+            for (uint32_t m = 0; m < kDotRows; ++m) {
+                const uint32_t sr = rs + base + (m < rem ? m : rem - 1u);
+                const int32_t fr = (int32_t)__builtin_amdgcn_readfirstlane((uint32_t)sorted[sr]);
+                const uint32_t tk = a_sorted ? sr : (fr < 0 ? 0u : slot_token((uint32_t)fr, inv_k));
+                bdok[m] = a_sorted || fr >= 0;
+                bdrow[m] = X + (size_t)tk * x_ld;
+                bdsr[m] = XS + (size_t)tk * xs_ld;
+            }
+            float v[kDotRows];
+#pragma unroll
+            for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
+            if (!pad) {
+                if (rem == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
+                else           dot_run<F, KW, 2u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
+            }
+            float o = r2d_pick(lane < 16u, v[0], v[1]);
+            if constexpr (KW > 1u) {
+                if (base > 0u) __syncthreads();
+                red(wave)[lane] = o;
+                __syncthreads();
+                if (kph == 0u) {
+                    o = 0.0f;
+#pragma unroll
+                    for (uint32_t w = 0; w < KW; ++w) o += red(rtb * KW + w)[lane];
+                    const uint32_t m = lane >> 4, q = red16_row(lane);
+                    if (m < rem)
+                        Y[(size_t)(rs + base + m) * y_ld + part * fy + tin * 16u + q] =
+                            f32_to_bf16(!pad && bdok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
+                }
+            } else {
+                const uint32_t m = lane >> 4, q = red16_row(lane);
+                if (m < rem)
+                    Y[(size_t)(rs + base + m) * y_ld + part * fy + tin * 16u + q] =
+                        f32_to_bf16(!pad && bdok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
+            }
+        }
+        return;
+    }
     if (dot) {
         float v[kDotRows];
 #pragma unroll
@@ -1734,7 +1782,6 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         /* A tile of r rows holds at most r runs, so T slots serve every tile: slot x is run
          * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
         g.gx = (uint32_t)T;
-        /* The band's one launch has a chained form; the run map's two launches stay plain. */
         /* The band's one launch has a chained form; the run map's two launches stay plain. */
         g.chain = r2d_geti_or(a, "chain", 0) != 0;
         g.dot_only = !a_sorted && T <= top_k;

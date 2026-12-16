@@ -297,8 +297,11 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
                 for (uint32_t q = 0; q < 16; ++q) d[q] = *(r2d_gptr_t<uint32_t>)(wk + (uint32_t)(voff + q * w_ld));
             }
         };
+        const bool s_al2 = (((uintptr_t)sb & 1u) == 0u);
         auto scale_raw = [&](uint32_t kb) -> uint16_t {
-            return *(r2d_gptr_t<uint16_t>)(sb + col * s_ld + 2u * kb);
+            r2d_gptr_t<uint8_t> sp = sb + col * s_ld + 2u * kb;
+            if (s_al2) return *(r2d_gptr_t<uint16_t>)sp;
+            return (uint16_t)sp[0] | ((uint16_t)sp[1] << 8);
         };
         float acc = 0.f;
         uint32_t cur[16];
