@@ -205,6 +205,9 @@ struct CtxDesc {
     /* --row-prefetch: a host gather's rows on the mapped tier are read ahead of (or beside) its
      * kernel (runtime/rowprefetch.h). */
     bool            row_prefetch = true;
+    /* True when all world_size ranks share this host page cache (local TP engine), so long
+     * mapped-tier read-aheads shard across ranks instead of issuing duplicate madvise bursts. */
+    bool            row_prefetch_shard = false;
     /* Whether a repeated pass may be recorded and played back. False for a caller whose pass
      * issues work the batch does not describe (e.g. a test driving another component through
      * run_step), since a recording keyed on the batch would replay the wrong pass. */
@@ -905,6 +908,7 @@ private:
      * are resident; row_prefetch_done() after the kernel returns stops and joins that. Off with
      * --row-prefetch off (CtxDesc::row_prefetch). */
     bool      row_prefetch_on_ = true;
+    bool      row_prefetch_shard_ = false;
     RowPrefetchScratch rowpf_;
     int64_t   rowpf_calls_ = 0, rowpf_pages_ = 0, rowpf_beside_calls_ = 0;
     std::unique_ptr<RowPrefetchWorker> rowpf_worker_;

@@ -60,7 +60,7 @@
 long long r2d_moe_blockmap_cap(long long T, long long n_expert, long long fm);
 long long r2d_moe_blockmap_bytes(long long cap);
 int r2d_moe_blockmap_emit(RadStream s, const int32_t* off, uint32_t n_expert, uint32_t T,
-                           uint32_t fm, uint32_t cap, uint32_t* map);
+                           uint32_t fm, uint32_t cap, uint32_t* map, bool skip_tail = false);
 /* Whether T sorted rows over n_expert experts are served by the decode grid. */
 bool r2d_moe_in_decode_band(long long T, long long n_expert);
 
@@ -158,7 +158,8 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t* ab = (const uint32_t*)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
     const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
-    const uint32_t A = ab[0], Bc = ab[1];
+    const uint32_t A = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[0]);
+    const uint32_t Bc = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[1]);
     float acc[NR][16], fsum[NR];
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
@@ -256,8 +257,10 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
     static_assert(TPW == 1u || KW == 1u, "several weight tiles a wave: a wave a tile's whole K");
     constexpr uint32_t NW = KW * RTB, NTHR = NW * kWave, kCols = RTB * TPW * 16u;
     /* `mode`: bit 0 `a_sorted`, bits 1-2 the class shift, bit 3 the activation's scale per 256 of
-     * K, bits 8+ `parts` (r4d_moe.hip's). */
+     * K, bit 4 `skip_tail`, bit 5 `yfast`, bits 8+ `parts` (r4d_moe.hip's). */
     const uint32_t a_sorted = mode & 1u, cshift = (mode >> 1) & 3u, ash = (mode >> 3) & 1u;
+    const bool skip_tail = (mode & 16u) != 0u;
+    const bool yfast = (mode & 32u) != 0u;
     /* the waves' transpose tiles, then their partials (8 x 32 floats a wave, in its own tile) */
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
     static_assert(8u * kWave * 4u <= kTrBytes, "a wave's partials in its transpose tile");
@@ -265,7 +268,9 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
     auto red = [&](uint32_t w) { return (float*)(s_tr + w * kTrBytes); };
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
-    const uint32_t ycol0 = blockIdx.y * kCols;
+    const uint32_t bx = yfast ? blockIdx.y : blockIdx.x;
+    const uint32_t by = yfast ? blockIdx.x : blockIdx.y;
+    const uint32_t ycol0 = by * kCols;
     /* Rows [ra, rb) of the block's columns, zeroed: dropped slots, which no run owns. */
     auto zero_rows = [&](uint32_t ra, uint32_t rb) {
         for (uint32_t x = tid; x < (rb - ra) * kCols; x += NTHR)
@@ -275,9 +280,9 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
     /* ---- the block's run: expert e, sorted rows [rs, re). */
     uint32_t e, rs, re;
     if constexpr (MAP) {
-        if (blockIdx.x >= map[0]) return;
-        e = map[1 + 2 * blockIdx.x];
-        rs = map[2 + 2 * blockIdx.x];
+        if (bx >= map[0]) return;
+        e = map[1 + 2 * bx];
+        rs = map[2 + 2 * bx];
         if (e == kTail) {
             zero_rows(rs, rs + kRows * NT < T ? rs + kRows * NT : T);
             return;
@@ -295,7 +300,7 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
          * one's end: an empty run. */
         constexpr uint32_t NPT = kMaxExpert / kWave;
         static_assert(kMaxExpert % kWave == 0 && NPT <= 16, "a lane's experts in one mask");
-        const uint32_t r0 = (blockIdx.x / kRows) * kRows, jrun = blockIdx.x % kRows;
+        const uint32_t r0 = (bx / kRows) * kRows, jrun = bx % kRows;
         if (r0 >= T) return;
         const uint32_t rN = r0 + kRows < T ? r0 + kRows : T;
         if (wave == 0u) {
@@ -334,7 +339,7 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
         lds_barrier();
         /* The tile's dropped slots, by one of its blocks. */
         const uint32_t live = (uint32_t)off[n_expert];
-        if (jrun == 0 && live < rN) zero_rows(r0 > live ? r0 : live, rN);
+        if (jrun == 0 && !skip_tail && live < rN) zero_rows(r0 > live ? r0 : live, rN);
         if (jrun >= s_sel[3]) return;
         e = s_sel[0];
         rs = s_sel[1];
@@ -558,7 +563,7 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
     /* A wave whose tile is all of its K (KW 1) takes TPW tiles in turn: the run search and the
      * rows above are paid once for them, which a narrow-K projection (two or three units a tile)
      * otherwise pays as a third of its work. */
-    for (uint32_t tw = 0; tw < TPW; ++tw) tile((blockIdx.y * RTB + rtb) * TPW + tw);
+    for (uint32_t tw = 0; tw < TPW; ++tw) tile((by * RTB + rtb) * TPW + tw);
 }
 
 /* The kernel around the body, whose blocks return where their work ends: CH `r4dchain` is the
@@ -582,7 +587,7 @@ void moe_iqr_kernel(R2D_MOEIQR_PARAMS) {
  *   Bucket L (0 <= mb < cnt_l):           map[4 + 2*(cap - 1 - mb)], map[5 + 2*(cap - 1 - mb)] */
 __global__ __launch_bounds__(256) void moe_iqr_blockmap3_kernel(
     const int32_t* __restrict__ off, uint32_t n_expert, uint32_t T, uint32_t cap,
-    uint32_t* __restrict__ map) {
+    uint32_t* __restrict__ map, uint32_t skip_tail) {
     constexpr uint32_t NT = 256, NW = NT / kWave, kTiles = (kMaxExpert + NT) / NT;
     __shared__ uint32_t s_cs[kMaxExpert + 1], s_cm[kMaxExpert + 1], s_cl[kMaxExpert + 1];
     __shared__ int32_t  s_wts[kTiles][NW], s_wtm[kTiles][NW], s_wtl[kTiles][NW];
@@ -611,7 +616,7 @@ __global__ __launch_bounds__(256) void moe_iqr_blockmap3_kernel(
     if (tid == 0u) {
         s_cs[n_expert] = 0u;
         s_cm[n_expert] = 0u;
-        s_cl[n_expert] = T > live ? ((T - live + 63u) >> 6) : 0u;
+        s_cl[n_expert] = (!skip_tail && T > live) ? ((T - live + 63u) >> 6) : 0u;
     }
     __syncthreads();
 
@@ -698,7 +703,7 @@ __global__ __launch_bounds__(256) void moe_iqr_blockmap3_kernel(
             }
         }
     }
-    const uint32_t tail = T > live ? ((T - live + 63u) >> 6) : 0u;
+    const uint32_t tail = (!skip_tail && T > live) ? ((T - live + 63u) >> 6) : 0u;
     const uint32_t ol0 = s_cl[n_expert];
     for (uint32_t b = tid; b < tail; b += NT) {
         const uint32_t ol = ol0 + b;
@@ -765,6 +770,7 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
 
     __shared__ __attribute__((aligned(16))) uint32_t sA[32][16];
     __shared__ __attribute__((aligned(16))) uint32_t sW[32][128];
+    __shared__ __attribute__((aligned(16))) uint32_t sP[8][32][4];
     __shared__ int32_t s_tok[16];
     __shared__ float s_xs[16];
 
@@ -781,6 +787,13 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
     const uint32_t A_mad = ab[0], B_mad = ab[1];
     const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
 
+    const uint32_t wm = wave >> 2, wn = wave & 3u;
+    const uint32_t ty = lane >> 3, tx = lane & 7u;
+    const bool w_act = (wm * 8u < nrows);
+    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
+    const bool w_live = (j0 + wave * 16u) < fc;
+    const bool sp_ok = (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
+
     if (tid < 16u) {
         int32_t tk = -1;
         if (tid < nrows) {
@@ -789,13 +802,17 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
         }
         s_tok[tid] = tk;
     }
+    typename D::Raw cur{};
+    if (c.nkb > 0u) {
+        if (sp_ok) {
+            D::fetch_d(c, rt, 0u, lane, w_live, cur.d);
+            *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                             cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+        } else {
+            cur = D::fetch(c, rt, 0u, lane, w_live);
+        }
+    }
     lds_barrier();
-
-    const uint32_t wm = wave >> 2, wn = wave & 3u;
-    const uint32_t ty = lane >> 3, tx = lane & 7u;
-    const bool w_act = (wm * 8u < nrows);
-    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
-    const bool w_live = (j0 + wave * 16u) < fc;
 
     const uint32_t arow = tid >> 3, aseg = tid & 7u;
     const uint32_t ax = arow ^ (aseg << 1), ak = aseg * 4u;
@@ -815,12 +832,21 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
     }
     uint32_t nflush = 0;
 
-    typename D::Raw cur = D::fetch(c, rt, 0u, lane, w_live && (c.nkb > 0u));
     v4u a_pre = (aok && c.nkb > 0u) ? *(iqr_g4)(asrc) : v4u{ 0u, 0u, 0u, 0u };
     float xs_pre = (aok_t && c.nkb > 0u) ? astp[0] : 0.0f;
 
     for (uint32_t kb = 0; kb < c.nkb; ++kb) {
-        if (kb > 0u) lds_barrier();
+        if (kb > 0u) {
+            if (sp_ok) {
+                *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                                 cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+            }
+            lds_barrier();
+        }
+        if (sp_ok) {
+            const v4u pv = *(const v4u*)&sP[(wave + 7u) & 7u][lane][0];
+            cur.p[0] = pv[0]; cur.p[1] = pv[1]; cur.p[2] = pv[2]; cur.p[3] = pv[3];
+        }
         const uint32_t xorb_w = (lane & 7u) << 2;
         if (w_live) {
             uint32_t cw[4][D::NW], mw[4][D::NW];
@@ -860,7 +886,11 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
 
         if (kb + 1u < c.nkb) {
             const uint32_t kbn = kb + 1u;
-            cur = D::fetch(c, rt, kbn, lane, w_live);
+            if (sp_ok) {
+                D::fetch_d(c, rt, kbn, lane, w_live, cur.d);
+            } else {
+                cur = D::fetch(c, rt, kbn, lane, w_live);
+            }
             if (aok) a_pre = *(iqr_g4)(asrc + kbn * 128u);
             if (aok_t) xs_pre = astp[kbn >> ash];
         }
@@ -1027,6 +1057,7 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
 
     __shared__ __attribute__((aligned(16))) uint32_t sA[32][32];
     __shared__ __attribute__((aligned(16))) uint32_t sW[32][128];
+    __shared__ __attribute__((aligned(16))) uint32_t sP[8][32][4];
     __shared__ int32_t s_tok[32];
     __shared__ float s_xs[32];
 
@@ -1043,6 +1074,13 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
     const uint32_t A_mad = ab[0], B_mad = ab[1];
     const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
 
+    const uint32_t wm = wave >> 1, wn = wave & 1u;
+    const uint32_t ty = lane >> 4, tx = lane & 15u;
+    const bool w_act = (wm * 8u < nrows);
+    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
+    const bool w_live = (j0 + wave * 16u) < fc;
+    const bool sp_ok = (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
+
     if (tid < 32u) {
         int32_t tk = -1;
         if (tid < nrows) {
@@ -1051,13 +1089,17 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
         }
         s_tok[tid] = tk;
     }
+    typename D::Raw cur{};
+    if (c.nkb > 0u) {
+        if (sp_ok) {
+            D::fetch_d(c, rt, 0u, lane, w_live, cur.d);
+            *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                             cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+        } else {
+            cur = D::fetch(c, rt, 0u, lane, w_live);
+        }
+    }
     lds_barrier();
-
-    const uint32_t wm = wave >> 1, wn = wave & 1u;
-    const uint32_t ty = lane >> 4, tx = lane & 15u;
-    const bool w_act = (wm * 8u < nrows);
-    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
-    const bool w_live = (j0 + wave * 16u) < fc;
 
     const uint32_t arow = tid >> 3, aseg = tid & 7u;
     const uint32_t ax = arow ^ (aseg << 2), ak = aseg * 4u;
@@ -1077,12 +1119,21 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
     }
     uint32_t nflush = 0;
 
-    typename D::Raw cur = D::fetch(c, rt, 0u, lane, w_live && (c.nkb > 0u));
     v4u a_pre = (aok && c.nkb > 0u) ? *(iqr_g4)(asrc) : v4u{ 0u, 0u, 0u, 0u };
     float xs_pre = (tid < 32u && aok_t && c.nkb > 0u) ? astp[0] : 0.0f;
 
     for (uint32_t kb = 0; kb < c.nkb; ++kb) {
-        if (kb > 0u) lds_barrier();
+        if (kb > 0u) {
+            if (sp_ok) {
+                *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                                 cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+            }
+            lds_barrier();
+        }
+        if (sp_ok) {
+            const v4u pv = *(const v4u*)&sP[(wave + 7u) & 7u][lane][0];
+            cur.p[0] = pv[0]; cur.p[1] = pv[1]; cur.p[2] = pv[2]; cur.p[3] = pv[3];
+        }
         const uint32_t xorb_w = (lane & 7u) << 2;
         if (w_live) {
             uint32_t cw[4][D::NW], mw[4][D::NW];
@@ -1120,7 +1171,11 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
 
         if (kb + 1u < c.nkb) {
             const uint32_t kbn = kb + 1u;
-            cur = D::fetch(c, rt, kbn, lane, w_live);
+            if (sp_ok) {
+                D::fetch_d(c, rt, kbn, lane, w_live, cur.d);
+            } else {
+                cur = D::fetch(c, rt, kbn, lane, w_live);
+            }
             if (aok) a_pre = *(iqr_g4)(asrc + kbn * 128u);
             if (tid < 32u && aok_t) xs_pre = astp[kbn >> ash];
         }
@@ -1293,6 +1348,7 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
 
     __shared__ __attribute__((aligned(16))) uint32_t sA[32][64];
     __shared__ __attribute__((aligned(16))) uint32_t sW[32][128];
+    __shared__ __attribute__((aligned(16))) uint32_t sP[8][32][4];
     __shared__ int32_t s_tok[64];
     __shared__ float s_xs[64];
 
@@ -1309,6 +1365,12 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     const uint32_t A_mad = ab[0], B_mad = ab[1];
     const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
 
+    const uint32_t wm = wave, ty = lane >> 4, tx = lane & 15u;
+    const bool w_act = (wm * 8u < nrows);
+    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
+    const bool w_live = (j0 + wave * 16u) < fc;
+    const bool sp_ok = (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
+
     if (tid < 64u) {
         int32_t tk = -1;
         if (tid < nrows) {
@@ -1317,12 +1379,17 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
         }
         s_tok[tid] = tk;
     }
+    typename D::Raw cur{};
+    if (c.nkb > 0u) {
+        if (sp_ok) {
+            D::fetch_d(c, rt, 0u, lane, w_live, cur.d);
+            *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                             cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+        } else {
+            cur = D::fetch(c, rt, 0u, lane, w_live);
+        }
+    }
     lds_barrier();
-
-    const uint32_t wm = wave, ty = lane >> 4, tx = lane & 15u;
-    const bool w_act = (wm * 8u < nrows);
-    const uint32_t rt = part * (fc / 16u) + tin0 + wave;
-    const bool w_live = (j0 + wave * 16u) < fc;
 
     const uint32_t arow = tid >> 2, aseg = tid & 3u;
     const uint32_t ax = arow ^ (aseg << 3), ak = aseg * 8u;
@@ -1342,7 +1409,6 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     }
     uint32_t nflush = 0;
 
-    typename D::Raw cur = D::fetch(c, rt, 0u, lane, w_live && (c.nkb > 0u));
     v4u a_pre0{ 0u, 0u, 0u, 0u }, a_pre1{ 0u, 0u, 0u, 0u };
     if (w_act && aok && c.nkb > 0u) {
         a_pre0 = *(iqr_g4)(asrc);
@@ -1351,7 +1417,17 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     float xs_pre = (tid < 64u && aok_t && c.nkb > 0u) ? astp[0] : 0.0f;
 
     for (uint32_t kb = 0; kb < c.nkb; ++kb) {
-        if (kb > 0u) lds_barrier();
+        if (kb > 0u) {
+            if (sp_ok) {
+                *(v4u*)&sP[wave][lane][0] = v4u{ cur.d[D::pdw(0)], cur.d[D::pdw(1)],
+                                                 cur.d[D::pdw(2)], cur.d[D::pdw(3)] };
+            }
+            lds_barrier();
+        }
+        if (sp_ok) {
+            const v4u pv = *(const v4u*)&sP[(wave + 7u) & 7u][lane][0];
+            cur.p[0] = pv[0]; cur.p[1] = pv[1]; cur.p[2] = pv[2]; cur.p[3] = pv[3];
+        }
         const uint32_t xorb_w = (lane & 7u) << 2;
         if (w_live) {
             uint32_t cw[4][D::NW], mw[4][D::NW];
@@ -1393,7 +1469,11 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
 
         if (kb + 1u < c.nkb) {
             const uint32_t kbn = kb + 1u;
-            cur = D::fetch(c, rt, kbn, lane, w_live);
+            if (sp_ok) {
+                D::fetch_d(c, rt, kbn, lane, w_live, cur.d);
+            } else {
+                cur = D::fetch(c, rt, kbn, lane, w_live);
+            }
             if (w_act && aok) {
                 const uint32_t koff = kbn * 128u;
                 a_pre0 = *(iqr_g4)(asrc + koff);
@@ -1539,9 +1619,13 @@ struct Launch {
 template <class F>
 int launch_form(const Launch& g, RadStream stream) {
     int rc;
+    const bool yfast = (g.mode & 32u) != 0u;
+    auto make_grid = [&](uint32_t ny) -> dim3 {
+        return yfast ? dim3(ny, g.gx) : dim3(g.gx, ny);
+    };
 #define R2D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, ch_)                                             \
     rc = R2D_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_>),                   \
-                  dim3(g.gx, g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,  \
+                  make_grid(g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,   \
                   g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map,   \
                   g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, \
                   g.run_tiles, g.inv_ft)
@@ -1692,17 +1776,16 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     if (parts > 1 && N / parts < 32) return R2D_NO(RAD_E_SHAPE);
     g.inv_ft = parts > 1 ? (uint32_t)(((uint64_t)1 << 32) / (uint64_t)(N / parts / 16) + 1u) : 0u;
     const uint32_t cshift = ncls == 4 ? 2u : 1u;
+    const bool skip_tail = r2d_geti_or(a, "skip_tail", 0) != 0;
     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
-             (uint32_t)parts << 8;
+             (skip_tail ? 16u : 0u) | (uint32_t)parts << 8;
 
+    g.chain = r2d_geti_or(a, "chain", 0) != 0;
     if (band) {
         g.map = nullptr;
         /* A tile of r rows holds at most r runs, so T slots serve every tile: slot x is run
          * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
         g.gx = (uint32_t)T;
-        /* The band's one launch has a chained form; the run map's two launches stay plain. */
-        /* The band's one launch has a chained form; the run map's two launches stay plain. */
-        g.chain = r2d_geti_or(a, "chain", 0) != 0;
     } else {
         const long long cap = r2d_moe_blockmap_cap(T, n_expert, kRows * kMapTiles);
         const bool use_pf_i8 = !g.chain && ((g.N / (g.mode >> 8)) % 128u == 0u);
@@ -1712,22 +1795,24 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         g.map = (uint32_t*)a->scratch;
         if (use_pf_i8) {
             const int rc = R2D_EMIT(stream, moe_iqr_blockmap3_kernel, dim3(1), dim3(256), 0,
-                                    g.off, g.n_expert, g.T, (uint32_t)cap, g.map);
+                                    g.off, g.n_expert, g.T, (uint32_t)cap, g.map,
+                                    skip_tail ? 1u : 0u);
             if (rc != RAD_OK) return rc;
             g.gx = (uint32_t)cap;
-            g.gx_s = (uint32_t)std::max<long long>(1, std::min<long long>(n_expert, T));
-            g.gx_m = (uint32_t)std::max<long long>(1, std::min<long long>(n_expert, T / 17));
+            g.gx_s = (uint32_t)std::max<long long>(1, std::min<long long>({ 65535LL, n_expert, T }));
+            g.gx_m = (uint32_t)std::max<long long>(1, std::min<long long>({ 65535LL, n_expert, T / 17 }));
             g.gx_l = (uint32_t)std::max<long long>(
-                1, std::min<long long>(cap, T / 33 + (T + 63) / 64 + 1));
+                1, std::min<long long>({ 65535LL, cap, T / 33 + (T + 63) / 64 + 1 }));
             g.pf_i8 = true;
         } else {
             const int rc = r2d_moe_blockmap_emit(stream, g.off, g.n_expert, g.T, kRows * kMapTiles,
-                                                 (uint32_t)cap, g.map);
+                                                 (uint32_t)cap, g.map, skip_tail);
             if (rc != RAD_OK) return rc;
             g.gx = (uint32_t)cap;
             g.pf_i8 = false;
         }
     }
+    if ((!band || (!g.map && g.T <= 96u)) && g.gx >= 1u && g.gx <= 65535u) g.mode |= 32u;
 
     int rc = R2D_NO(RAD_E_DTYPE);
 #define R2D_MOEIQR_CASE(b_, l_)                                                                   \

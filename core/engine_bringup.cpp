@@ -3530,6 +3530,8 @@ int Engine::start() {
         d.arch_step   = arch_step_;
         d.arch_pass_key = arch_pass_key_;
         d.profile_ops = cfg_.profile_ops;
+        d.row_prefetch = cfg_.row_prefetch;
+        d.row_prefetch_shard = cfg_.tp > 1;
         bind_kv_pools(r->program, [&](int32_t g) { return r->kv.plan(g); }, &d.kv);
         d.registry    = reg_.get();
         {

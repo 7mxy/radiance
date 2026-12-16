@@ -2110,6 +2110,112 @@ __device__ __forceinline__ void post_collapse_norm_run(DS_POST_COLLAPSE_NORM_PAR
         }
     }
 }
+template <bool WF32, int HCM, class CH>
+__global__ __launch_bounds__(256) void post_collapse_norm_vec8_kernel(
+    const uint16_t* __restrict__ xin, long xp, const uint16_t* __restrict__ h, long hp,
+    const float* __restrict__ post, long ptp, const float* __restrict__ comb, long cbp,
+    uint16_t* __restrict__ out, long op, const float* __restrict__ pre, long pp, long pst,
+    uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y,
+    uint32_t y_ld, uint32_t n, float eps, float wadd, float mult, uint32_t M) {
+    if (CH::on) r2d_chain_wait();
+    __shared__ float lds[256 / kFzWave];
+    const uint32_t m = blockIdx.x;
+    if (m < M) {
+        const uint16_t* __restrict__ xir = xin + (long)m * xp;
+        const uint16_t* __restrict__ hr = h + (long)m * hp;
+        uint16_t* __restrict__ orow = out + (long)m * op;
+        const float* __restrict__ pr = pre + (long)m * pp;
+        uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
+        uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+        float pj[HCM], pk[HCM], cb[HCM][HCM];
+#pragma unroll
+        for (int k = 0; k < HCM; ++k) {
+            pj[k] = pr[(long)k * pst];
+            pk[k] = post[(long)m * ptp + k];
+#pragma unroll
+            for (int j = 0; j < HCM; ++j) cb[j][k] = comb[(long)m * cbp + j * HCM + k];
+        }
+        uint4 xv[3];
+        float gv[3][8];
+        float ss = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            const uint32_t col = (uint32_t)s * 2048u + threadIdx.x * 8u;
+            if (col < n) {
+                const uint4 xiq = *reinterpret_cast<const uint4*>(xir + col);
+                uint4 hq[HCM];
+#pragma unroll
+                for (int j = 0; j < HCM; ++j)
+                    hq[j] = *reinterpret_cast<const uint4*>(hr + (long)j * n + col);
+                if constexpr (WF32) {
+                    const float4 g0 = *reinterpret_cast<const float4*>((const float*)w + col);
+                    const float4 g1 = *reinterpret_cast<const float4*>((const float*)w + col + 4);
+                    gv[s][0] = g0.x; gv[s][1] = g0.y; gv[s][2] = g0.z; gv[s][3] = g0.w;
+                    gv[s][4] = g1.x; gv[s][5] = g1.y; gv[s][6] = g1.z; gv[s][7] = g1.w;
+                } else {
+                    const uint4 gq = *reinterpret_cast<const uint4*>((const uint16_t*)w + col);
+                    const uint32_t gw[4] = { gq.x, gq.y, gq.z, gq.w };
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        gv[s][e] = bf16_to_f32((uint16_t)(gw[e >> 1] >> (16 * (e & 1))));
+                }
+                const uint32_t xiw[4] = { xiq.x, xiq.y, xiq.z, xiq.w };
+                uint32_t hw[HCM][4];
+#pragma unroll
+                for (int j = 0; j < HCM; ++j) {
+                    hw[j][0] = hq[j].x; hw[j][1] = hq[j].y; hw[j][2] = hq[j].z; hw[j][3] = hq[j].w;
+                }
+                float vcol[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+                for (int k = 0; k < HCM; ++k) {
+                    uint32_t ow[4] = { 0u, 0u, 0u, 0u };
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        float u = 0.0f;
+#pragma unroll
+                        for (int j = 0; j < HCM; ++j)
+                            u += cb[j][k] * bf16_to_f32((uint16_t)(hw[j][e >> 1] >> (16 * (e & 1))));
+                        u += pk[k] * bf16_to_f32((uint16_t)(xiw[e >> 1] >> (16 * (e & 1))));
+                        const uint16_t o16 = f32_to_bf16(u);
+                        ow[e >> 1] |= (uint32_t)o16 << (16 * (e & 1));
+                        vcol[e] += pj[k] * ds_bf(o16);
+                    }
+                    *reinterpret_cast<uint4*>(orow + (long)k * n + col) =
+                        uint4{ ow[0], ow[1], ow[2], ow[3] };
+                }
+                uint32_t xw[4] = { 0u, 0u, 0u, 0u };
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const uint16_t b = ds_bf16(vcol[e]);
+                    const float xf = bf16_to_f32(b);
+                    ss += xf * xf;
+                    xw[e >> 1] |= (uint32_t)b << (16 * (e & 1));
+                }
+                xv[s] = uint4{ xw[0], xw[1], xw[2], xw[3] };
+                *reinterpret_cast<uint4*>(xr + col) = xv[s];
+            }
+        }
+        ss = fz_block_sum<256 / kFzWave>(ss, lds);
+        const float inv = rsqrtf(ss / (float)n + eps);
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            const uint32_t col = (uint32_t)s * 2048u + threadIdx.x * 8u;
+            if (col < n) {
+                const uint32_t xw[4] = { xv[s].x, xv[s].y, xv[s].z, xv[s].w };
+                uint32_t yw[4] = { 0u, 0u, 0u, 0u };
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float xf = bf16_to_f32((uint16_t)(xw[e >> 1] >> (16 * (e & 1))));
+                    const uint16_t y16 = f32_to_bf16(xf * inv * (gv[s][e] + wadd) * mult);
+                    yw[e >> 1] |= (uint32_t)y16 << (16 * (e & 1));
+                }
+                *reinterpret_cast<uint4*>(yr + col) = uint4{ yw[0], yw[1], yw[2], yw[3] };
+            }
+        }
+    }
+    if (CH::on) r2d_chain_done();
+}
+
 template <bool WF32, uint32_t THR, int HCM, class CH>
 __global__ __launch_bounds__(THR) void post_collapse_norm_kernel(DS_POST_COLLAPSE_NORM_PARAMS) {
     if (CH::on) r2d_chain_wait();
@@ -2343,6 +2449,25 @@ int post_collapse_norm_body(const RadArgs* a, RadStream stream) {
     const float mult = (float)r2d_getf(a, "mult", 1.0);
     const int thr = r2d_act_threads((int)rows, (int)n);
     const bool chain = ds_chain(a, rows);
+    const bool vec8 = hc == 4 && thr == 256 && (n & 7) == 0 && n <= 6144 &&
+                      (xi.stride[0] & 7) == 0 && (h.stride[0] & 7) == 0 &&
+                      (o.stride[0] & 7) == 0 && (x.stride[0] & 7) == 0 && (y_ld & 7) == 0 &&
+                      (((uintptr_t)xi.data | (uintptr_t)h.data | (uintptr_t)o.data |
+                        (uintptr_t)x.data | (uintptr_t)w.data | (uintptr_t)y.data) & 15u) == 0u;
+    if (vec8) {
+#define FZ_PCN_V8(WF)                                                                              \
+    R2D_CH_EMIT(chain, stream, (post_collapse_norm_vec8_kernel<WF, 4, CH>),                        \
+                dim3(r2d_cliff_rows((uint32_t)rows, 1, 256 / kFzWave)), dim3(256), 0,              \
+                (const uint16_t*)xi.data, (long)xi.stride[0], (const uint16_t*)h.data,             \
+                (long)h.stride[0], (const float*)po.data, (long)po.stride[0],                      \
+                (const float*)cb.data, (long)cb.stride[0], (uint16_t*)o.data, (long)o.stride[0],   \
+                (const float*)pre.data, (long)pre.stride[0], (long)pre.stride[1],                  \
+                (uint16_t*)x.data, (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data,  \
+                (uint32_t)y_ld, (uint32_t)n, eps, wadd, mult, (uint32_t)rows)
+        if (w.dtype == RAD_F32) return FZ_PCN_V8(true);
+        return FZ_PCN_V8(false);
+#undef FZ_PCN_V8
+    }
 #define FZ_PCN(WF, T, HM)                                                                          \
     R2D_CH_EMIT(chain, stream, (post_collapse_norm_kernel<WF, T, HM, CH>),                         \
                 dim3(r2d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), 0,                  \

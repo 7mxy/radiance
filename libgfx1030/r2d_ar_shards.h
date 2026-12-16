@@ -55,6 +55,13 @@ inline int r2d_ar8_auto_pieces(long long numel) {
   return 8;
 }
 
+inline int r2d_ar4_auto_pieces(long long numel) {
+  if (numel < 262144) return 1;
+  if (numel < 1048576) return 2;
+  if (numel < 4194304) return 8;
+  return 16;
+}
+
 // "lockstep", "ring" or "split" as R2D_AR8_FORM_*; -1 for anything else.
 inline int r2d_ar8_form_parse(const char* s) {
   if (!s) return -1;

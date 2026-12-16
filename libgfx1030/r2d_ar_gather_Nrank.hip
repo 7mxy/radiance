@@ -109,21 +109,33 @@ __device__ __forceinline__ void r2d_ar_gather_wide_body(
   // Push, 4x unrolled; loaded words are reused across peers so the input is read once. This rank's
   // own slice is placed after the handshake with all the others, from one src[] table.
   {
+    const bool shared_mb = (peers.scratch[0] == my_base);
     int k = start + tid;
-    for (; k + 3 * nt < end; k += 4 * nt) {
-      const int4 v0 = in4[r2d_g_src_ws(k, row16, n16, sp16)];
-      const int4 v1 = in4[r2d_g_src_ws(k + nt, row16, n16, sp16)];
-      const int4 v2 = in4[r2d_g_src_ws(k + 2 * nt, row16, n16, sp16)];
-      const int4 v3 = in4[r2d_g_src_ws(k + 3 * nt, row16, n16, sp16)];
-#pragma unroll
-      for (int p = 0; p < NPEERS; ++p) {
-        ps[p][k] = v0; ps[p][k + nt] = v1; ps[p][k + 2 * nt] = v2; ps[p][k + 3 * nt] = v3;
+    if (shared_mb) {
+      int4* const dst = ps[0];
+      for (; k + 3 * nt < end; k += 4 * nt) {
+        dst[k]          = in4[r2d_g_src_ws(k, row16, n16, sp16)];
+        dst[k + nt]     = in4[r2d_g_src_ws(k + nt, row16, n16, sp16)];
+        dst[k + 2 * nt] = in4[r2d_g_src_ws(k + 2 * nt, row16, n16, sp16)];
+        dst[k + 3 * nt] = in4[r2d_g_src_ws(k + 3 * nt, row16, n16, sp16)];
       }
-    }
-    for (; k < end; k += nt) {
-      const int4 v = in4[r2d_g_src_ws(k, row16, n16, sp16)];
+      for (; k < end; k += nt) dst[k] = in4[r2d_g_src_ws(k, row16, n16, sp16)];
+    } else {
+      for (; k + 3 * nt < end; k += 4 * nt) {
+        const int4 v0 = in4[r2d_g_src_ws(k, row16, n16, sp16)];
+        const int4 v1 = in4[r2d_g_src_ws(k + nt, row16, n16, sp16)];
+        const int4 v2 = in4[r2d_g_src_ws(k + 2 * nt, row16, n16, sp16)];
+        const int4 v3 = in4[r2d_g_src_ws(k + 3 * nt, row16, n16, sp16)];
 #pragma unroll
-      for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+        for (int p = 0; p < NPEERS; ++p) {
+          ps[p][k] = v0; ps[p][k + nt] = v1; ps[p][k + 2 * nt] = v2; ps[p][k + 3 * nt] = v3;
+        }
+      }
+      for (; k < end; k += nt) {
+        const int4 v = in4[r2d_g_src_ws(k, row16, n16, sp16)];
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+      }
     }
   }
 
