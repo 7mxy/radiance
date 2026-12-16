@@ -598,6 +598,7 @@ static bool g_moe_tp1 = false;
  * w4nl32a8i8h) instead of moe_gemm_w4a8; --moedown times the down projection alone. */
 static bool g_moe_i8 = false;
 static bool g_moe_down_only = false;
+static bool g_moe_ds41 = false;
 /* --dumpdir DIR: cases that support it also write their outputs to DIR (one file a case), so two
  * builds' outputs can be compared byte for byte. */
 static const char* g_dumpdir = nullptr;
@@ -8286,11 +8287,20 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                 (long long)Mtok, (long long)Tr, (long long)E, (long long)runs, (long long)runs1,
                 (long long)runs2, (long long)rot, iters);
     struct Proj { const char* what; int64_t n0, n1, k0, k1, parts, run; bool srt; };
-    static const Proj kProj[] = { { "gate_up 768:512 x 2560", 768, 512, 2560, 2560, 2, 128, false },
-                                  { "down 2560 x 384:256", 2560, 2560, 384, 256, 1, 256, true } };
+    static const Proj kQwenProj[] = { { "gate_up 768:512 x 2560", 768, 512, 2560, 2560, 2, 128, false },
+                                      { "down 2560 x 384:256", 2560, 2560, 384, 256, 1, 256, true } };
+    static const Proj kDs41Proj[] = { { "ds41 gate_up 4608 x 5120", 4608, 4608, 5120, 5120, 2, 128, false },
+                                      { "ds41 down 5120 x 2304", 5120, 5120, 2304, 2304, 1, 128, true } };
+    struct Bl { int B, L; };
+    static const Bl kQwenBl[] = { { 3, 16 }, { 4, 16 }, { 5, 16 } };
+    static const Bl kDs41Bl[] = { { 2, 15 }, { 2, 16 }, { 3, 16 } };
+    const Proj* projs = g_moe_ds41 ? kDs41Proj : kQwenProj;
+    const Bl* bls = g_moe_ds41 ? kDs41Bl : kQwenBl;
     static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7 };
-    for (const int B : { 3, 4, 5 })
-        for (const Proj& P : kProj) {
+    for (int bi = 0; bi < 3; ++bi) {
+        const int B = bls[bi].B, L = bls[bi].L;
+        for (int pi = 0; pi < 2; ++pi) {
+            const Proj& P = projs[pi];
             const int64_t Nc[2] = { P.n0, P.n1 }, Kc[2] = { P.k0, P.k1 };
             const int64_t N = std::max(P.n0, P.n1), K = std::max(P.k0, P.k1), nkb = K / 128;
             std::vector<RadParam> lp = { PI("N", Nc[0]), PI("K", Kc[0]), PI("N_odd", Nc[1]),
@@ -8307,7 +8317,7 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                 rad_enc_copy_str(p.enc.scheme, "trellis");
                 rad_enc_add_plane(&p.enc, "codes", kU[B], 1, 1);
                 rad_enc_add_plane(&p.enc, "scale", RAD_F32, 1, 0);
-                const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << 16, 1);
+                const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << L, 1);
                 p.enc.plane[t].block[0] = P.run;
                 p.enc.plane[t].block[1] = 0;
                 rad_enc_add_table(&p.enc, "trellis.mad", RAD_U32, 2, 1);
@@ -8320,7 +8330,7 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                 ab[0] = A;
                 ab[1] = Bc;
                 const int ia = p.find("trellis");
-                for (uint32_t st = 0; st < (1u << 16); ++st) {
+                for (uint32_t st = 0; st < (1u << L); ++st) {
                     const uint32_t h = ((st & 0xFFFFFFu) * A + Bc) & 0x3F3F3F3Fu;
                     p.data[(size_t)ia][st] = (uint8_t)(int8_t)((int)((h & 0xFFu) + ((h >> 8) & 0xFFu) +
                                                                      ((h >> 16) & 0xFFu) + (h >> 24)) - 126);
@@ -8411,9 +8421,10 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
             for (int i = 0; i < iters; ++i) (void)r->launch(&aR[(size_t)(i % rot)], (RadStream) nullptr);
             (void)st_stream_sync(nullptr);
             const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
-            std::printf("  moe_gemm_iqr %-24s B=%d  %8.1f us a launch\n", P.what, B, us);
+            std::printf("  moe_gemm_iqr %-26s B=%d L=%d  %8.1f us a launch\n", P.what, B, L, us);
             dfree_all();
         }
+    }
     dfree_all();
 }
 
@@ -43460,6 +43471,8 @@ int main(int argc, char** argv) {
             g_moe_i8 = true;
         } else if (!std::strcmp(argv[i], "--moedown")) {
             g_moe_down_only = true;
+        } else if (!std::strcmp(argv[i], "--moeds41")) {
+            g_moe_ds41 = true;
         } else if (!std::strcmp(argv[i], "--perfmoeiqr")) {
             /* The IQR rows of --perfmoe alone, and how many experts its routing draws from. */
             if (i + 1 >= argc) { usage(); return 2; }
