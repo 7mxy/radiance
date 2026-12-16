@@ -43,160 +43,194 @@ inline bool cv_image_of(const RadTensor* t, long long c, long long* H, long long
     return true;
 }
 
-// ---------------------------------------------------------------------------- conv2d_nhwc
-// An implicit GEMM: y[pixel][cout] = sum over (tap, cin) of x_virtual[pixel's tap][cin] *
-// w[cout][tap][cin]. The weight is stored tap-major (r2d_rows' relayout turns PyTorch's
-// [cout][cin][k][k] into it at load), so K runs over taps then channels and a 64-wide K tile of the
-// image is eight 16-byte reads of NHWC rows; no im2col buffer.
-//
-// The block is r2d_gemm_bf16_nt_tiled's: eight waves, an activation tile of BP pixels and a weight
-// tile of BC output channels staged through LDS 64 K at a time, with the next tile's loads in
-// flight under the current WMMA. The weight is the WMMA's A operand and the pixels its B, so a
-// lane's accumulator is one pixel and sixteen output channels of it.
-//
-// An eight-channel input chunk never straddles a tap because cin is a multiple of eight (the shim
-// sends anything else to the direct kernel); a chunk past the image, K or the last pixel is zeros.
-//
-// Kernel size and upsampling are template parameters (KS, UP; 0 reads the argument): at runtime
-// they cost two integer divisions per staged chunk, at 3 and 2 a multiply-shift and a shift.
-#define CV_BK 64
-#define CV_PITCH (CV_BK + 8)
+// ---------------------------------------------------------------------------- conv2d_nhwc (non-DPP fdot2)
+// 128x64x64 non-DPP v_dot2c_f32_f16 implicit GEMM (4x2 waves, 8x4 thread tile, 24 KiB LDS ->
+// 8 waves/SIMD on gfx1030). Amortizes weight reads over 128 pixels with full 128-byte coalesced
+// K bursts (crucial both in VRAM and when --vision-tower-placement ram streams weights over PCIe).
+typedef unsigned int cv_v4u __attribute__((ext_vector_type(4)));
+typedef _Float16     cv_f16x2 __attribute__((ext_vector_type(2)));
 
-template <int TP, int TC, int KS, int UP>
-__global__ __launch_bounds__(256) void conv_igemm_kernel(
+__device__ __forceinline__ unsigned int cv_bf2_to_f16x2(unsigned int w) {
+    return __builtin_bit_cast(unsigned int,
+        (cv_f16x2)__builtin_amdgcn_cvt_pkrtz(__uint_as_float(w << 16),
+                                             __uint_as_float(w & 0xffff0000u)));
+}
+__device__ __forceinline__ float cv_fdot2(unsigned int a, unsigned int b, float c) {
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(cv_f16x2, a),
+                                  __builtin_bit_cast(cv_f16x2, b), c, false);
+}
+
+template <int KS, int UP>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
+void conv_igemm_fdot2_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
     const uint16_t* __restrict__ bias, uint16_t* __restrict__ y, int Hv, int Wv, int cin, int Wo,
     int cout, int k, int stride, int up, int pt, int pl, int x_ld, int y_ld, int Mpx, int K) {
-    constexpr int BP = 2 * TP * 16, BC = 4 * TC * 16;
-    constexpr int CPR = CV_BK / 8;
-    constexpr int AL = BP * CPR / 256, WL = BC * CPR / 256;
-    static_assert(AL >= 1 && WL >= 1, "every thread stages whole chunks");
-    __shared__ __attribute__((aligned(16))) uint16_t sA[BP * CV_PITCH];
-    __shared__ __attribute__((aligned(16))) uint16_t sW[BC * CV_PITCH];
+    constexpr int CV_BK64 = 64;
+    __shared__ __attribute__((aligned(16))) unsigned int sA[32][128];
+    __shared__ __attribute__((aligned(16))) unsigned int sW[32][64];
 
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
-    const int wp = wave / 4, wc = wave % 4;
-    const int p0 = blockIdx.x * BP, c0 = blockIdx.y * BC;
+    const int wm = wave >> 1, wn = wave & 1;
+    const int lm = lane >> 3, ln = lane & 7;
+
+    // L2-friendly swizzle: group kGroupM=16 pixel tiles per weight tile (grid.y = channel tiles <= 65535).
+    constexpr unsigned kGroupM = 16;
+    const unsigned nx = gridDim.x, ny = gridDim.y;
+    const unsigned lin = blockIdx.y * nx + blockIdx.x;
+    const unsigned per = kGroupM * ny;
+    const unsigned first = (lin / per) * kGroupM, rem = lin % per;
+    const unsigned gm = min(nx - first, kGroupM);
+    const int p0 = (int)(first + rem % gm) * 128;
+    const int c0 = (int)(rem / gm) * 64;
+
     const int kq = KS ? KS : k, kk2 = kq * kq;
 
-    int a_oy[AL], a_ox[AL], a_t[AL], a_ci[AL];
-    bool a_ok[AL];
-    uint16_t* adst[AL];
+    const int ar_base = tid >> 3, ak = tid & 7;
+    const int sw_w = (ak & 3) << 3;
+    const int e_init = ak * 8;
+    int a_t = e_init / cin, a_ci = e_init % cin;
+
+    int a_oy[4], a_ox[4], acol[4];
+    bool a_ok[4];
     #pragma unroll
-    for (int i = 0; i < AL; ++i) {
-        const int c = tid + 256 * i, r = c / CPR, e = (c % CPR) * 8;
-        const int m = p0 + r;
-        a_ok[i] = m < Mpx;
-        const int mm = a_ok[i] ? m : 0;
-        a_oy[i] = mm / Wo;
-        a_ox[i] = mm % Wo;
-        a_t[i] = e / cin;
-        a_ci[i] = e % cin;
-        adst[i] = sA + r * CV_PITCH + e;
+    for (int ia = 0; ia < 4; ++ia) {
+        const int ar = ar_base + ia * 32;
+        const int m_px = p0 + ar;
+        a_ok[ia] = m_px < Mpx;
+        const int mm = a_ok[ia] ? m_px : 0;
+        a_oy[ia] = mm / Wo;
+        a_ox[ia] = mm % Wo;
+        acol[ia] = ar ^ sw_w;
     }
-    size_t w_off[WL];
-    int w_e[WL];
-    bool w_ok[WL];
-    uint16_t* wdst[WL];
+
+    size_t woff[2];
+    int wcol[2];
+    bool wok[2];
     #pragma unroll
-    for (int i = 0; i < WL; ++i) {
-        const int c = tid + 256 * i, r = c / CPR, e = (c % CPR) * 8;
-        const int co = c0 + r;
-        w_ok[i] = co < cout;
-        w_off[i] = (size_t)(w_ok[i] ? co : 0) * K + e;
-        w_e[i] = e;
-        wdst[i] = sW + r * CV_PITCH + e;
+    for (int iw = 0; iw < 2; ++iw) {
+        const int wr = ar_base + iw * 32;
+        wok[iw] = c0 + wr < cout;
+        woff[iw] = (size_t)(wok[iw] ? (c0 + wr) : 0) * K + ak * 8;
+        wcol[iw] = wr ^ sw_w;
     }
+
     const r2d_u32x4 zero = {0u, 0u, 0u, 0u};
-    auto loadA = [&](int i) -> r2d_u32x4 {
-        if (!a_ok[i] || a_t[i] >= kk2) return zero;
-        const int kh = a_t[i] / kq, kw = a_t[i] - kh * kq;
-        const int iy = a_oy[i] * stride + kh - pt, ix = a_ox[i] * stride + kw - pl;
+    auto loadA = [&](int ia) -> r2d_u32x4 {
+        if (!a_ok[ia] || a_t >= kk2) return zero;
+        const int kh = a_t / kq, kw = a_t - kh * kq;
+        const int iy = a_oy[ia] * stride + kh - pt, ix = a_ox[ia] * stride + kw - pl;
         if (iy < 0 || iy >= Hv || ix < 0 || ix >= Wv) return zero;
-        /* Both are non-negative here, so a halving is a shift. */
         const int sy = UP == 1 ? iy : UP == 2 ? (iy >> 1) : iy / up;
         const int sx = UP == 1 ? ix : UP == 2 ? (ix >> 1) : ix / up;
-        return *(const r2d_u32x4*)(x + (size_t)sy * x_ld + (size_t)sx * cin + a_ci[i]);
+        return *(const r2d_u32x4*)(x + (size_t)sy * x_ld + (size_t)sx * cin + a_ci);
     };
-    auto loadW = [&](int i, int kt) -> r2d_u32x4 {
-        if (!w_ok[i] || kt * CV_BK + w_e[i] >= K) return zero;
-        return *(const r2d_u32x4*)(w + w_off[i] + (size_t)kt * CV_BK);
+    auto loadW = [&](int iw, int kt) -> r2d_u32x4 {
+        if (!wok[iw] || kt * CV_BK64 + ak * 8 >= K) return zero;
+        return *(const r2d_u32x4*)(w + woff[iw] + (size_t)kt * CV_BK64);
     };
 
-    /* This lane's fragment row of each tile, at the un-split k offset: gfx11 has no half-wave k
-     * term (r2d_gdn_wmma.h's rowP). */
-    const uint16_t* fa = sA + (wp * TP * 16 + (lane & 15)) * CV_PITCH;
-    const uint16_t* fw = sW + (wc * TC * 16 + (lane & 15)) * CV_PITCH;
+    const int a_col0 = wm * 32 + lm * 4;
+    const int a_col1 = a_col0 + 16;
+    const int w_col0 = wn * 32 + ln * 4;
 
-    v8f acc[TC][TP];
+    float acc[8][4];
     #pragma unroll
-    for (int j = 0; j < TC; ++j)
+    for (int im = 0; im < 8; ++im)
         #pragma unroll
-        for (int i = 0; i < TP; ++i) acc[j][i] = (v8f)(0.f);
+        for (int in = 0; in < 4; ++in) acc[im][in] = 0.0f;
 
-    r2d_u32x4 ra[AL], rw[WL];
-    #pragma unroll
-    for (int i = 0; i < AL; ++i) ra[i] = loadA(i);
-    #pragma unroll
-    for (int i = 0; i < WL; ++i) rw[i] = loadW(i, 0);
+    const int nk = (K + CV_BK64 - 1) / CV_BK64;
+    r2d_u32x4 ra[4], rw[2];
+    if (nk > 0) {
+        #pragma unroll
+        for (int ia = 0; ia < 4; ++ia) ra[ia] = loadA(ia);
+        #pragma unroll
+        for (int iw = 0; iw < 2; ++iw) rw[iw] = loadW(iw, 0);
+    }
 
-    const int nk = (K + CV_BK - 1) / CV_BK;
     for (int kt = 0; kt < nk; ++kt) {
-        __syncthreads();
+        lds_barrier();
         #pragma unroll
-        for (int i = 0; i < AL; ++i) *(r2d_u32x4*)adst[i] = ra[i];
-        #pragma unroll
-        for (int i = 0; i < WL; ++i) *(r2d_u32x4*)wdst[i] = rw[i];
-        __syncthreads();
-        if (kt + 1 < nk) {
+        for (int ia = 0; ia < 4; ++ia) {
             #pragma unroll
-            for (int i = 0; i < AL; ++i) {
-                a_ci[i] += CV_BK;
-                while (a_ci[i] >= cin) { a_ci[i] -= cin; ++a_t[i]; }
-                ra[i] = loadA(i);
-            }
-            #pragma unroll
-            for (int i = 0; i < WL; ++i) rw[i] = loadW(i, kt + 1);
+            for (int d = 0; d < 4; ++d) sA[ak * 4 + d][acol[ia]] = cv_bf2_to_f16x2(ra[ia][d]);
         }
         #pragma unroll
-        for (int s = 0; s < CV_BK / 16; ++s) {
-            v16bf af[TP], wf[TC];
+        for (int iw = 0; iw < 2; ++iw) {
             #pragma unroll
-            for (int i = 0; i < TP; ++i) af[i] = fragP(fa + i * 16 * CV_PITCH + s * 16);
+            for (int d = 0; d < 4; ++d) sW[ak * 4 + d][wcol[iw]] = cv_bf2_to_f16x2(rw[iw][d]);
+        }
+        lds_barrier();
+
+        if (kt + 1 < nk) {
+            a_ci += CV_BK64;
+            while (a_ci >= cin) { a_ci -= cin; ++a_t; }
             #pragma unroll
-            for (int j = 0; j < TC; ++j) wf[j] = fragP(fw + j * 16 * CV_PITCH + s * 16);
+            for (int ia = 0; ia < 4; ++ia) ra[ia] = loadA(ia);
             #pragma unroll
-            for (int j = 0; j < TC; ++j)
+            for (int iw = 0; iw < 2; ++iw) rw[iw] = loadW(iw, kt + 1);
+        }
+
+        #pragma unroll 1
+        for (int kg = 0; kg < 8; ++kg) {
+            const int sw = (kg & 3) << 3;
+            const unsigned int* pa0 = &sA[kg * 4][a_col0 ^ sw];
+            const unsigned int* pa1 = &sA[kg * 4][a_col1 ^ sw];
+            const unsigned int* pw  = &sW[kg * 4][w_col0 ^ sw];
+            cv_v4u av0 = *(const cv_v4u*)pa0;
+            cv_v4u av1 = *(const cv_v4u*)pa1;
+            cv_v4u wv  = *(const cv_v4u*)pw;
+            #pragma unroll
+            for (int kh = 0; kh < 4; ++kh) {
+                const unsigned int au[8] = {
+                    av0[0], av0[1], av0[2], av0[3],
+                    av1[0], av1[1], av1[2], av1[3]
+                };
+                const unsigned int wu[4] = { wv[0], wv[1], wv[2], wv[3] };
+                if (kh + 1 < 4) {
+                    av0 = *(const cv_v4u*)(pa0 + (kh + 1) * 128);
+                    av1 = *(const cv_v4u*)(pa1 + (kh + 1) * 128);
+                    wv  = *(const cv_v4u*)(pw  + (kh + 1) * 64);
+                }
                 #pragma unroll
-                for (int i = 0; i < TP; ++i) acc[j][i] = mma(wf[j], af[i], acc[j][i]);
+                for (int im = 0; im < 8; ++im)
+                    #pragma unroll
+                    for (int in = 0; in < 4; ++in)
+                        acc[im][in] = cv_fdot2(au[im], wu[in], acc[im][in]);
+            }
         }
     }
 
-    /* The store. Lane l's element e is channel cb + accRow(l, e) of pixel accCol(l), so the bias is
-     * added per element and accPack then hands each lane its own eight consecutive channels back. */
+    const int mbase0 = p0 + a_col0;
+    const int mbase1 = p0 + a_col1;
+    const int ncol0  = c0 + w_col0;
+    float bval[4];
     #pragma unroll
-    for (int j = 0; j < TC; ++j)
-        #pragma unroll
-        for (int i = 0; i < TP; ++i) {
-            const int px = p0 + (wp * TP + i) * 16 + accCol(lane);
-            if (px >= Mpx) continue;
-            const int cb = c0 + (wc * TC + j) * 16;
-            const int oy = px / Wo, ox = px % Wo;
-            uint16_t* dst = y + (size_t)oy * y_ld + (size_t)ox * cout;
-            if (cb + 16 <= cout && (cout & 7) == 0) {
-                float f[8];
-                #pragma unroll
-                for (int e = 0; e < 8; ++e)
-                    f[e] = acc[j][i][e] + bf16_to_f32(bias[cb + accRow(lane, e)]);
-                *(uint4*)(dst + cb + accPackRow(lane)) = accPack(f, lane);
-            } else {
-                #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int co = cb + accRow(lane, e);
-                    if (co < cout) dst[co] = f32_to_bf16(acc[j][i][e] + bf16_to_f32(bias[co]));
-                }
-            }
+    for (int in = 0; in < 4; ++in)
+        bval[in] = (ncol0 + in < cout) ? bf16_to_f32(bias[ncol0 + in]) : 0.0f;
+
+    const bool full_c = (ncol0 + 4 <= cout);
+    const bool vec_ok = full_c && (((uintptr_t)y & 7u) == 0u) && ((y_ld & 3) == 0) && ((cout & 3) == 0);
+    auto pk = [](float a, float b) -> uint32_t {
+        return (uint32_t)f32_to_bf16(a) | ((uint32_t)f32_to_bf16(b) << 16);
+    };
+    #pragma unroll
+    for (int im = 0; im < 8; ++im) {
+        const int px = (im < 4) ? (mbase0 + im) : (mbase1 + (im - 4));
+        if (px >= Mpx) continue;
+        const int oy = px / Wo, ox = px % Wo;
+        uint16_t* dst = y + (size_t)oy * y_ld + (size_t)ox * cout;
+        if (vec_ok) {
+            *(uint2*)(dst + ncol0) = make_uint2(
+                pk(acc[im][0] + bval[0], acc[im][1] + bval[1]),
+                pk(acc[im][2] + bval[2], acc[im][3] + bval[3]));
+        } else {
+            #pragma unroll
+            for (int in = 0; in < 4; ++in)
+                if (ncol0 + in < cout) dst[ncol0 + in] = f32_to_bf16(acc[im][in] + bval[in]);
         }
+    }
 }
 
 // The direct form, for an input whose channel count is not a multiple of eight (an RGBA image into
@@ -269,33 +303,20 @@ extern "C" int r2d_rad_conv2d_nhwc(const RadArgs* a, RadStream s) {
                            (int)pl, (int)x->stride[0], (int)y->stride[0], (int64_t)total);
         return cv_st_of(hipGetLastError());
     }
-    // 128 pixels a block, and the widest channel tile (192, 128, then 64) that leaves under a third
-    // of its last block idle. A wider tile does two or three times the WMMA per K step for the same
-    // two barriers, which pays even with the last block partly empty. The rule is libr4d's; on
-    // gfx1151 a lane's fragment is twice as wide, so a wave's WMMA count per K step is unchanged
-    // (TP x TC accumulators) and the choice was not re-measured here.
-    auto fits = [cout](long long bc) {
-        const long long padded = (cout + bc - 1) / bc * bc;
-        return (padded - cout) * 3 < padded;
-    };
-#define R2D_CONV(TP, TC, KS, UP)                                                                 \
-    hipLaunchKernelGGL((conv_igemm_kernel<TP, TC, KS, UP>),                                      \
-                       dim3((unsigned)((Mpx + 2 * TP * 16 - 1) / (2 * TP * 16)),                  \
-                            (unsigned)((cout + 4 * TC * 16 - 1) / (4 * TC * 16))),               \
+    const long long gx = (Mpx + 127) / 128;
+    const long long gy = (cout + 63) / 64;
+    if (gx <= 0 || gx > 0x7fffffffLL || gy <= 0 || gy > 65535LL) return R2D_NO(RAD_E_SHAPE);
+#define R2D_CONV_F(KS, UP)                                                                       \
+    hipLaunchKernelGGL((conv_igemm_fdot2_kernel<KS, UP>),                                        \
+                       dim3((unsigned)gx, (unsigned)gy),                                         \
                        dim3(256), 0, st, (const uint16_t*)x->data, (const uint16_t*)w->data,     \
                        (const uint16_t*)b->data, (uint16_t*)y->data, (int)Hv, (int)Wv, (int)cin, \
                        (int)Wo, (int)cout, (int)k, (int)stride, (int)up, (int)pt, (int)pl,       \
                        (int)x->stride[0], (int)y->stride[0], (int)Mpx, (int)K)
-    /* The decoder's two kernel sizes at its two sampling rates, and the generic form for the rest. */
-#define R2D_CONV_K(TP, TC)                                                                      \
-    if (k == 3 && up == 1)      R2D_CONV(TP, TC, 3, 1);                                         \
-    else if (k == 3 && up == 2) R2D_CONV(TP, TC, 3, 2);                                         \
-    else if (k == 1 && up == 1) R2D_CONV(TP, TC, 1, 1);                                         \
-    else                        R2D_CONV(TP, TC, 0, 0)
-    if (fits(192))      { R2D_CONV_K(4, 3); }
-    else if (fits(128)) { R2D_CONV_K(4, 2); }
-    else                { R2D_CONV_K(4, 1); }
-#undef R2D_CONV_K
-#undef R2D_CONV
+    if (k == 3 && up == 1)      R2D_CONV_F(3, 1);
+    else if (k == 3 && up == 2) R2D_CONV_F(3, 2);
+    else if (k == 1 && up == 1) R2D_CONV_F(1, 1);
+    else                        R2D_CONV_F(0, 0);
+#undef R2D_CONV_F
     return cv_st_of(hipGetLastError());
 }
