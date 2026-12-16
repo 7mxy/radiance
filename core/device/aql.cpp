@@ -3399,8 +3399,17 @@ struct KfdCreateQueue {
     uint32_t ctx_save_restore_size, ctl_stack_size, sdma_engine_id, metadata_ring_size;
 };
 static_assert(sizeof(KfdCreateQueue) == 96, "the KFD 1.22 create-queue layout");
+constexpr uint32_t kKfdQueueSdma = 0x1;
 constexpr uint32_t kKfdQueueSdmaByEngine = 0x4;
 constexpr unsigned long kKfdCreateQueue = _IOWR(AMDKFD_IOCTL_BASE, 0x02, KfdCreateQueue);
+struct KfdCreateQueue14 {
+    uint64_t ring_base_address, write_pointer_address, read_pointer_address, doorbell_offset;
+    uint32_t ring_size, gpu_id, queue_type, queue_percentage, queue_priority, queue_id;
+    uint64_t eop_buffer_address, eop_buffer_size, ctx_save_restore_address;
+    uint32_t ctx_save_restore_size, ctl_stack_size;
+};
+static_assert(sizeof(KfdCreateQueue14) == 88, "the KFD 1.14 create-queue layout");
+constexpr unsigned long kKfdCreateQueue14 = _IOWR(AMDKFD_IOCTL_BASE, 0x02, KfdCreateQueue14);
 
 struct DmaBo {
     char*    va = nullptr;
@@ -3580,10 +3589,36 @@ bool dma_open(int ord, DmaQueue* q, std::string* why, uint32_t engine = 0, bool 
     a.queue_percentage = KFD_MAX_QUEUE_PERCENTAGE;
     a.queue_priority = KFD_MAX_QUEUE_PRIORITY;
     if (ioctl(G().kfd, kKfdCreateQueue, &a) < 0) {
-        *why = fmt("the driver refused an SDMA queue: %s", std::strerror(errno));
-        dma_bo_free(gpu_id, &q->ptrs);
-        dma_bo_free(gpu_id, &q->ring);
-        return false;
+        const int err0 = errno;
+        bool created = false;
+        if (err0 == 524 || err0 == EOPNOTSUPP || err0 == EINVAL) {
+            a.queue_type = kKfdQueueSdma;
+            a.sdma_engine_id = 0;
+            if (ioctl(G().kfd, kKfdCreateQueue, &a) >= 0) {
+                created = true;
+            } else if (errno == 524 || errno == EOPNOTSUPP || errno == EINVAL) {
+                KfdCreateQueue14 a14{};
+                a14.ring_base_address = a.ring_base_address;
+                a14.ring_size = a.ring_size;
+                a14.read_pointer_address = a.read_pointer_address;
+                a14.write_pointer_address = a.write_pointer_address;
+                a14.gpu_id = a.gpu_id;
+                a14.queue_type = kKfdQueueSdma;
+                a14.queue_percentage = a.queue_percentage;
+                a14.queue_priority = a.queue_priority;
+                if (ioctl(G().kfd, kKfdCreateQueue14, &a14) >= 0) {
+                    a.queue_id = a14.queue_id;
+                    a.doorbell_offset = a14.doorbell_offset;
+                    created = true;
+                }
+            }
+        }
+        if (!created) {
+            *why = fmt("the driver refused an SDMA queue: %s", std::strerror(errno));
+            dma_bo_free(gpu_id, &q->ptrs);
+            dma_bo_free(gpu_id, &q->ring);
+            return false;
+        }
     }
     q->qid = a.queue_id;
     /* The offset names the process's doorbell page and, in its low bits, this queue's doorbell in it. */
