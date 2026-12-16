@@ -44,4 +44,15 @@ __device__ __forceinline__ float fdot2(uint32_t a, uint32_t b, float c) {
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf, a), __builtin_bit_cast(v2hf, b), c, false);
 }
 
+/* 3-operand v_dot2_f32_f16 with zero accumulator (avoids v_mov_b32 0 + v_dot2c_f32_f16). */
+__device__ __forceinline__ float fdot2_zero(uint32_t a, uint32_t b) {
+#if defined(__AMDGCN__) && !defined(__GFX12__)
+    float out;
+    asm("v_dot2_f32_f16 %0, %1, %2, 0" : "=v"(out) : "v"(a), "v"(b));
+    return out;
+#else
+    return fdot2(a, b, 0.0f);
+#endif
+}
+
 }  // namespace r2d_hcf

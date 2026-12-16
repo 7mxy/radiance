@@ -927,11 +927,11 @@ __global__ __launch_bounds__(BW * 32) void r2d_gemm_i8a8_kernel(
  * -> 9.9, 512 x 2560 12.1 -> 8.9, 10240 x 2560 135 -> 124, 2560 x 2560 38.5 -> 31.0; M 1 and 8
  * ahead at every shape too, M 16 level (the tile keeps it). A deeper ring (3, 4 groups) and more
  * waves (finer splits) both measured slower. */
-#define I8V_MAX_M 8
-#define I8V_MAX_K 8192
+#define I8V_MAX_M 16
+#define I8V_MAX_K 16384
 #define I8V_D 2               /* groups the weight is issued ahead */
 #define I8V_WAVES 576         /* the split law's target: tiles x splits (72-CU / 288-SIMD V620) */
-#define I8V_BLOCK_WAVES 4     /* a block's waves before the staging rule widens it */
+#define I8V_BLOCK_WAVES 4     /* a block's waves */
 
 __device__ __forceinline__ int i8v_dot4(int a, int b, int c) {
 #if defined(__HIP__)
@@ -948,9 +948,12 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C,
         int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK, int TPB, int ROT) {
-    R2D_DYN_LDS(uint4, lds4);
-    uint8_t* xs = (uint8_t*)lds4;                                  // [M][K] activation codes
-    float* red = (float*)(xs + (size_t)M * K);                     // [waves][16][MR] split partials
+    const int m_off = (int)blockIdx.y * 8;
+    A += (size_t)m_off * a_ld;
+    Ascale += (size_t)m_off * sa_ld;
+    C += (size_t)m_off * c_ld;
+    const int M_loc = (M - m_off) < 8 ? (M - m_off) : 8;
+    R2D_DYN_LDS(float, red);                                        // [waves][16][MR] split partials
     const int lane = threadIdx.x & (WAVE - 1), wave = threadIdx.x / WAVE;
     const int c = lane & 15, p = lane >> 4;
     const int tile = blockIdx.x * TPB + wave / SK, ks = wave % SK;
@@ -959,7 +962,7 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
     constexpr int UG = SB / 128;
     const int Kb = K / SK, kbase = ks * Kb, ng = Kb / 128, nkb = K / SB;
 
-    struct Slot { uint4 w[4]; float wsc, as[MR]; };
+    struct Slot { uint4 w[4]; float wsc; };
     const uint8_t* wt = W + (size_t)ts * (K >> 6) * 1024 + c * 32 + p * 16;
     const uint16_t* wst = Ws + (size_t)ts * nkb * 16 + c;
     const int rot = ROT && SK > 1 ? (ts % (ng / UG)) * UG : 0;
@@ -972,40 +975,10 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
         s.w[2] = *(const uint4*)(ch + 1024);
         s.w[3] = *(const uint4*)(ch + 1536);
         s.wsc = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
-#pragma unroll
-        for (int m = 0; m < MR; ++m) s.as[m] = Ascale[(size_t)(m < M ? m : M - 1) * sa_ld + gabs];
     };
-    /* The block's activation rows (M x K bytes) are read into registers first and stored to LDS
-     * after the weight's first groups are issued: loads retire in order, so a staging load issued
-     * behind the weight would wait for it. The barrier fences LDS only, for the same reason.
-     * Every thread issues STG loads (indices clamped; the launcher sizes the block so they cover
-     * M x K). */
-    constexpr int STG = MR > 4 ? 16 : 8;
-    const int total = M * (K / 16), per_row = K / 16;
-    uint4 stg[STG];
-#pragma unroll
-    for (int j = 0; j < STG; ++j) {
-        int i = threadIdx.x + j * blockDim.x;
-        i = i < total ? i : total - 1;
-        const int m = i / per_row, q = i - m * per_row;
-        stg[j] = *(const uint4*)(A + (size_t)m * a_ld + q * 16);
-    }
     Slot r[D];
 #pragma unroll
     for (int d = 0; d < D; ++d) load(r[d], d < ng ? d : ng - 1);
-#pragma unroll
-    for (int j = 0; j < STG; ++j) {
-        int i = threadIdx.x + j * blockDim.x;
-        i = i < total ? i : total - 1;
-        lds4[i] = stg[j];
-    }
-#if defined(__HIP__)
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
 
     float acc[MR];
     int part[MR];
@@ -1019,7 +992,7 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                 const int k0 = kbase + gmap(g) * 128;
 #pragma unroll
                 for (int m = 0; m < MR; ++m) {
-                    const uint8_t* xr = xs + (size_t)(m < M ? m : M - 1) * K + k0 + p * 32;
+                    const uint8_t* xr = A + (size_t)(m < M_loc ? m : M_loc - 1) * a_ld + k0 + p * 32;
 #pragma unroll
                     for (int c2 = 0; c2 < 2; ++c2) {
                         const uint4 a0 = *(const uint4*)(xr + c2 * 64);
@@ -1038,10 +1011,12 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                     }
                 }
                 if (UG == 1 || ((kbase / 128 + gmap(g)) % UG) == UG - 1) {
+                    const int gabs = k0 / SB;
 #pragma unroll
                     for (int m = 0; m < MR; ++m) {
                         const int sum = part[m] + __shfl_xor(part[m], 16, 32);
-                        acc[m] = fmaf((float)sum, r[d].as[m] * r[d].wsc, acc[m]);
+                        const float as = Ascale[(size_t)(m < M_loc ? m : M_loc - 1) * sa_ld + gabs];
+                        acc[m] = fmaf((float)sum, as * r[d].wsc, acc[m]);
                         part[m] = 0;
                     }
                 }
@@ -1068,7 +1043,7 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
     const int n = tile * 16 + c;
 #pragma unroll
     for (int m = 0; m < MR; ++m)
-        if (m < M) C[(size_t)m * c_ld + n] = (__hip_bfloat16)acc[m];
+        if (m < M_loc) C[(size_t)m * c_ld + n] = (__hip_bfloat16)acc[m];
 }
 
 template <int MR, int D, int SB, class CH>
@@ -1093,17 +1068,15 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
                       __hip_bfloat16* C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
                       int SK, hipStream_t stream, bool chain) {
     if (SK < 1 || SK > 16 || (K / SB) % SK) return -1;
-    const int MR = M <= 4 ? M : (M <= 6 ? 6 : 8), stg = MR > 4 ? 16 : 8;
-    /* At least I8V_BLOCK_WAVES waves, and enough that the staging loads cover M x K (at most
-     * eight waves' worth by i8v_takes, so the block stays within 16 waves). */
-    const int need = (M * (K / 16) + WAVE * stg - 1) / (WAVE * stg);
-    const int want = need > I8V_BLOCK_WAVES ? need : I8V_BLOCK_WAVES;
+    const int MR = M <= 4 ? M : (M <= 6 ? 6 : 8);
+    const int want = I8V_BLOCK_WAVES;
     const int tpb = (want + SK - 1) / SK, waves = tpb * SK;
     if (waves > 16) return -1;
     const int nblocks = (N / 16 + tpb - 1) / tpb;
-    const size_t smem = (size_t)M * K + (SK > 1 ? (size_t)waves * 16 * MR * 4 : 0);
+    const int yblocks = (M + 7) / 8;
+    const size_t smem = SK > 1 ? (size_t)waves * 16 * MR * 4 : 0;
     const int rotf = 1;
-#define I8VG(MR_, CH_) hipLaunchKernelGGL((r2d_gemm_i8v_kernel<MR_, I8V_D, SB, CH_>), dim3(nblocks), \
+#define I8VG(MR_, CH_) hipLaunchKernelGGL((r2d_gemm_i8v_kernel<MR_, I8V_D, SB, CH_>), dim3(nblocks, yblocks), \
                                           dim3(waves * 32), smem, stream, A, As, W, Ws, C, M, K, N,   \
                                           a_ld, sa_ld, c_ld, SK, tpb, rotf)
 #define I8VM(CH_) do { switch (MR) { case 1: I8VG(1, CH_); break; case 2: I8VG(2, CH_); break;  \
@@ -1239,7 +1212,7 @@ static int i8_nt_m16(long a, long ascale, long wq, long ws, long c,
         auto C = (__hip_bfloat16*)c;
         hipStream_t st = (hipStream_t)stream;
         if (!chain && M > 16 && (N % 128) == 0 &&
-            ((M > 32 && N >= 8192) || (K >= 4096 && N >= 2560))) {
+            ((M > 32 && N >= 8192) || (M > 64 && K >= 4096 && N >= 2560))) {
             const dim3 grid((unsigned)(N / 128), (unsigned)((M + 63) / 64));
             if (sb == 256)
                 hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<256>), grid, dim3(256), 0, st,

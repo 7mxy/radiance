@@ -135,7 +135,7 @@ void mtp_norm_kernel(const uint16_t* __restrict__ h,
 
 /* Fused sum-of-squares + RMSNorm for hc <= 7 and 16-byte aligned rows: 4 waves (128 threads)
  * per stream c (0..hc-1 for h, hc for e) in a single block per row. */
-template <class CH = R2dUnchained>
+template <class CH = R2dUnchained, bool F16 = false>
 __global__ __launch_bounds__(1024)
 void mtp_ss_norm_kernel(const uint16_t* __restrict__ h,
                         const uint16_t* __restrict__ e,
@@ -200,7 +200,8 @@ void mtp_ss_norm_kernel(const uint16_t* __restrict__ h,
         for (int j = 0; j < 4; ++j) {
             const uint16_t b0 = f32_to_bf16(bf16_to_f32((uint16_t)sw[j]) * sc * wg[2 * j]);
             const uint16_t b1 = f32_to_bf16(bf16_to_f32((uint16_t)(sw[j] >> 16)) * sc * wg[2 * j + 1]);
-            out[j] = (uint32_t)b0 | ((uint32_t)b1 << 16);
+            out[j] = F16 ? r2d_hcf::pk16(bf16_to_f32(b0), bf16_to_f32(b1))
+                         : ((uint32_t)b0 | ((uint32_t)b1 << 16));
         }
         *(uint4*)(dst + i) = make_uint4(out[0], out[1], out[2], out[3]);
     }
@@ -337,7 +338,7 @@ __device__ __forceinline__ void mtf_gemv_kernel_body(const uint16_t* __restrict_
 /* Native v_dot2c_f32_f16 (r2d_hcf::fdot2) decode path for rows * hc <= 8: zero LDS transpose,
  * zero emulated DPP WMMA. Each wave holds two 8-element halves (half 0: k+0..7, half 1: k+8..15)
  * across the 128-K group, reduced via __shfl_xor(16) and summed across the 8 waves in LDS. */
-template <int RMAX, class CH = R2dUnchained>
+template <int RMAX, class CH = R2dUnchained, bool F16 = false, int SPS_FIXED = 0>
 __global__ __launch_bounds__(256)
 void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
                            const uint16_t* __restrict__ nh,
@@ -351,14 +352,15 @@ void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
     const uint16_t* A = mat ? nh : ne;
     const int R = mat ? rh : re;
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15, half = lane >> 4;
-    const int sps = n / 128 / (int)gridDim.y, sub0 = s * sps;
+    const int sps = SPS_FIXED > 0 ? SPS_FIXED : (n / 128 / (int)gridDim.y), sub0 = s * sps;
+    constexpr int SUB_CAP = SPS_FIXED > 0 ? SPS_FIXED : kMtfSubMax;
     const uint8_t* wrow = (mat ? fch : fce) + (long)(ct * 16 + col) * ld;
     const float* wsc = (const float*)(wrow + n);
 
-    uint2 cw[kMtfSubMax];
-    float cs[kMtfSubMax];
+    uint2 cw[SUB_CAP];
+    float cs[SUB_CAP];
 #pragma unroll
-    for (int i = 0; i < kMtfSubMax; ++i)
+    for (int i = 0; i < SUB_CAP; ++i)
         if (i < sps) {
             cw[i] = *(const uint2*)(wrow + (long)(sub0 + i) * 128 + wave * 16 + half * 8);
             cs[i] = wsc[sub0 + i] * 256.0f;
@@ -371,7 +373,7 @@ void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
         for (int r = 0; r < RMAX; ++r) acc[r] = 0.0f;
 
 #pragma unroll
-        for (int i = 0; i < kMtfSubMax; ++i) {
+        for (int i = 0; i < SUB_CAP; ++i) {
             if (i >= sps) break;
             uint32_t bd[4];
             r2d_hcf::e4m3x4(cw[i].x, bd[0], bd[1]);
@@ -385,8 +387,9 @@ void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
                 float t = 0.0f;
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const uint32_t ad = r2d_hcf::pk16(bf16_to_f32((uint16_t)w[e]),
-                                                      bf16_to_f32((uint16_t)(w[e] >> 16)));
+                    const uint32_t ad = F16 ? w[e]
+                        : r2d_hcf::pk16(bf16_to_f32((uint16_t)w[e]),
+                                        bf16_to_f32((uint16_t)(w[e] >> 16)));
                     t = r2d_hcf::fdot2(ad, bd[e], t);
                 }
                 acc[r] = fmaf(cs[i], t, acc[r]);
@@ -1205,7 +1208,7 @@ extern "C" int r2d_rad_mtp_enter(const RadArgs* a, RadStream s) {
                 ((uintptr_t)r2d_p(wh) & 15u) == 0 && ((uintptr_t)r2d_p(we) & 15u) == 0 &&
                 ((uintptr_t)nh & 15u) == 0 && ((uintptr_t)ne & 15u) == 0;
             if (fused_norm) {
-                mtp_ss_norm_kernel<CH><<<dim3((unsigned)rows), (unsigned)((hc + 1) * 128), 0, st>>>(
+                mtp_ss_norm_kernel<CH, true><<<dim3((unsigned)rows), (unsigned)((hc + 1) * 128), 0, st>>>(
                     (const uint16_t*)r2d_p(h), (const uint16_t*)r2d_p(e),
                     (const float*)r2d_p(wh), (const float*)r2d_p(we), nh, ne,
                     n, (int)hc, ngroup == 1 ? 1 : 0, hrow, erow, eps, wadd);
@@ -1221,15 +1224,21 @@ extern "C" int r2d_rad_mtp_enter(const RadArgs* a, RadStream s) {
             const long pslice = (long)std::min<long long>(p.rows * hc, kMtfRows) * n;
             const long ld = r2d_hc8::row_bytes(n, r2d_hc8::kDownGroup);
             const dim3 grid((unsigned)(n / 16), (unsigned)kMtfS, 2u);
+            const int sps = (int)(n / 128 / kMtfS);
+#define MTF_LAUNCH(RMAX, F16, SPSF) \
+            mtf_gemv_fdot2_kernel<RMAX, CH, F16, SPSF><<<grid, 256, 0, st>>>( \
+                ne, nh, (const uint8_t*)r2d_p(fce), (const uint8_t*)r2d_p(fch), \
+                ld, P, pslice, (int)rows, (int)(rows * hc), (int)n)
             if (rows * hc <= 4) {
-                mtf_gemv_fdot2_kernel<4, CH><<<grid, 256, 0, st>>>(
-                    ne, nh, (const uint8_t*)r2d_p(fce), (const uint8_t*)r2d_p(fch),
-                    ld, P, pslice, (int)rows, (int)(rows * hc), (int)n);
+                if (fused_norm && sps == 5) MTF_LAUNCH(4, true, 5);
+                else if (fused_norm)        MTF_LAUNCH(4, true, 0);
+                else                        MTF_LAUNCH(4, false, 0);
             } else {
-                mtf_gemv_fdot2_kernel<8, CH><<<grid, 256, 0, st>>>(
-                    ne, nh, (const uint8_t*)r2d_p(fce), (const uint8_t*)r2d_p(fch),
-                    ld, P, pslice, (int)rows, (int)(rows * hc), (int)n);
+                if (fused_norm && sps == 5) MTF_LAUNCH(8, true, 5);
+                else if (fused_norm)        MTF_LAUNCH(8, true, 0);
+                else                        MTF_LAUNCH(8, false, 0);
             }
+#undef MTF_LAUNCH
             if ((n % 4) == 0 && (xrow % 4) == 0 && ((uintptr_t)r2d_p(x) & 7u) == 0 &&
                 ((uintptr_t)P & 15u) == 0 && (pslice % 4) == 0) {
                 const long tot4 = rows * hc * (n >> 2);

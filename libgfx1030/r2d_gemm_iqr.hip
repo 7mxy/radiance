@@ -114,15 +114,40 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
     for (uint32_t m = 0; m < MT; ++m) fsum[m] = 0.0f;
     uint32_t nflush = 0;
 
+    uint32_t A_c = 0u, Bc = 0u, m3f = 0u;
+    const float R2D_IQR_GADDR* cf_ptr = nullptr;
+    if constexpr (D::MAD) {
+        constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+        const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
+        A_c = (uint32_t)__builtin_amdgcn_readfirstlane(ab[0]);
+        Bc  = (uint32_t)__builtin_amdgcn_readfirstlane(ab[1]);
+        m3f = r2d_mask_3f();
+        if constexpr (ROWF)
+            cf_ptr = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
+    }
+
     typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
-    for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
-        if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
-        uint32_t xv[MT];
-        float as[MT];
+    uint32_t xc[MT], xn[MT];
+    float as_cur[MT], as_nxt[MT];
+    float fs_cur = 0.0f, fs_nxt = 0.0f;
+    if (wave < c.nkb) {
 #pragma unroll
         for (uint32_t m = 0; m < MT; ++m) {
-            xv[m] = *(const uint32_t*)(X + (size_t)m * x_ld + kb * kBlock + 4u * lane);
-            as[m] = XS[(size_t)m * xs_ld + kb];
+            xc[m] = *r2d_gptr<uint32_t>(X + (size_t)m * x_ld + wave * kBlock + 4u * lane);
+            as_cur[m] = r2d_gptr<float>(XS)[(size_t)m * xs_ld + wave];
+        }
+        if constexpr (D::MAD && ROWF) fs_cur = cf_ptr[wave];
+    }
+    for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
+        if (kb + KW < c.nkb) {
+            nxt = D::fetch(c, rt, kb + KW, lane, true);
+            const uint32_t kb_n = (uint32_t)__builtin_amdgcn_readfirstlane(kb + KW);
+#pragma unroll
+            for (uint32_t m = 0; m < MT; ++m) {
+                xn[m] = *r2d_gptr<uint32_t>(X + (size_t)m * x_ld + kb_n * kBlock + 4u * lane);
+                as_nxt[m] = r2d_gptr<float>(XS)[(size_t)m * xs_ld + kb_n];
+            }
+            if constexpr (D::MAD && ROWF) fs_nxt = cf_ptr[kb_n];
         }
         if constexpr (!D::MAD) {
             uint32_t w[16];
@@ -130,60 +155,72 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
             const uint16_t* sp = (const uint16_t*)c.S + ((size_t)rt * c.nkb + kb) * 16u;
 #pragma unroll
             for (uint32_t m = 0; m < MT; ++m) {
-                const float asm_ = as[m];
+                const float asm_ = as_cur[m];
 #pragma unroll
                 for (uint32_t q = 0; q < 16; ++q) {
-                    const int d = __builtin_amdgcn_sdot4((int)w[q], (int)xv[m], 0, false);
+                    const int d = __builtin_amdgcn_sdot4((int)w[q], (int)xc[m], 0, false);
                     acc[q][m] = fmaf((float)d, bscale(sp[q]) * asm_, acc[q][m]);
                 }
             }
-            cur = nxt;
-            continue;
         } else {
-        uint32_t h[16][4];
-        D::hashes(cur, c, h);
+        uint32_t cw[4][D::NW], mw[4][D::NW];
+        D::columns(cur, cw);
+        D::mids(cw, mw);
         if constexpr (!ROWF) {
             /* A bf16 scale a (row, 128) (libr4d's UNS form): each row's sum folded with its own
              * scale, the activation's bias sum taken off in the dot. */
             const uint16_t* sp = (const uint16_t*)c.S + ((size_t)rt * c.nkb + kb) * 16u;
-            float wsq[16];
-#pragma unroll
-            for (uint32_t q = 0; q < 16; ++q) wsq[q] = bscale(sp[q]);
+            uint32_t xs[MT][4];
+            int xsum[MT];
 #pragma unroll
             for (uint32_t m = 0; m < MT; ++m) {
-                uint32_t xs[4];
 #pragma unroll
-                for (uint32_t e = 0; e < 4; ++e) xs[e] = __builtin_amdgcn_perm(0u, xv[m], e * 0x01010101u);
-                const int xsum = r2d_sudot4<true, false>((int)xv[m], 0x7E7E7E7E, 0);
-                const float asm_ = as[m];
-#pragma unroll
-                for (uint32_t q = 0; q < 16; ++q) {
-                    int d = -xsum;
-#pragma unroll
-                    for (uint32_t e = 0; e < 4; ++e)
-                        d = r2d_sdot4_u7((int)h[q][e], (int)xs[e], d);
-                    acc[q][m] = fmaf((float)d, wsq[q] * asm_, acc[q][m]);
-                }
+                for (uint32_t e = 0; e < 4; ++e) xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
+                xsum[m] = r2d_sudot4<true, false>((int)xc[m], 0x7E7E7E7E, 0);
             }
-            cur = nxt;
-            continue;
-        }
-        const float fs = fold_f32<F>(c, 0u, kb);
-#pragma unroll
-        for (uint32_t m = 0; m < MT; ++m) {
-            uint32_t xs[4];
-#pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) xs[e] = __builtin_amdgcn_perm(0u, xv[m], e * 0x01010101u);
-            const float s = fs * as[m];
-            fsum[m] += s;
-            const int b0 = kRbBias - r2d_sudot4<true, false>((int)xv[m], 0x7E7E7E7E, 0);
 #pragma unroll
             for (uint32_t q = 0; q < 16; ++q) {
-                int d = b0;
+                const uint32_t row = 15u - q;
+                const float wsq = bscale(sp[row]);
+                uint32_t h[4];
 #pragma unroll
                 for (uint32_t e = 0; e < 4; ++e)
-                    d = r2d_sdot4_u7((int)h[q][e], (int)xs[e], d);
-                acc[q][m] = fmaf(__int_as_float(d), s, acc[q][m]);
+                    h[e] = r2d_mad_u24_ss(D::state(cw, mw, q, e), A_c, Bc) & m3f;
+#pragma unroll
+                for (uint32_t m = 0; m < MT; ++m) {
+                    int d = r2d_sdot4_3op((int)h[0], (int)xs[m][0], -xsum[m]);
+#pragma unroll
+                    for (uint32_t e = 1; e < 4; ++e)
+                        d = r2d_sdot4_u7((int)h[e], (int)xs[m][e], d);
+                    acc[row][m] = fmaf((float)d, wsq * as_cur[m], acc[row][m]);
+                }
+            }
+        } else {
+        uint32_t xs[MT][4];
+        float s[MT];
+        int b0[MT];
+#pragma unroll
+        for (uint32_t m = 0; m < MT; ++m) {
+#pragma unroll
+            for (uint32_t e = 0; e < 4; ++e) xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
+            s[m] = fs_cur * as_cur[m];
+            fsum[m] += s[m];
+            b0[m] = kRbBias - r2d_sudot4<true, false>((int)xc[m], 0x7E7E7E7E, 0);
+        }
+#pragma unroll
+        for (uint32_t q = 0; q < 16; ++q) {
+            const uint32_t row = 15u - q;
+            uint32_t h[4];
+#pragma unroll
+            for (uint32_t e = 0; e < 4; ++e)
+                h[e] = r2d_mad_u24_ss(D::state(cw, mw, q, e), A_c, Bc) & m3f;
+#pragma unroll
+            for (uint32_t m = 0; m < MT; ++m) {
+                int d = r2d_sdot4_3op((int)h[0], (int)xs[m][0], b0[m]);
+#pragma unroll
+                for (uint32_t e = 1; e < 4; ++e)
+                    d = r2d_sdot4_u7((int)h[e], (int)xs[m][e], d);
+                acc[row][m] = fmaf(__int_as_float(d), s[m], acc[row][m]);
             }
         }
         if (++nflush == kRbFlush) {
@@ -196,7 +233,14 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
             nflush = 0;
         }
         }
+        }
         cur = nxt;
+#pragma unroll
+        for (uint32_t m = 0; m < MT; ++m) {
+            xc[m] = xn[m];
+            as_cur[m] = as_nxt[m];
+        }
+        if constexpr (D::MAD && ROWF) fs_cur = fs_nxt;
     }
     float rv[MT];
 #pragma unroll
@@ -310,7 +354,9 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     uint32_t nflush = 0;
     typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
-        if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+        if constexpr (NT > 1) {
+            if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+        }
         uint32_t w[16];
         D::rows(cur, c, 1.0f, w);
         /* the unit through the wave's LDS tile: row q's four bytes of each lane, then each lane's
@@ -332,10 +378,12 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         for (uint32_t j = 0; j < NT; ++j) {
             if (j * 16u < mg) {
                 int raw[2][4];
+                if constexpr (NT > 1) {
 #pragma unroll
-                for (uint32_t q = 0; q < 4u; ++q) {
-                    raw[0][q] = BIAS ? kRbBias : 0;
-                    raw[1][q] = BIAS ? kRbBias : 0;
+                    for (uint32_t q = 0; q < 4u; ++q) {
+                        raw[0][q] = BIAS ? kRbBias : 0;
+                        raw[1][q] = BIAS ? kRbBias : 0;
+                    }
                 }
 #pragma unroll
                 for (uint32_t ks = 0; ks < 8u; ++ks) {
@@ -345,11 +393,21 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 #pragma unroll
                     for (uint32_t q = 0; q < 4u; ++q) {
                         const uint4 xv = *(const uint4*)(xrow[j][q] + koff);
-                        raw[0][q] = __builtin_amdgcn_sdot4((int)w0.x, (int)xv.x, raw[0][q], false);
+                        if constexpr (NT == 1) {
+                            if (ks == 0u) {
+                                raw[0][q] = r2d_sdot4_3op((int)w0.x, (int)xv.x, BIAS ? kRbBias : 0);
+                                raw[1][q] = r2d_sdot4_3op((int)w1.x, (int)xv.x, BIAS ? kRbBias : 0);
+                            } else {
+                                raw[0][q] = __builtin_amdgcn_sdot4((int)w0.x, (int)xv.x, raw[0][q], false);
+                                raw[1][q] = __builtin_amdgcn_sdot4((int)w1.x, (int)xv.x, raw[1][q], false);
+                            }
+                        } else {
+                            raw[0][q] = __builtin_amdgcn_sdot4((int)w0.x, (int)xv.x, raw[0][q], false);
+                            raw[1][q] = __builtin_amdgcn_sdot4((int)w1.x, (int)xv.x, raw[1][q], false);
+                        }
                         raw[0][q] = __builtin_amdgcn_sdot4((int)w0.y, (int)xv.y, raw[0][q], false);
                         raw[0][q] = __builtin_amdgcn_sdot4((int)w0.z, (int)xv.z, raw[0][q], false);
                         raw[0][q] = __builtin_amdgcn_sdot4((int)w0.w, (int)xv.w, raw[0][q], false);
-                        raw[1][q] = __builtin_amdgcn_sdot4((int)w1.x, (int)xv.x, raw[1][q], false);
                         raw[1][q] = __builtin_amdgcn_sdot4((int)w1.y, (int)xv.y, raw[1][q], false);
                         raw[1][q] = __builtin_amdgcn_sdot4((int)w1.z, (int)xv.z, raw[1][q], false);
                         raw[1][q] = __builtin_amdgcn_sdot4((int)w1.w, (int)xv.w, raw[1][q], false);
@@ -369,6 +427,9 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
                     }
                 }
             }
+        }
+        if constexpr (NT == 1) {
+            if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
         }
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
         __builtin_amdgcn_wave_barrier();
