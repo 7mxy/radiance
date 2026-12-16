@@ -127,8 +127,10 @@ struct Ds41Vision {
                       {from}, {to});
         };
 
-        patch = weight(nm.f("v.patch.weight"), nm.ckpt("vision.patch_embed.proj.weight"), RAD_BF16,
-                       {width, patch_dim}, grp_model());
+        if (map_copy_alt(b, nm.f("v.patch.weight"), "engram.vision_patch_embed_padded",
+                         nm.ckpt("vision.patch_embed.proj.weight")) >= 0)
+            patch = decl_w(b, nm.f("v.patch.weight"), RAD_BF16, {width, patch_dim},
+                           RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_model());
         patch_b = weight(nm.f("v.patch.bias"), nm.ckpt("vision.patch_embed.proj.bias"), RAD_BF16,
                          {width}, grp_model());
         stem = rw(b, gemm(P, width, patch_dim, "none", patch, patch_b), {}, {x});

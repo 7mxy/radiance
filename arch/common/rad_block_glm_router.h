@@ -21,6 +21,8 @@ struct GlmRouter {
          * rows whose mask (RadBatch::vl_mask) is 1 and `correction` on the rest
          * (router_scored_topk_vl). Selection only, weights as on the text rows. */
         int vl = 0;
+        /* Optional [experts] permutation when the MoE block relabels its experts by rate/heat. */
+        const int32_t* row_order = nullptr;
     };
     struct Src {
         const char *weight = nullptr, *correction = nullptr;
@@ -55,6 +57,12 @@ struct GlmRouter {
         correction = decl_w(b, cn, RAD_F32, { c.experts }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp_layer(layer));
         if (!projection || !correction) return RAD_E_INVAL;
+        if (c.row_order) {
+            for (int64_t j = 0; j < c.experts; ++j)
+                if (c.row_order[j] < 0 || c.row_order[j] >= (int32_t)c.experts) return RAD_E_INVAL;
+            RAD_ARCH_TRY(rad_weight_row_order(b, projection, c.row_order, c.experts));
+            RAD_ARCH_TRY(rad_weight_row_order(b, correction, c.row_order, c.experts));
+        }
         op_project = rw(b,
                         RAD_OP(b, "gemm_nt_f32",
                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
@@ -99,6 +107,8 @@ struct GlmRouter {
             correction_vl_w = decl_w(b, vn, RAD_F32, { c.experts }, RAD_ACCESS_PER_TOKEN,
                                      RAD_SHARD_NONE, grp_layer(layer));
             if (!correction_vl_w) return RAD_E_INVAL;
+            if (c.row_order)
+                RAD_ARCH_TRY(rad_weight_row_order(b, correction_vl_w, c.row_order, c.experts));
             op_select_vl =
                 rw(b,
                    RAD_OP(b, "router_scored_topk_vl",
