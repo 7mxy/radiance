@@ -616,6 +616,10 @@ int dev_stream_trim(int device, int keep) {
     return dev()->stream_trim ? dev()->stream_trim(device, keep) : 0;
 }
 
+int dev_hws_queue_cap(int device) {
+    return dev()->hws_queue_cap ? dev()->hws_queue_cap(device) : 0;
+}
+
 std::string dev_page_where(uintptr_t a);
 
 std::string dev_fault_where(const void* p) {

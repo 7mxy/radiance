@@ -284,9 +284,9 @@ void card_telemetry(int card, json& o) {
  * it).
  *
  * `memory.queue-reserve` sets this reserve from the file (Fleet::queue_reserve_), for a fleet whose
- * entries claim whole cards; the tightest value stays 1, since a card with nothing ready opens its
- * next stream's queue on whatever the resident model has left of the card, which is the case this
- * reserve exists to avoid. */
+ * entries claim whole cards; 0 keeps no pre-opened idle reserve queues. Pre-MES HWS cards
+ * (dev_hws_queue_cap) also cap speculative pre-opening at hws_cap - 1 so the reserve never
+ * pushes a card into KFD runlist oversubscription. */
 constexpr int64_t kQueueBytes     = 41 * kMiB;
 constexpr int     kReserveQueues  = 8;
 constexpr int     kMaxQueuesAhead = 24;
@@ -294,6 +294,16 @@ constexpr int     kMaxQueuesAhead = 24;
  * a model leaves on the cards it goes away from; the fleet clamps it to its own reserve. */
 constexpr int     kKeepQueues     = 4;
 static_assert(kMaxQueuesAhead == 24, "config.cpp bounds memory.queue-reserve at 24, this ceiling");
+
+/* How many additional queues reopen_queues should open on a card given its current `open` / `idle`
+ * queue counts, the configured `reserve`, the card's pre-MES `hws_cap` (0 on MES/host), and free
+ * VRAM `room_bytes`. */
+int queues_to_reopen(int open, int idle, int reserve, int hws_cap, int64_t room_bytes) {
+    const int cap = (hws_cap > 1) ? std::min(kMaxQueuesAhead, hws_cap - 1) : kMaxQueuesAhead;
+    int more = std::min(reserve - idle, cap - open);
+    more = (int)std::min<int64_t>(more, room_bytes / kQueueBytes);
+    return std::max(more, 0);
+}
 
 /* `more` queues opened on card `c` beside the `idle` it keeps; how many were. A stream takes a
  * kept queue before it opens one, so the kept ones are held while the new ones are opened. */
@@ -389,6 +399,7 @@ private:
     friend struct FleetMemoryTestAccess;
     friend struct FleetReloadTestAccess;
     friend struct FleetSwapHoldTestAccess;
+    friend struct FleetQueuePolicyTestAccess;
     struct Model;
 
     /* The broker one load hands its engine: the fleet's grant, for that model. */
@@ -760,7 +771,7 @@ Fleet::Fleet(FleetConfig fc)
         }
     }
     if (any) headroom_ = head;
-    if (fc_.queue_reserve > 0) {
+    if (fc_.queue_reserve >= 0) {
         queue_reserve_ = (int)std::min<int64_t>(fc_.queue_reserve, kMaxQueuesAhead);
         queue_keep_ = std::min(kKeepQueues, queue_reserve_);
     }
@@ -1191,8 +1202,7 @@ void Fleet::reopen_queues(const std::vector<int>& cards) {
     for (int c : cards) {
         int open = 0, idle = 0;
         dev_stream_counts(c, &open, &idle);
-        int more = std::min(queue_reserve_ - idle, kMaxQueuesAhead - open);
-        more = (int)std::min<int64_t>(more, room_on(c) / kQueueBytes);
+        const int more = queues_to_reopen(open, idle, queue_reserve_, dev_hws_queue_cap(c), room_on(c));
         if (more <= 0) continue;
         const int n = open_queues(c, more, idle);
         if (n > 0)
