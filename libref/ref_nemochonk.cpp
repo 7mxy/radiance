@@ -141,7 +141,7 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
     if (H < 1 || dk < 1 || dv < 1 || nh < 1 || nh > 8) return RAD_E_SHAPE;
     for (int i = 0; i < 12; ++i) if (!a->t[i].data) return RAD_E_INVAL;
     const int64_t M = q.shape[0];
-    if (q.rank != 2 || q.shape[1] != H * dk ||
+    if (M < 1 || q.rank != 2 || q.shape[1] != H * dk ||
         k.rank != 2 || k.shape[0] != M || k.shape[1] != H * nh * dk ||
         v.rank != 2 || v.shape[0] != M || v.shape[1] != H * nh * dv ||
         adec.rank != 2 || adec.shape[0] != M || adec.shape[1] != H ||
