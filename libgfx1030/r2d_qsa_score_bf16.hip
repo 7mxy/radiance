@@ -63,7 +63,7 @@ constexpr int kQT      = 4;               // query rows a workgroup, and the gri
 // max_ctx and would mostly score padding. nc is an upper bound for every query in the chunk;
 // qsa_select applies the exact per-query bound from `pos`.
 template <int VPL, int HEADS>
-__global__ __launch_bounds__(kThreads) void qsa_score_kernel(
+__device__ __forceinline__ void qsa_score_kernel_body(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
@@ -213,6 +213,17 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
         /* The next part resets sh_seq, so all reads of it must be done. */
         __syncthreads();
     }
+}
+
+template <int VPL, int HEADS, class CH = R2dUnchained>
+__global__ __launch_bounds__(kThreads) void qsa_score_kernel(
+    const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
+    const int32_t* __restrict__ nc, float* __restrict__ out,
+    int n, int heads, int nb, int nseq, int q_ld, int bk_ld, int bt_ld, int out_ld) {
+    if (CH::on) r2d_chain_wait();
+    qsa_score_kernel_body<VPL, HEADS>(q, bk, bt, cu, nc, out, n, heads, nb, nseq, q_ld, bk_ld, bt_ld, out_ld);
+    if (CH::on) r2d_chain_done();
 }
 
 /* ================================================================== the matrix form
@@ -672,7 +683,7 @@ static int r2d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
      * and the block key a runtime-indexed array in scratch. The instantiations cover every n and
      * head count the checks admit (n % 32 == 0, n <= 256, heads <= 8). */
 #define RAD_QSA_GO(V, H)                                                                       \
-    emit_rc = R2D_EMIT(stream, (qsa_score_kernel<V, H>), dim3(nbg, nmg), dim3(kThreads), 0,      \
+    emit_rc = R2D_EMIT(stream, ((V == 4 && H == 4 && r2d_chain_flag()) ? qsa_score_kernel<V, H, r4dchain> : qsa_score_kernel<V, H, R2dUnchained>), dim3(nbg, nmg), dim3(kThreads), 0, \
                        (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk, (const int32_t*)bt, \
                        (const int32_t*)cu, (const int32_t*)nc,                                  \
                        (float*)out, n, heads, nb, nseq, q_ld, bk_ld, bt_ld, out_ld)
