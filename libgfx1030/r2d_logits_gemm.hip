@@ -10,6 +10,7 @@
 // -- both forms read the tail either way, so one kernel serves both rows.
 #include "r2d.h"
 #include "r2d_args.h"
+#include "r2d_chain.h"
 #include "r2d_common.h"
 #include "r2d_fp8_lm.h"
 #include "r2d_fp8_wmma.h"
@@ -96,11 +97,11 @@ template <uint32_t TB>
 __device__ __forceinline__ long lm_codes_bytes(long K) { return TB ? K / 8 * (long)TB : K; }
 
 template <bool I8, int MT, uint32_t TB = 0>
-__global__ void __launch_bounds__(128) logits_kernel(const uint16_t* __restrict__ x,
-                                                     const uint8_t* __restrict__ w,
-                                                     float* __restrict__ y,
-                                                     int M, int N, long K, long stride,
-                                                     long a_ld, long c_ld) {
+__device__ __forceinline__ void logits_kernel_body(const uint16_t* __restrict__ x,
+                                                   const uint8_t* __restrict__ w,
+                                                   float* __restrict__ y,
+                                                   int M, int N, long K, long stride,
+                                                   long a_ld, long c_ld) {
     const int lane = (int)threadIdx.x & 31;
     const int n = ((int)blockIdx.x * 4 + ((int)threadIdx.x >> 5));
     if (n >= N) return;
@@ -111,6 +112,7 @@ __global__ void __launch_bounds__(128) logits_kernel(const uint16_t* __restrict_
     const uint8_t* wr = w + (long)n * stride;
     const uint16_t* sr = (const uint16_t*)(wr + lm_codes_bytes<TB>(K));
     const long nchunks = K >> 4;
+    const bool x_vec = (a_ld % 8 == 0) && (((uintptr_t)x & 15) == 0);
     float acc[MT];
 #pragma unroll
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
@@ -119,6 +121,44 @@ __global__ void __launch_bounds__(128) logits_kernel(const uint16_t* __restrict_
         const float wsc = bf16_to_f32(sr[k0 >> 7]);
         const uint4 wb = lm_codes16<TB>(wr, (uint32_t)k0, tv);
         const uint32_t qw[4] = { wb.x, wb.y, wb.z, wb.w };
+        if constexpr (I8 && TB == 0) {
+            if (x_vec) {
+                uint32_t wh[8];
+#pragma unroll
+                for (int d = 0; d < 4; ++d) {
+                    const uint32_t v = qw[d];
+                    const float f0 = (float)(int8_t)(v);
+                    const float f1 = (float)(int8_t)(v >> 8);
+                    const float f2 = (float)(int8_t)(v >> 16);
+                    const float f3 = (float)(int8_t)(v >> 24);
+                    wh[2 * d + 0] = __builtin_bit_cast(uint32_t,
+                        ( __attribute__((ext_vector_type(2))) _Float16 )__builtin_amdgcn_cvt_pkrtz(f0, f1));
+                    wh[2 * d + 1] = __builtin_bit_cast(uint32_t,
+                        ( __attribute__((ext_vector_type(2))) _Float16 )__builtin_amdgcn_cvt_pkrtz(f2, f3));
+                }
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (m >= mt) break;
+                    const uint16_t* xr = x + (long)(m0 + m) * a_ld + k0;
+                    const uint4 xv0 = *(const uint4*)xr;
+                    const uint4 xv1 = *(const uint4*)(xr + 8);
+                    const uint32_t xw[8] = { xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w };
+                    float part = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const uint32_t xh = __builtin_bit_cast(uint32_t,
+                            (__attribute__((ext_vector_type(2))) _Float16)__builtin_amdgcn_cvt_pkrtz(
+                                __uint_as_float(xw[e] << 16), __uint_as_float(xw[e] & 0xffff0000u)));
+                        part = __builtin_amdgcn_fdot2(
+                            __builtin_bit_cast(__attribute__((ext_vector_type(2))) _Float16, xh),
+                            __builtin_bit_cast(__attribute__((ext_vector_type(2))) _Float16, wh[e]),
+                            part, false);
+                    }
+                    acc[m] = fmaf(wsc, part, acc[m]);
+                }
+                continue;
+            }
+        }
         float wv[16];
 #pragma unroll
         for (int d = 0; d < 4; ++d) {
@@ -133,7 +173,6 @@ __global__ void __launch_bounds__(128) logits_kernel(const uint16_t* __restrict_
                 wv[4 * d + 2] = whi.x; wv[4 * d + 3] = whi.y;
             }
         }
-        const bool x_vec = (a_ld % 8 == 0) && (((uintptr_t)x & 15) == 0);
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             if (m >= mt) break;
@@ -163,6 +202,17 @@ __global__ void __launch_bounds__(128) logits_kernel(const uint16_t* __restrict_
         for (int mask = 16; mask; mask >>= 1) v += __shfl_xor(v, mask);
         if (lane == 0) y[(long)(m0 + m) * c_ld + n] = v;
     }
+}
+
+template <bool I8, int MT, uint32_t TB = 0, class CH = R2dUnchained>
+__global__ void __launch_bounds__(128) logits_kernel(const uint16_t* __restrict__ x,
+                                                     const uint8_t* __restrict__ w,
+                                                     float* __restrict__ y,
+                                                     int M, int N, long K, long stride,
+                                                     long a_ld, long c_ld) {
+    if (CH::on) r2d_chain_wait();
+    logits_kernel_body<I8, MT, TB>(x, w, y, M, N, K, stride, a_ld, c_ld);
+    if (CH::on) r2d_chain_done();
 }
 
 
@@ -429,12 +479,21 @@ __global__ void __launch_bounds__(32 * R2D_LG_W * MH) logits_wmma_kernel(const u
  * the six-tile wave is compute-bound and 64-row passes are cheaper). */
 template <bool I8, uint32_t TB = 0>
 void logits_launch(const uint16_t* xp, const uint8_t* wp, float* yp, int M, int N, long K,
-                   long stride, long a_ld, long c_ld, hipStream_t st) {
+                   long stride, long a_ld, long c_ld, hipStream_t st, bool chain = false) {
     constexpr int MIN_M = 9;
     if (M < MIN_M || (a_ld % 8) || (stride % 16) || ((uintptr_t)xp & 15) || ((uintptr_t)wp & 15)) {
-        if (M <= 32) {
+        if (M == 1) {
+            const dim3 grid((unsigned)((N + 3) / 4), 1);
+            if (chain) logits_kernel<I8, 1, TB, r4dchain><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+            else       logits_kernel<I8, 1, TB><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+        } else if (M <= 4) {
+            const dim3 grid((unsigned)((N + 3) / 4), 1);
+            if (chain) logits_kernel<I8, 4, TB, r4dchain><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+            else       logits_kernel<I8, 4, TB><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+        } else if (M <= 32) {
             const dim3 grid((unsigned)((N + 3) / 4), (unsigned)((M + 7) / 8));
-            logits_kernel<I8, 8, TB><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+            if (chain && M <= 8) logits_kernel<I8, 8, TB, r4dchain><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+            else                 logits_kernel<I8, 8, TB><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
         } else {
             const dim3 grid((unsigned)((N + 3) / 4), (unsigned)((M + 31) / 32));
             logits_kernel<I8, 32, TB><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
@@ -492,7 +551,8 @@ int logits_run(const RadArgs* a, RadStream stream, uint32_t wdtype) {
     const uint16_t* xp = (const uint16_t*)r2d_p(X);
     const uint8_t* wp = (const uint8_t*)r2d_p(W);
     float* yp = (float*)r2d_p(Y);
-    logits_launch<I8>(xp, wp, yp, (int)M, (int)N, K, stride, x_ld, y_ld, (hipStream_t)stream);
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0;
+    logits_launch<I8>(xp, wp, yp, (int)M, (int)N, K, stride, x_ld, y_ld, (hipStream_t)stream, chain);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
