@@ -315,7 +315,7 @@ inline int64_t ar_wide_write_rows(const Geom& g) {
  * four (ar_wide_write_rows), none otherwise. */
 inline int64_t ar_exact_write_rows(const Geom& g) {
     if (g.world == 2) return g.max_tok;
-    if (g.world == 4) return ar_wide_write_rows(g);
+    if (g.world == 4 || g.world == 6) return ar_wide_write_rows(g);
     return 0;
 }
 
@@ -330,10 +330,11 @@ inline int64_t ar_exact_write_rows(const Geom& g) {
  * ar_wire_is_exact stays false off two ranks: the embedding's collective uses it to ask whether
  * layer 0's fused norm absorbs the reduction, and at four ranks none does. */
 inline bool ar_wide_write_exact(const Geom& g, int64_t T) {
-    if (g.world != 4 || T < 1 || T > ar_wide_write_rows(g)) return false;
+    if ((g.world != 4 && g.world != 6) || T < 1 || T > ar_wide_write_rows(g)) return false;
     const int64_t numel = T * g.n_embd;
     if (numel <= 0) return false;
     if (g.wire_exact) return true;
+    if (g.world == 6) return false;   /* TP6 exposes exact collectives only. */
     if (numel % kArWideWireTile) return true;
     return numel * 2 < g.wire_min_bytes;   /* bf16 on the wire */
 }
@@ -2330,6 +2331,23 @@ inline rad_op decl_gated_fold_iqr(RadBuilder* b, int64_t rows, int64_t N, int64_
     if (rows <= 0 || N % 256 || K % 256) return 0;
     const int64_t hi = rows < 16 ? rows : 16;
     const rad_op op = rw(b, RAD_OP(b, "gemm_nt_q_gated",
+                             RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                        RAD_INT("group", RAD_SCALE_GROUP),
+                                        RAD_STR("dtype", "i8a8h"),
+                                        RAD_STR("act", "silu")),
+                             RAD_WEIGHTS(w, ws)),
+                         reads, writes);
+    if (op) *gated_rows = hi;
+    return op;
+}
+
+/* Same fold over a plain rotated int8 [2n, K] gate_up weight (i8a8h, group 128), up to 64 rows. */
+inline rad_op decl_gated_fold_i8(RadBuilder* b, int64_t rows, int64_t N, int64_t K, rad_weight w,
+                                 rad_weight ws, std::initializer_list<rad_buf> reads,
+                                 std::initializer_list<rad_buf> writes, int64_t* gated_rows) {
+    if (rows <= 0 || N % 256 || K % RAD_SCALE_GROUP) return 0;
+    const int64_t hi = rows < 64 ? rows : 64;
+    const rad_op op = rw(b, RAD_OP_OPT(b, "gemm_nt_q_gated",
                              RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
                                         RAD_INT("group", RAD_SCALE_GROUP),
                                         RAD_STR("dtype", "i8a8h"),
