@@ -165,9 +165,10 @@ struct FleetConfig {
     bool keep_sweep_buffers_enabled() const {
         return keep_sweep_buffers.value_or(models.size() > 1);
     }
-    /* memory.queue-reserve: the hardware queues each card keeps ready for its next stream. 0 is
-     * the default (fleet.cpp kReserveQueues). Each one costs about 41 MiB of its card. */
-    int64_t     queue_reserve = 0;
+    /* memory.queue-reserve: the hardware queues each card keeps ready for its next stream. -1 is
+     * the default (fleet.cpp kReserveQueues); 0 keeps no pre-opened idle reserve queues. Each
+     * one costs about 41 MiB of its card. */
+    int64_t     queue_reserve = -1;
     /* memory.card-headroom-mib: a card's own reserve, in MiB by card ordinal, in place of the
      * gpu-headroom-mib every other card keeps (the card that drives a desktop). */
     std::map<int, int64_t> card_headroom_mib;

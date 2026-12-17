@@ -944,6 +944,51 @@ struct FleetSwapHoldTestAccess {
     }
 };
 
+struct FleetQueuePolicyTestAccess {
+    static void queue_reserve_zero_and_hws_cap() {
+        const std::string path = radtest::tmp_path("fleet-queue-reserve-zero.yaml");
+        const std::string zero_yaml = "memory:\n  queue-reserve: 0\nmodels:\n  a:\n    model: /m/a.rad\n";
+        std::ofstream(path) << zero_yaml;
+        FleetConfig fc0;
+        REQUIRE_EQ(parse(zero_yaml, path, &fc0), RAD_OK);
+        Fleet fleet0(fc0);
+        CHECK_EQ(fleet0.queue_reserve_, 0);
+        CHECK_EQ(fleet0.queue_keep_, 0);
+        FleetConfig nf;
+        CHECK(!fleet0.check("memory:\n  queue-reserve: 1\nmodels:\n  a:\n    model: /m/a.rad\n", path, &nf).empty());
+
+        const std::string unset_yaml = "models:\n  a:\n    model: /m/a.rad\n";
+        FleetConfig fcu;
+        REQUIRE_EQ(parse(unset_yaml, path, &fcu), RAD_OK);
+        Fleet fleet_unset(fcu);
+        CHECK_EQ(fleet_unset.queue_reserve_, kReserveQueues);
+        CHECK(!fleet_unset.check(zero_yaml, path, &nf).empty());
+
+        const int64_t plenty = 16ll * kQueueBytes;
+        /* gfx1030 (hws_cap = 8): never speculatively pre-open to 8. */
+        CHECK_EQ(queues_to_reopen(0, 0, 8, 8, plenty), 7);
+        CHECK_EQ(queues_to_reopen(6, 0, 1, 8, plenty), 1);
+        CHECK_EQ(queues_to_reopen(7, 0, 1, 8, plenty), 0);
+        CHECK_EQ(queues_to_reopen(0, 0, 0, 8, plenty), 0);
+        /* gfx1030 with amdgpu.num_kcq=2 (hws_cap = 14): caps at 13. */
+        CHECK_EQ(queues_to_reopen(6, 0, 8, 14, plenty), 7);
+        /* MES / host (hws_cap = 0): uncapped up to kMaxQueuesAhead. */
+        CHECK_EQ(queues_to_reopen(0, 0, 8, 0, plenty), 8);
+        CHECK_EQ(queues_to_reopen(0, 0, 24, 0, 32ll * kQueueBytes), 24);
+        /* Room-limited. */
+        CHECK_EQ(queues_to_reopen(0, 0, 8, 0, kQueueBytes), 1);
+
+        /* High-priority fallback on pre-MES HWS cards. */
+        CHECK(!dev_downgrade_high_priority(3, 8, nullptr));
+        CHECK(!dev_downgrade_high_priority(6, 8, nullptr));
+        CHECK(dev_downgrade_high_priority(7, 8, nullptr));
+        CHECK(dev_downgrade_high_priority(8, 8, nullptr));
+        CHECK(!dev_downgrade_high_priority(7, 0, nullptr));
+        CHECK(dev_downgrade_high_priority(0, 0, "0"));
+        CHECK(!dev_downgrade_high_priority(7, 8, "1"));
+    }
+};
+
 }  // namespace
 }  // namespace rad::fleet
 
@@ -1006,6 +1051,9 @@ TEST(grant_caps_oversized_kv_one_and_ignores_parked_models) {
 }
 TEST(grant_does_not_retry_when_hard_floor_exceeds_card) {
     rad::fleet::FleetSwapHoldTestAccess::grant_does_not_retry_when_hard_floor_exceeds_card();
+}
+TEST(queue_reserve_zero_and_hws_cap_policy) {
+    rad::fleet::FleetQueuePolicyTestAccess::queue_reserve_zero_and_hws_cap();
 }
 
 TEST(asymmetric_reservation_and_park_accounting) {

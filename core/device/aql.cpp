@@ -248,6 +248,7 @@ struct Dev {
     bool        has_vram = false;
     uint32_t    kfd_id = 0;             /* the driver's gpu_id: its sysfs and ioctls name it so */
     uint32_t    n_cu = 0;               /* compute unit count (HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT) */
+    int         hws_queue_cap = 0;      /* pre-MES KFD num_cp_queues (gfx10*), 0 otherwise */
     bool        host_kargs = false;     /* no large BAR: the argument ring lives in host memory */
     /* The card's host data path flush register (HSA_AMD_AGENT_INFO_HDP_FLUSH), where the host
      * writes arguments into VRAM; see host_writes_out. */
@@ -351,6 +352,23 @@ int vram_host_writable(uint32_t gpu_id) {
     return banks == 0 ? -1 : priv ? 0 : 1;
 }
 
+/* CP compute queue count exposed by KFD topology for `gpu_id`, or 0 if unavailable. */
+int cp_queues_count(uint32_t gpu_id) {
+    const int n = gpu_id ? topo_node(gpu_id) : -1;
+    if (n < 0) return 0;
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/topology/nodes/%d/properties", n);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return 0;
+    char key[128];
+    unsigned long long v = 0;
+    int count = 0;
+    while (std::fscanf(f, "%127s %llu", key, &v) == 2)
+        if (!std::strcmp(key, "num_cp_queues")) { count = (int)v; break; }
+    std::fclose(f);
+    return count;
+}
+
 hsa_status_t collect_gpu(hsa_agent_t a, void* data) {
     hsa_device_type_t t;
     if (hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t) != HSA_STATUS_SUCCESS) return HSA_STATUS_SUCCESS;
@@ -443,6 +461,8 @@ bool init_devices() {
                 g.dev[(size_t)i].isas = agent_isas(a);
                 hsa_agent_get_info(a, (hsa_agent_info_t)HSA_AMD_AGENT_INFO_DRIVER_UID,
                                    &g.dev[(size_t)i].kfd_id);
+                if (g.dev[(size_t)i].isa.rfind("gfx10", 0) == 0)
+                    g.dev[(size_t)i].hws_queue_cap = cp_queues_count(g.dev[(size_t)i].kfd_id);
                 hsa_agent_get_info(a, (hsa_agent_info_t)HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT,
                                    &g.dev[(size_t)i].n_cu);
                 hsa_amd_agent_iterate_memory_pools(a, find_vram, &g.dev[(size_t)i]);
@@ -2148,13 +2168,34 @@ int a_stream_create(RadStream* out, int high_priority) {
         return RAD_E_DEVICE;
     }
     const Dev& d = G().dev[(size_t)ord];
+    const char* hp_env = std::getenv("RADIANCE_AQL_HIGH_PRIORITY");
+    if (high_priority && hp_env && hp_env[0] == '0') high_priority = 0;
     if (ord < kMaxDevices) {
         Stream* r = nullptr;
+        int downgraded_open = 0;
         {
             std::lock_guard<std::mutex> lk(g_spare_mu);
             auto& v = g_spare[ord][high_priority ? 1 : 0];
-            if (!v.empty()) { r = v.front(); v.erase(v.begin()); }
+            if (!v.empty()) {
+                r = v.front();
+                v.erase(v.begin());
+            } else if (high_priority) {
+                int n_open = 0;
+                {
+                    std::lock_guard<std::mutex> ls(G().streams_mu);
+                    for (const Stream* other : G().streams) n_open += other->ord == ord;
+                }
+                if (rad::dev_downgrade_high_priority(n_open, d.hws_queue_cap, hp_env)) {
+                    high_priority = 0;
+                    downgraded_open = n_open;
+                    auto& vn = g_spare[ord][0];
+                    if (!vn.empty()) { r = vn.front(); vn.erase(vn.begin()); }
+                }
+            }
         }
+        if (downgraded_open > 0)
+            RAD_INFO("device: card %d has %d/%d CP queues open; using normal priority for new stream "
+                     "to avoid HWS oversubscription", ord, downgraded_open, d.hws_queue_cap);
         if (r) {
             while (r->drain_refs.load(std::memory_order_acquire) > 0)
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -2411,6 +2452,10 @@ int a_stream_trim(int ord, int keep) {
      * idle KFD SDMA queues so the kernel driver can runtime-suspend the GPU. */
     if (keep <= 0 && !any_live && left == 0) dma_trim(ord);
     return (int)go.size();
+}
+
+int a_hws_queue_cap(int ord) {
+    return (ord >= 0 && ord < (int)G().dev.size()) ? G().dev[(size_t)ord].hws_queue_cap : 0;
 }
 
 int a_stream_sync(RadStream rs) {
@@ -5993,6 +6038,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.vmem_trim = a_vmem_trim;
         g_aql.stream_counts = a_stream_counts;
         g_aql.stream_trim = a_stream_trim;
+        g_aql.hws_queue_cap = a_hws_queue_cap;
         g_aql.alloc = a_alloc;
         g_aql.map_file = a_map_file;
         g_aql.free = a_free;

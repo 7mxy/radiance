@@ -440,7 +440,7 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
         /* The upper bound is the device's own ceiling on queues a card holds ahead of its streams
          * (fleet.cpp kMaxQueuesAhead); a card holds no more whatever this says. */
         if (k == "queue-reserve") {
-            if (int s = integer(it, 1, 24, &out->queue_reserve); s < 0) return s;
+            if (int s = integer(it, 0, 24, &out->queue_reserve); s < 0) return s;
             continue;
         }
         if (k == "keep-sweep-buffers") {
@@ -1238,7 +1238,7 @@ void print_reference(FILE* to) {
         "                                       free while models swap can leave the host unable to\n"
         "                                       respond\n"
         "  queue-reserve: N                     hardware queues each card keeps ready for its next\n"
-        "                                       stream, 1 to 24 (8). Each costs about 41 MiB of the\n"
+        "                                       stream, 0 to 24 (8). Each costs about 41 MiB of the\n"
         "                                       card; lower it to give a model claiming a whole card\n"
         "                                       the room, and do not lower it on a fleet that parks\n"
         "  disk-tier: DIR                       the prefix-cache disk tier and park files\n"

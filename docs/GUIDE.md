@@ -111,7 +111,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `host-mib` / `host-headroom-mib` | auto / `4096` | Pinned host RAM cap or reserve left for OS |
 | `host-floor-mib` | `8192` | Host RAM a fleet of more than one model keeps free beside what it pins (`2048` or more; lowering it risks a host that stops responding while models swap) |
 | `disk-tier` | none | Directory for prefix-cache disk tier and parked models |
-| `queue-reserve` | `8` | Hardware queues reserved per card (`1..24`, ~41 MiB each) |
+| `queue-reserve` | `8` | Hardware queues reserved per card (`0..24`, ~41 MiB each; `0` disables idle queue pre-opening) |
 | `pinned-numa-node` | nearest card | NUMA node preference for pinned host pools |
 
 #### `scheduler:` (fleet & concurrency)

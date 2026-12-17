@@ -476,6 +476,9 @@ struct DeviceBackend {
     /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
      * table by position leaves it null. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
+    /* ---- HWS CP compute queue ceiling for pre-MES cards (e.g. RDNA2 gfx10* num_cp_queues);
+     * 0 on MES/host/unknown backends where HWS runlist oversubscription does not apply. */
+    int     (*hws_queue_cap)(int device);
 };
 
 
@@ -814,6 +817,16 @@ void    dev_stream_counts(int device, int* open, int* idle);
  * caller sees to it that nothing is launched on the card during the call: destroying a queue
  * beside a busy one can reset the card. */
 int     dev_stream_trim(int device, int keep);
+/* Pre-MES HWS CP compute queue cap (`num_cp_queues` on gfx10*), or 0 when not applicable. */
+int     dev_hws_queue_cap(int device);
+/* Whether a high-priority stream request should fall back to normal priority on an HWS card
+ * with ceiling `hws_queue_cap` (0 when not applicable). `hp_env` is RADIANCE_AQL_HIGH_PRIORITY:
+ * "0" forces normal priority, "1" forces high priority. */
+inline bool dev_downgrade_high_priority(int open_queues, int hws_queue_cap, const char* hp_env) {
+    if (hp_env && hp_env[0] == '0') return true;
+    if (hp_env && hp_env[0] == '1') return false;
+    return hws_queue_cap > 0 && open_queues + 1 >= hws_queue_cap;
+}
 /* The device this thread last selected with rad_dev_set. */
 int     dev_current();
 /* The container at `path`, by an id for dev_page_source (the same path gives the same id). */

@@ -111,7 +111,7 @@ TEST(server_and_memory_keys_reach_every_model) {
     CHECK_EQ(fc.host_mib, 4096);
     CHECK_EQ(fc.disk_tier, "/var/cache/r");
     CHECK(fc.card_headroom_mib.empty());
-    CHECK_EQ(fc.queue_reserve, 0);   /* unset: fleet.cpp's own default stands */
+    CHECK_EQ(fc.queue_reserve, -1);   /* unset: fleet.cpp's own default stands */
 }
 
 /* server.DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: reaches every model's Config, and is refused beside
@@ -132,9 +132,11 @@ TEST(keyless_remote_access_key) {
  * ahead of its streams, so 24 is the last accepted number and 25 is refused by name. */
 TEST(queue_reserve_key) {
     fleet::FleetConfig fc;
+    CHECK_EQ(yload("memory:\n  queue-reserve: 0\nmodels:\n  a:\n    model: /m/a.rad\n", &fc), RAD_OK);
+    CHECK_EQ(fc.queue_reserve, 0);
     CHECK_EQ(yload("memory:\n  queue-reserve: 2\nmodels:\n  a:\n    model: /m/a.rad\n", &fc), RAD_OK);
     CHECK_EQ(fc.queue_reserve, 2);
-    CHECK(refused("memory:\n  queue-reserve: 0\nmodels:\n  a:\n    model: /m/a.rad\n"));
+    CHECK(refused("memory:\n  queue-reserve: -1\nmodels:\n  a:\n    model: /m/a.rad\n"));
     CHECK(refused("memory:\n  queue-reserve: 25\nmodels:\n  a:\n    model: /m/a.rad\n"));
     CHECK(refused("memory:\n  queue-reserve: eight\nmodels:\n  a:\n    model: /m/a.rad\n"));
 }
