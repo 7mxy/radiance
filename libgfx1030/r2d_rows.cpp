@@ -7330,6 +7330,7 @@ extern "C" int rad_kernel_chain(int i) {
         if (std::strcmp(k->name, p) == 0) return 2;
     static const char* const kChainedHostTwins[] = {
         "ar_mhc_post_3rank_host", "ar_hc_write_host", "ar_gather_hc_write_host",
+        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host",
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
