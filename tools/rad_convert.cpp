@@ -390,6 +390,7 @@ int main(int argc, char** argv) {
     double      lora_strength = 1.0;
     std::string lora_map;
     bool        in_place = false, reuse_only = false;
+    bool        language_model_only = false;
     int         kv_dtype = RAD_DT_INVALID;
     std::vector<std::pair<std::string, std::string>> set_kv;
     std::vector<int> gpus;           /* --gpus: the cards the quantisers may run on */
@@ -445,6 +446,7 @@ int main(int argc, char** argv) {
             }
             vision_base = path;
         }
+        else if (a == "--language-model-only") language_model_only = true;
         else if (a == "--plan-only") plan_only = true;
         else if (a == "--resume")    resume_mode = 1;
         else if (a == "--no-resume") resume_mode = -1;
@@ -966,12 +968,13 @@ int main(int argc, char** argv) {
      * per-width tables with `vision_config.image_size` above them (Unlimited-OCR's DeepEncoder,
      * whose widths each carry their own patch_size). Either means its weights are here to map,
      * and the plugin declares the encoder only when `max_enc_patches` leaves it a whole view. */
-    if (rad_meta_geti(&meta.m, "vision_config.patch_size", 0) > 0 ||
-        rad_meta_geti(&meta.m, "vision_config.image_size", 0) > 0) {
+    if (!language_model_only &&
+        (rad_meta_geti(&meta.m, "vision_config.patch_size", 0) > 0 ||
+         rad_meta_geti(&meta.m, "vision_config.image_size", 0) > 0)) {
         ctx.max_enc_patches = 16384;
         if (probe.enc_merge > 1) ctx.max_enc_patches -= ctx.max_enc_patches % probe.enc_merge;
     }
-    ctx.max_audio_frames = probe.audio_frames > 0 ? probe.audio_frames : 0;
+    ctx.max_audio_frames = (!language_model_only && probe.audio_frames > 0) ? probe.audio_frames : 0;
 
     /* Each weight's planned encoding, answered to declare via rad_weight_encoding: the recipe's
      * when a rule matches, else the checkpoint's own when trivial. Answers are memoised, except

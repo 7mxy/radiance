@@ -232,14 +232,75 @@ static int meta_merge_preprocessor_configs(const std::string& dir, MetaOwn* out)
     return RAD_OK;
 }
 
+static int meta_from_params_json(const std::string& path, MetaOwn* out) {
+    Json j;
+    std::string why;
+    const int rc = read_checkpoint_json(path, &j, &why);
+    if (rc != RAD_OK) {
+        if (rc != RAD_E_NOTFOUND) RAD_ERR("%s: %s", path.c_str(), why.c_str());
+        return rc;
+    }
+    if (!j.is_object()) {
+        RAD_ERR("%s: not a JSON object", path.c_str());
+        return RAD_E_FORMAT;
+    }
+
+    flatten_json(j, "", out);
+
+    auto gs = [&](const char* k) -> const char* { return out->get(k); };
+    auto gi = [&](const char* k, int64_t dflt) -> int64_t {
+        const char* v = gs(k);
+        return v ? strtoll(v, nullptr, 10) : dflt;
+    };
+    auto gf = [&](const char* k, double dflt) -> double {
+        const char* v = gs(k);
+        return v ? strtod(v, nullptr) : dflt;
+    };
+
+    /* Mistral 5 / NemoChonk native checkpoints ship params.json with hybrid_layer_pattern,
+     * gdp (Gated DeltaProduct) and residual.wide_residual instead of HF config.json. */
+    if (gs("gdp.num_householder") ||
+        (gs("hybrid_layer_pattern") && gs("residual.wide_residual.num_residuals"))) {
+        out->arch = "nemochonk";
+    } else if (const char* mt = gs("model_type")) {
+        out->arch.clear();
+        for (const char* p = mt; *p; ++p) if (*p != '_') out->arch += *p;
+    }
+
+    RadModelMeta& m = out->m;
+    m.n_layers        = gi("n_layers", 0);
+    m.n_embd          = gi("dim", 0);
+    m.n_head          = gi("n_heads", 0);
+    m.n_head_kv       = gi("n_kv_heads", m.n_head);
+    const int64_t inferred_head_dim = m.n_head ? m.n_embd / m.n_head : 0;
+    m.head_dim        = gi("head_dim", inferred_head_dim);
+    m.n_ff            = gi("hidden_dim", 0);
+    m.n_vocab         = gi("vocab_size", 0);
+    m.n_ctx_train     = gi("max_position_embeddings", 0);
+    m.n_expert        = gi("moe.num_experts", 0);
+    m.n_expert_used   = gi("moe.num_experts_per_tok", 0);
+    m.n_expert_shared = gi("moe.num_shared_experts", 0);
+    m.rms_eps         = (float)gf("norm_eps", 1e-5);
+    m.rope_theta      = (float)gf("rope_theta", 10000.0);
+    m.rope_scale      = 1.0f;
+
+    out->quant = quant_descriptor(*out);
+    out->finish();
+    return RAD_OK;
+}
+
 int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     const std::string path = dir + "/config.json";
     Json j;
     std::string why;
     const int rc = read_checkpoint_json(path, &j, &why);
     if (rc == RAD_E_NOTFOUND) {
-        RAD_ERR("%s: no config.json. A safetensors checkpoint carries its architecture and its "
-                "dimensions there; without it nothing can be sized.", dir.c_str());
+        const std::string ppath = dir + "/params.json";
+        const int prc = meta_from_params_json(ppath, out);
+        if (prc != RAD_E_NOTFOUND) return prc;
+        RAD_ERR("%s: no config.json or params.json. A safetensors checkpoint carries its "
+                "architecture and its dimensions there; without it nothing can be sized.",
+                dir.c_str());
         return RAD_E_NOTFOUND;
     }
     if (rc != RAD_OK) {
@@ -2234,8 +2295,17 @@ int Checkpoint::open_safetensors(const std::string& path) {
             if (realplksr_names(names)) return open_realplksr(false);
         }
     } else {
-        RAD_TRY(shard_list(dir_, is_index ? path : dir_ + "/model.safetensors.index.json",
-                           is_index, &shards, &owner));
+        std::string idx = is_index ? path : dir_ + "/model.safetensors.index.json";
+        if (!is_index && !path_exists(idx) &&
+            path_exists(dir_ + "/consolidated.safetensors.index.json")) {
+            idx = dir_ + "/consolidated.safetensors.index.json";
+        }
+        if (!is_index && !path_exists(idx) && !path_exists(dir_ + "/model.safetensors") &&
+            path_exists(dir_ + "/consolidated.safetensors")) {
+            shards.push_back(dir_ + "/consolidated.safetensors");
+        } else {
+            RAD_TRY(shard_list(dir_, idx, is_index, &shards, &owner));
+        }
     }
     for (const auto& sh : shards) RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
 
@@ -2268,7 +2338,9 @@ int Checkpoint::open_safetensors(const std::string& path) {
             meta_.set("retrieval.type", role);
         }
     }
-    if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
+    if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json") &&
+        !path_exists(dir_ + "/tekken.json"))
+        tok_dir_ = meta_dir_;
     /* Qwen4-35B-A3B ships its tokenizer as tiktoken plus a Python encoder; the tokenizer.json,
      * special tokens and Jinja template the engine reads are in tokenizer-compat/ (from zihaomu's
      * import in Radiance PR #802). A tokenizer.json beside the weights still wins. */
@@ -2585,6 +2657,18 @@ void Checkpoint::detect_import() {
             if (k.starts_with("quantization_config." + prefix)) return true;
         return false;
     };
+    if (meta_.arch == "nemochonk") {
+        /* Mistral 5 / NemoChonk checkpoints pack routed experts as OCP MXFP4 (U8 codes [N, K/2] +
+         * U8 E8M0 `_scale` [N, K/32]), identical to QuarkMx's byte layout, while keeping trunk,
+         * GDP, router, latent projections, and shared experts in BF16 / F32 (read natively). */
+        const char* packed = meta_.get("converted.PackMxfp4RoutedExperts");
+        const char* fq     = meta_.get("moe.experts_fake_quant");
+        if ((packed && std::strcmp(packed, "true") == 0) ||
+            (fq && std::strcmp(fq, "mxfp4") == 0)) {
+            import_ = Import::QuarkMx;
+            return;
+        }
+    }
     const std::string qm = qc("quant_method");
     if (qm == "fp8" && qc("expert_dtype") == "mxfp4") {
         /* ERNIE-5.5 mixed-precision checkpoint: MoE routed experts packed as I8 MXFP4 with
