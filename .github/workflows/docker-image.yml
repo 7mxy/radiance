@@ -147,6 +147,7 @@ jobs:
           platforms: linux/amd64
           push: true
           provenance: false
+          sbom: true
           tags: ${{ steps.metadata.outputs.tags }}
           build-args: |
             GPU_TARGETS=${{ vars.RADIANCE_GPU_TARGETS || 'gfx1030' }}
@@ -171,6 +172,7 @@ jobs:
           platforms: linux/amd64
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           provenance: false
+          sbom: true
           build-args: |
             GPU_TARGETS=${{ vars.RADIANCE_GPU_TARGETS || 'gfx1030' }}
             JOBS=${{ vars.RADIANCE_MAX_JOBS || vars.VLLM_RDNA_MAX_JOBS || '4' }}
