@@ -632,7 +632,15 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_gq_h256_gqa, _bf16)(const RadArgs* a, 
     if (gc != RAD_OK) return gc;
     return g8_decode_launch<256, 1>(&r, stream, &gq);
 }
+extern "C" int r4d_try_attn_qsa_pair_ghq_bf16(const RadArgs*, RadStream);
+
 extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h256_gqa, _bf16)(const RadArgs* a, RadStream stream) {
+    if constexpr (G8_BLOCK_SIZE == 4 && (G8_GQA == 4 || G8_GQA == 8)) {
+        if (!r4d_geti_or(a, "chain", 0)) {
+            const int qrc = r4d_try_attn_qsa_pair_ghq_bf16(a, stream);
+            if (qrc != RAD_E_UNSUPPORTED) return qrc;
+        }
+    }
     R4DArgs r;
     const int rc = g8_decode_common(a, &r, 256);
     if (rc != RAD_OK) return rc;
@@ -676,6 +684,8 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _i8)(const RadArgs* a, RadSt
 /* ---- the int8 cache at head_dim 256 (a token's row 2 * 256 + 4 = 516 bytes): prefill, decode
  * and decode with the gate and quantiser in the merge. `_ghq` is `_gq` with the rotated
  * quantiser. */
+extern "C" int r4d_try_attn_qsa_pair_ghq_i8(const RadArgs*, RadStream);
+
 #define G8_I8_ENTRIES(TAG, ROWB, XOPT)                                                        \
 extern "C" int64_t GQ_SYM(r4d_rad_attn_prefill_h256_gqa, _##TAG##_scratch)(const RadArgs* a) { \
     return g8_prefill_scratch(a, ROWB, ((XOPT) & O_I4R) != 0);                                 \
@@ -715,6 +725,13 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_gq_h256_gqa, _##TAG)(const RadArgs* a,
 }                                                                                              \
 extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h256_gqa, _##TAG)(const RadArgs* a,              \
                                                                 RadStream stream) {            \
+    if constexpr (G8_BLOCK_SIZE == 4 && (G8_GQA == 4 || G8_GQA == 8) &&                        \
+                  (((XOPT) & O_I8) != 0)) {                                                    \
+        if (!r4d_geti_or(a, "chain", 0)) {                                                     \
+            const int qrc = r4d_try_attn_qsa_pair_ghq_i8(a, stream);                           \
+            if (qrc != RAD_E_UNSUPPORTED) return qrc;                                          \
+        }                                                                                      \
+    }                                                                                          \
     R4DArgs r;                                                                                 \
     const int rc = g8_decode_common(a, &r, 256, ROWB);                                         \
     if (rc != RAD_OK) return rc;                                                               \

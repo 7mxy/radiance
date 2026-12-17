@@ -1861,14 +1861,16 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
              (skip_tail ? 16u : 0u) | (uint32_t)parts << 8;
 
-    g.chain = r2d_geti_or(a, "chain", 0) != 0;
     if (band) {
         g.map = nullptr;
         /* A tile of r rows holds at most r runs, so T slots serve every tile: slot x is run
          * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
         g.gx = (uint32_t)T;
         g.dot_only = !a_sorted && T <= top_k;
+        /* The band's one launch has a chained form; the run map's two launches stay plain. */
+        g.chain = r2d_geti_or(a, "chain", 0) != 0;
     } else {
+        g.chain = false;
         g.dot_only = false;
         const long long cap = r2d_moe_blockmap_cap(T, n_expert, kRows * kMapTiles);
         const bool use_pf_i8 = !g.chain && ((g.N / (g.mode >> 8)) % 128u == 0u);

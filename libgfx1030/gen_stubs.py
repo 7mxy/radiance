@@ -107,8 +107,47 @@ extern \"C\" const char* %s(void) { return \"%s\"; }
 
 CMAKE_MARK = """# R2D_UNITS is generated: libgfx1030/gen_stubs.py writes the list below from the r2d_*.hip files
 # present (each "unit|extra flags", mirroring libr4d's R4D_UNITS), so add a unit by adding its
-# .hip, not by editing the list. Every unit compiles -ffp-contract=off (rad_hipify): the
-# quantised all-reduce requires it, for the reason libr4d/CMakeLists.txt gives."""
+# .hip, not by editing the list. Heaviest units are ordered first so Ninja starts long compiles
+# at t=0. Every unit compiles -ffp-contract=off (rad_hipify): the quantised all-reduce requires it,
+# for the reason libr4d/CMakeLists.txt gives."""
+
+# Ordered from longest to shortest compile time (measured via .ninja_log) so Ninja schedules the
+# critical-path TUs at t=0 instead of starting them behind dozens of fast units.
+HEAVY_FIRST = (
+    "r2d_ds41_ggml_iq1_s_md_r4f5",
+    "r2d_ds41_ggml_iq1_s_md_chain_r4f5",
+    "r2d_ds41_ggml_iq1_s_md_chain_r2f8",
+    "r2d_ds41_ggml_iq1_s_md_r2f8",
+    "r2d_ds41_ggml_iq2_xxs_md_r4f5",
+    "r2d_gemm_mxfp4a8_tiled",
+    "r2d_gemm_iqr_v1",
+    "r2d_ds41_ggml_iq3_xxs",
+    "r2d_ds41_ggml_iq2_xxs_md_r2f8",
+    "r2d_attn_paged_window_h512",
+    "r2d_attn_paged_window_h256_ta",
+    "r2d_ds41_ggml_iq2_xxs",
+    "r2d_gemm_iqr_rowf32_b23",
+    "r2d_ds41_sparse",
+    "r2d_gemm_w4a8_nt_m64_asym",
+    "r2d_gemm_fp8a8",
+    "r2d_ds41_ggml_iq1_s",
+    "r2d_ds41_elem",
+    "r2d_attn_paged_h256_gqa6_bs4",
+    "r2d_ds41_ggml_mr_q5_k",
+    "r2d_gdn_recurrent_update_k128_v128_bf16_fp32state",
+    "r2d_gemm_w4a8_nt_m64",
+    "r2d_ds41_ggml_mr_q6_k_bf16",
+    "r2d_mla",
+    "r2d_ds41_ggml_mr_q6_k_f32",
+    "r2d_gemm_iqr_bf16_b67",
+    "r2d_gemm_iqr_rowf32_b67",
+    "r2d_attn_paged_h256_gqa4_bs4",
+    "r2d_gemm_iqr_bf16_b45",
+    "r2d_gemm_iqr_rowf32_b45",
+    "r2d_rmsnorm_quant_i8",
+    "r2d_attn_paged_window",
+)
+HEAVY_RANK = {name: idx for idx, name in enumerate(HEAVY_FIRST)}
 
 
 def read(path):
@@ -311,7 +350,8 @@ def generate(verbose=False):
     decl = declarations()
     flags, host = cmake_lists()
     hips, units_keep, bodies_pure = bodies(set(decl))
-    units = sorted(f[:-4] for f in hips if f not in bodies_pure)
+    units = sorted((f[:-4] for f in hips if f not in bodies_pure),
+                   key=lambda u: (HEAVY_RANK.get(u, len(HEAVY_FIRST)), u))
     existing = existing_stubs()
     done = implemented(units, host, existing)
 
