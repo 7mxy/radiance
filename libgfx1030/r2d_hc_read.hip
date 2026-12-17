@@ -1879,42 +1879,42 @@ void hcf_upmix_i8_kernel(
                         qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
                 }
                 *(uint32_t*)(q + (long)m * qrow + gc) = qw;
-                if (rq) {
-                    float r0 = xf[0], r1 = xf[1], r2 = xf[2], r3 = xf[3];
-                    {
-                        const float a0 = r0, b0 = r1, a1 = r2, b1 = r3;
-                        r0 = a0 + b0; r1 = a0 - b0; r2 = a1 + b1; r3 = a1 - b1;
-                    }
-                    {
-                        const float a0 = r0, b0 = r2, a1 = r1, b1 = r3;
-                        r0 = a0 + b0; r2 = a0 - b0; r1 = a1 + b1; r3 = a1 - b1;
-                    }
-                    float rw4[4] = { r0, r1, r2, r3 };
-                    auto fwht_step = [&](auto xor_fn, int mask) {
-#pragma unroll
-                        for (int e = 0; e < 4; ++e) {
-                            const float o = xor_fn(rw4[e]);
-                            rw4[e] = (lane & mask) ? o - rw4[e] : rw4[e] + o;
-                        }
-                    };
-                    fwht_step([](float v) { return r2d_xor_lane<1>(v); }, 1);
-                    fwht_step([](float v) { return r2d_xor_lane<2>(v); }, 2);
-                    fwht_step([](float v) { return r2d_xor_lane<4>(v); }, 4);
-                    fwht_step([](float v) { return r2d_xor_lane<8>(v); }, 8);
-                    fwht_step([](float v) { return r2d_xor_lane<16>(v); }, 16);
-                    float ra = fmaxf(fmaxf(fabsf(rw4[0]), fabsf(rw4[1])), fmaxf(fabsf(rw4[2]), fabsf(rw4[3])));
-                    ra = r2d_wave_max(ra);
-                    const float rsc = ra > 0.0f ? ra * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
-                    if (lane == 0) rs[(long)m * rsrow + g] = rsc;
-                    const float rinv = 1.0f / rsc;
-                    uint32_t rw = 0u;
-#pragma unroll
-                    for (int e = 0; e < 4; ++e)
-                        rw |= (i8 ? (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(rw4[e] * rinv, -127.0f), 127.0f))
-                                  : r2d_fp8::f32_to_e4m3(fminf(fmaxf(rw4[e] * rinv, -448.0f), 448.0f)))
-                              << (8 * e);
-                    *(uint32_t*)(rq + (long)m * rqrow + gc) = rw;
+            }
+            if (rq) {
+                float r0 = xf[0], r1 = xf[1], r2 = xf[2], r3 = xf[3];
+                {
+                    const float a0 = r0, b0 = r1, a1 = r2, b1 = r3;
+                    r0 = a0 + b0; r1 = a0 - b0; r2 = a1 + b1; r3 = a1 - b1;
                 }
+                {
+                    const float a0 = r0, b0 = r2, a1 = r1, b1 = r3;
+                    r0 = a0 + b0; r2 = a0 - b0; r1 = a1 + b1; r3 = a1 - b1;
+                }
+                float rw4[4] = { r0, r1, r2, r3 };
+                auto fwht_step = [&](auto xor_fn, int mask) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float o = xor_fn(rw4[e]);
+                        rw4[e] = (lane & mask) ? o - rw4[e] : rw4[e] + o;
+                    }
+                };
+                fwht_step([](float v) { return r2d_xor_lane<1>(v); }, 1);
+                fwht_step([](float v) { return r2d_xor_lane<2>(v); }, 2);
+                fwht_step([](float v) { return r2d_xor_lane<4>(v); }, 4);
+                fwht_step([](float v) { return r2d_xor_lane<8>(v); }, 8);
+                fwht_step([](float v) { return r2d_xor_lane<16>(v); }, 16);
+                float ra = fmaxf(fmaxf(fabsf(rw4[0]), fabsf(rw4[1])), fmaxf(fabsf(rw4[2]), fabsf(rw4[3])));
+                ra = r2d_wave_max(ra);
+                const float rsc = ra > 0.0f ? ra * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
+                if (lane == 0) rs[(long)m * rsrow + g] = rsc;
+                const float rinv = 1.0f / rsc;
+                uint32_t rw = 0u;
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    rw |= (i8 ? (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(rw4[e] * rinv, -127.0f), 127.0f))
+                              : r2d_fp8::f32_to_e4m3(fminf(fmaxf(rw4[e] * rinv, -448.0f), 448.0f)))
+                          << (8 * e);
+                *(uint32_t*)(rq + (long)m * rqrow + gc) = rw;
             }
         }
     }
@@ -2364,27 +2364,29 @@ void hcf_upmix_f16_kernel(
         *(uint2*)(x + (long)m * xrow + gc) =
             make_uint2((uint32_t)xb[0] | ((uint32_t)xb[1] << 16),
                        (uint32_t)xb[2] | ((uint32_t)xb[3] << 16));
-        if (!q) continue;
-        float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
-        am = r2d_wave_max(am);
-        uint32_t qw = 0u;
-        if (i8) {
-            const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
-            if (lane == 0) qs[(long)m * srow + g] = s8;
-            const float inv = 1.0f / s8;
+        if (!q && !rq) continue;
+        if (q) {
+            float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+            am = r2d_wave_max(am);
+            uint32_t qw = 0u;
+            if (i8) {
+                const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+                if (lane == 0) qs[(long)m * srow + g] = s8;
+                const float inv = 1.0f / s8;
 #pragma unroll
-            for (int e = 0; e < 4; ++e)
-                qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
-                      << (8 * e);
-        } else {
-            const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
-            if (lane == 0) qs[(long)m * srow + g] = s8;
-            const float inv = 1.0f / s8;
+                for (int e = 0; e < 4; ++e)
+                    qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
+                          << (8 * e);
+            } else {
+                const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
+                if (lane == 0) qs[(long)m * srow + g] = s8;
+                const float inv = 1.0f / s8;
 #pragma unroll
-            for (int e = 0; e < 4; ++e)
-                qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+                for (int e = 0; e < 4; ++e)
+                    qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+            }
+            *(uint32_t*)(q + (long)m * qrow + gc) = qw;
         }
-        *(uint32_t*)(q + (long)m * qrow + gc) = qw;
         if (!rq) continue;
         float r0 = xf[0], r1 = xf[1], r2 = xf[2], r3 = xf[3];
         {
@@ -2756,28 +2758,30 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
             *(uint2*)(x + (long)m * xrow + gc) =
                 make_uint2((uint32_t)xb[0] | ((uint32_t)xb[1] << 16),
                            (uint32_t)xb[2] | ((uint32_t)xb[3] << 16));
-            if (!q) continue;
-            float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+            if (!q && !rq) continue;
+            if (q) {
+                float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
 #pragma unroll
-            for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask));
-            uint32_t qw = 0u;
-            if (i8) {
-                const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
-                if (lane == 0) qs[(long)m * srow + g] = s8;
-                const float inv = 1.0f / s8;
+                for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask));
+                uint32_t qw = 0u;
+                if (i8) {
+                    const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+                    if (lane == 0) qs[(long)m * srow + g] = s8;
+                    const float inv = 1.0f / s8;
 #pragma unroll
-                for (int e = 0; e < 4; ++e)
-                    qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
-                          << (8 * e);
-            } else {
-                const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
-                if (lane == 0) qs[(long)m * srow + g] = s8;
-                const float inv = 1.0f / s8;
+                    for (int e = 0; e < 4; ++e)
+                        qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
+                              << (8 * e);
+                } else {
+                    const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
+                    if (lane == 0) qs[(long)m * srow + g] = s8;
+                    const float inv = 1.0f / s8;
 #pragma unroll
-                for (int e = 0; e < 4; ++e)
-                    qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+                    for (int e = 0; e < 4; ++e)
+                        qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+                }
+                *(uint32_t*)(q + (long)m * qrow + gc) = qw;
             }
-            *(uint32_t*)(q + (long)m * qrow + gc) = qw;
             if (!rq) continue;
             float r[4] = { xf[0], xf[1], xf[2], xf[3] };
             {
@@ -2968,8 +2972,8 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
         if (irow < 0 || ir < rows) return 1;
     }
     long long qrow = 0, srow = 0, rqrow = 0, rsrow = 0;
+    if ((q || rq) && r2d_geti_or(a, "group", 128) != 128) return 1;
     if (q) {
-        if (r2d_geti_or(a, "group", 128) != 128) return 1;
         long long r1 = 0, r2 = 0;
         qrow = r2d_rows_pitch(q, n, &r1);
         srow = r2d_rows_pitch(qs, n / 128, &r2);
@@ -3007,7 +3011,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
     float* qsp = q ? (float*)r2d_p(qs) : nullptr;
     uint8_t* rqp = rq ? (uint8_t*)r2d_p(rq) : nullptr;
     float* rsp = rq ? (float*)r2d_p(rs) : nullptr;
-    const int i8 = (q && q->dtype == RAD_I8) ? 1 : 0;
+    const int i8 = ((q ? q->dtype : (rq ? rq->dtype : 0)) == RAD_I8) ? 1 : 0;
     uint16_t* Dd = (uint16_t*)(P + (long)(dec ? S : hc) * pslice);
 
     if (!dec) {
@@ -3637,8 +3641,8 @@ static int hcb_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
         if (irow < 0 || ir < rows) return 1;
     }
     long long qrow = 0, srow = 0, rqrow = 0, rsrow = 0;
+    if ((q || rq) && r2d_geti_or(a, "group", 128) != 128) return 1;
     if (q) {
-        if (r2d_geti_or(a, "group", 128) != 128) return 1;
         long long r1 = 0, r2 = 0;
         qrow = r2d_rows_pitch(q, n, &r1);
         srow = r2d_rows_pitch(qs, n / 128, &r2);
@@ -3668,7 +3672,7 @@ static int hcb_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
     float* qsp = q ? (float*)r2d_p(qs) : nullptr;
     uint8_t* rqp = rq ? (uint8_t*)r2d_p(rq) : nullptr;
     float* rsp = rq ? (float*)r2d_p(rs) : nullptr;
-    const int i8 = (q && q->dtype == RAD_I8) ? 1 : 0;
+    const int i8 = ((q ? q->dtype : (rq ? rq->dtype : 0)) == RAD_I8) ? 1 : 0;
 
     if (!dec) {
         auto up256 = [](size_t v) { return (v + 255) & ~(size_t)255; };
@@ -3795,9 +3799,10 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t) 
     if ((q != nullptr) != (qs != nullptr)) return R2D_NO(RAD_E_INVAL);
     if (q && q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8) return R2D_NO(RAD_E_DTYPE);
     if (q && qs->dtype != RAD_F32) return R2D_NO(RAD_E_DTYPE);
-    if ((rq != nullptr) != (rs != nullptr) || (rq && !q)) return R2D_NO(RAD_E_INVAL);
-    /* The rotated twin is in the plain twin's code (libr4d's hc_read). */
-    if (rq && (rq->dtype != q->dtype || rs->dtype != RAD_F32)) return R2D_NO(RAD_E_DTYPE);
+    if ((rq != nullptr) != (rs != nullptr)) return R2D_NO(RAD_E_INVAL);
+    if (rq && rq->dtype != RAD_F8E4M3 && rq->dtype != RAD_I8) return R2D_NO(RAD_E_DTYPE);
+    /* When both plain and rotated twins are present, they share the same code dtype. */
+    if (rq && ((q && rq->dtype != q->dtype) || rs->dtype != RAD_F32)) return R2D_NO(RAD_E_DTYPE);
 
     HcPlan p;
     int rc = hc_plan(a, down, &p);
@@ -3895,9 +3900,18 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t) 
     long long xrows_ = 0, qrows_ = 0, srows_ = 0;
     const long long xrow = r2d_rows_pitch(x, n, &xrows_);
     if (xrow < 0 || xrows_ < rows) return R2D_NO(RAD_E_STRIDE);
-    const long long qrow = q ? r2d_rows_pitch(q, n, &qrows_) : n;
-    const long long srow = q ? r2d_rows_pitch(qs, n / 128, &srows_) : n / 128;
-    if (q && (qrow < 0 || srow < 0 || qrows_ < rows || srows_ < rows)) return R2D_NO(RAD_E_STRIDE);
+    const long long qrow = q  ? r2d_rows_pitch(q, n, &qrows_)
+                         : rq ? r2d_rows_pitch(rq, n, &qrows_) : n;
+    const long long srow = q  ? r2d_rows_pitch(qs, n / 128, &srows_)
+                         : rq ? r2d_rows_pitch(rs, n / 128, &srows_) : n / 128;
+    if ((q || rq) && (qrow < 0 || srow < 0 || qrows_ < rows || srows_ < rows))
+        return R2D_NO(RAD_E_STRIDE);
+    if (q && rq) {
+        long long rq_r = 0, rs_r = 0;
+        if (r2d_rows_pitch(rq, n, &rq_r) != qrow || r2d_rows_pitch(rs, n / 128, &rs_r) != srow ||
+            rq_r < rows || rs_r < rows)
+            return R2D_NO(RAD_E_STRIDE);
+    }
     hc_mix_kernel<<<dim3((unsigned)(n / 128), (unsigned)rows), 128, 0, st>>>(
         Nbuf, ubuf, (uint16_t*)r2d_p(x),
         q ? (uint8_t*)r2d_p(q) : nullptr, q ? (float*)r2d_p(qs) : nullptr,

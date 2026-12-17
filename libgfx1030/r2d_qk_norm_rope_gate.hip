@@ -59,7 +59,8 @@ struct QkKvStore {
   /* QK_KV_STREAMED only: the group's host mirror and per-layer residency map, as
    * kv_store_streamed takes them (libr2d/r2d_model_bf16.hip). `blocks` is the mirror's block
    * count (the id space) while `n_blocks` stays the ring depth. */
-  const int32_t*        res;
+  int32_t*              res;
+  int32_t*              slot_block;
   void*                 host;
   int                   blocks;
   /* Rotated int4 / int6 forms only: 1 / sqrtf(head_dim) and rad_kv_i4r_rot_mask(). */
@@ -197,7 +198,9 @@ __device__ __forceinline__ void r2d_qk_norm_rope_gate_body(R2D_QK_NORM_ROPE_GATE
         if constexpr (STREAMED) {
           const size_t o = ((size_t)lh * kvs.block_size + off) * rowb;
           const size_t brow = (size_t)nkv * kvs.block_size * rowb;
-          const int32_t rs = kvs.res[blk];
+          const int32_t rs = r2d_kv_stream_claim(kvs.res, kvs.slot_block, blk,
+                                                 (uint32_t)kvs.n_blocks, kvs.res[blk],
+                                                 r2d_kv_stream_first(kvs.slot, tok, sl, off));
           r2d_i4r::store_head<HD, BITS>(
               x, lane, wv, kvs.nrm, rot_h, (unsigned char*)kvs.host + (size_t)blk * brow + o,
               (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
@@ -255,7 +258,9 @@ __device__ __forceinline__ void r2d_qk_norm_rope_gate_body(R2D_QK_NORM_ROPE_GATE
           const size_t o = ((size_t)lh * kvs.block_size + off) * rowb;
           const size_t brow = (size_t)nkv * kvs.block_size * rowb;
           put((unsigned char*)kvs.host + (size_t)blk * brow + o);
-          const int32_t rs = kvs.res[blk];
+          const int32_t rs = r2d_kv_stream_claim(kvs.res, kvs.slot_block, blk,
+                                                 (uint32_t)kvs.n_blocks, kvs.res[blk],
+                                                 r2d_kv_stream_first(kvs.slot, tok, sl, off));
           if (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
             put((unsigned char*)kvs.cache + (size_t)rs * brow + o);
         } else {
@@ -284,7 +289,9 @@ __device__ __forceinline__ void r2d_qk_norm_rope_gate_body(R2D_QK_NORM_ROPE_GATE
                             (size_t)lh * kvs.block_size * rowb;
           const __hip_bfloat16 kb = __float2bfloat16(res);
           const __hip_bfloat16 vb = kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t];
-          const int32_t rs = kvs.res[blk];
+          const int32_t rs = r2d_kv_stream_claim(kvs.res, kvs.slot_block, blk,
+                                                 (uint32_t)kvs.n_blocks, kvs.res[blk],
+                                                 r2d_kv_stream_first(kvs.slot, tok, sl, off));
           unsigned char* const m = (unsigned char*)kvs.host + at;
           unsigned char* const c =
               (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
@@ -448,7 +455,7 @@ void r2d_qk_rope_table_kernel(R2D_QK_ROPE_TABLE_PARAMS) {
 // The two launches, as the plugin ABI's RadLaunchFn. See the note at the head of
 // r2d_quant_act_i8.hip on the argument list and status return.
 enum { QK_QGATE = 0, QK_K, QK_COSSIN, QK_POS, QK_WQ, QK_WK, QK_QOUT, QK_KOUT, QK_GOUT,
-       QK_V, QK_SLOT, QK_CACHE, QK_RES, QK_HOST };
+       QK_V, QK_SLOT, QK_CACHE, QK_RES, QK_HOST, QK_SBLK };
 
 /* The body of both forms; KVF is the kv_store fold and `kvs` its cache, already checked. */
 template <int KVF>
@@ -599,16 +606,17 @@ extern "C" int r2d_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs* args, 
   const RadTensor* kv  = r2d_opt(args, QK_CACHE);
   const RadTensor* res = r2d_opt(args, QK_RES);
   const RadTensor* ho  = r2d_opt(args, QK_HOST);
+  const RadTensor* sb  = r2d_opt(args, QK_SBLK);
   if (!k || !v || !sm || !kv || !res || !ho) return R2D_NO(RAD_E_INVAL);
   const char* kvd = r2d_gets(args, "kv_dtype");
   const uint32_t want = kvd ? rad_dtype_parse(kvd) : (uint32_t)RAD_DT_INVALID;
   const bool i4r = kv->dtype == RAD_I4R, i6r = kv->dtype == RAD_I6R;
   if (v->dtype != RAD_BF16 || sm->dtype != RAD_I32 || kv->dtype != want ||
       (kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_BF16 && kv->dtype != RAD_I8 && !i4r && !i6r) ||
-      res->dtype != RAD_I32 || ho->dtype != RAD_U8)
+      res->dtype != RAD_I32 || ho->dtype != RAD_U8 || (sb && sb->dtype != RAD_I32))
     return R2D_NO(RAD_E_DTYPE);
   if (!r2d_contig(sm) || !r2d_contig(kv) || !r2d_contig(res) || !r2d_contig(ho) ||
-      ho->rank != 2)
+      ho->rank != 2 || (sb && !r2d_contig(sb)))
     return R2D_NO(RAD_E_STRIDE);
   const bool i8 = kv->dtype == RAD_I8;   /* the int8 cache: a row of 2 * HD + 4 bytes */
 
@@ -633,6 +641,7 @@ extern "C" int r2d_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs* args, 
   if (blocks <= 0 || slots <= 0 || row <= 0) return R2D_NO(RAD_E_SHAPE);
   if (ho->shape[1] != row || ho->stride[0] != row) return R2D_NO(RAD_E_STRIDE);
   if (r2d_numel(res) < blocks) return R2D_NO(RAD_E_SHAPE);
+  if (sb && r2d_numel(sb) < slots) return R2D_NO(RAD_E_SHAPE);
 
   const double ks = r2d_getf(args, "k_scale", 1.0);
   const double vs = r2d_getf(args, "v_scale", 1.0);
@@ -647,7 +656,8 @@ extern "C" int r2d_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs* args, 
   kvs.n_blocks   = (int)slots;
   kvs.k_inv      = 1.0f / (float)ks;
   kvs.v_inv      = 1.0f / (float)vs;
-  kvs.res        = (const int32_t*)r2d_p(res);
+  kvs.res        = (int32_t*)r2d_wp(res);
+  kvs.slot_block = sb ? (int32_t*)r2d_wp(sb) : nullptr;
   kvs.host       = r2d_wp(ho);
   kvs.blocks     = (int)blocks;
   if (i4r || i6r) {
