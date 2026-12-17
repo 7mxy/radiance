@@ -1670,9 +1670,13 @@ int main(int argc, char** argv) {
         const std::string tj = ck.tok_dir() + "/tokenizer.json";
         RAD_INFO("vocab    %s", tj.c_str());
         if (parse_tokenizer_json(tj.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
+    } else if (file_exists(ck.tok_dir() + "/tekken.json")) {
+        const std::string tj = ck.tok_dir() + "/tekken.json";
+        RAD_INFO("vocab    %s", tj.c_str());
+        if (parse_tekken_json(tj.c_str(), vb) < 0) { w.abort(); return 1; }
     } else {
-        RAD_ERR("a safetensors checkpoint carries no vocab and there is no tokenizer.json beside "
-                "it. Pass --tokenizer tokenizer.json.");
+        RAD_ERR("a safetensors checkpoint carries no vocab and there is no tokenizer.json or "
+                "tekken.json beside it. Pass --tokenizer <file>.");
         w.abort();
         return 1;
     }
