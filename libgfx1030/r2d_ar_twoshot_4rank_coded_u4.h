@@ -508,4 +508,260 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
   if (rc != RAD_OK) throw std::runtime_error("coded_u4 ar: R2D_EMIT failed");
 }
 
+// ---- Split-kernel 5-stage coarse coded_u4 (GL2 write-combining + 12.125 b/elem) ----
+
+__global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
+    const int4* __restrict__ in4, R2dArWidePeers<char, 3> peers,
+    const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
+    long base_off_bytes, long shad_off_bytes, int rank) {
+  constexpr int WS = 4;
+  constexpr int NPEERS = 3;
+  const int parity = (int)((__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
+                                              __HIP_MEMORY_SCOPE_AGENT) + 1u) & 1u);
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  const int lane  = tid & (kWave - 1);
+  const int wid   = tid >> 5;
+  const int nwarp = nt >> 5;
+  const int lig   = lane & (kLpg - 1);
+  const int gw    = lane >> 3;
+
+  const int sc_max = sh.sc_max;
+  const int cpb = (sc_max + nb - 1) / nb;
+  const int cA = b * cpb;
+  const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
+
+  for (int i = 0; i < NPEERS; ++i) {
+    const int p = (i + rank) % NPEERS;
+    const int owner = peers.rank[p];
+    const int g_len = sh.off[owner + 1] - sh.off[owner];
+    const int c_len = (g_len + kCg - 1) / kCg;
+    const int cE = cB < c_len ? cB : c_len;
+    if (cA >= cE) continue;
+    char* pslot = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
+    const int4* src = in4 + (size_t)sh.off[owner] * kLpg;
+    uint4* dst_pay = (uint4*)pslot;
+    uint4* dst_base = (uint4*)(pslot + base_off_bytes);
+    unsigned int* dst_spill = (unsigned int*)(pslot + shad_off_bytes);
+    for (int c = cA + wid; c < cE; c += nwarp) {
+      const long cbase = (long)c * (kNu4 * kWave) + lane;
+      auto enc_t = [&](int t, unsigned& b32) -> Coded4Enc {
+        const int g = c * kCg + t * kGpw + gw;
+        const bool live = (g < g_len);
+        const int4 v = live ? src[(size_t)g * kLpg + lig] : make_int4(0, 0, 0, 0);
+        Coded4Enc e = coded4_enc_dpp(v, live);
+        b32 = pack_wave_bases(e.base);
+        if (live && e.base == 0xFFu) {
+          e.w[0] = (unsigned)v.x; e.w[1] = (unsigned)v.y; e.w[2] = (unsigned)v.z;
+          dst_spill[((size_t)c * 4 + t) * kWave + lane] = (unsigned)v.w;
+        }
+        return e;
+      };
+      unsigned b0, b1, b2, b3;
+      const Coded4Enc e0 = enc_t(0, b0);
+      const Coded4Enc e1 = enc_t(1, b1);
+      dst_pay[cbase + 0 * kWave] = make_uint4(e0.w[0], e0.w[1], e0.w[2], e1.w[0]);
+      const Coded4Enc e2 = enc_t(2, b2);
+      dst_pay[cbase + 1 * kWave] = make_uint4(e1.w[1], e1.w[2], e2.w[0], e2.w[1]);
+      const Coded4Enc e3 = enc_t(3, b3);
+      dst_pay[cbase + 2 * kWave] = make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]);
+      if (lane == 0) dst_base[c] = make_uint4(b0, b1, b2, b3);
+    }
+  }
+}
+
+__global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
+    const int4* __restrict__ in4, R2dArWidePeers<char, 3> peers,
+    const char* __restrict__ my_base, int4* __restrict__ out4,
+    const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
+    long base_off_bytes, long shad_off_bytes, long b_off_bytes, int rank) {
+  constexpr int WS = 4;
+  constexpr int NPEERS = 3;
+  const int parity = (int)(__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
+                                             __HIP_MEMORY_SCOPE_AGENT) & 1u);
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  const int lane  = tid & (kWave - 1);
+  const int wid   = tid >> 5;
+  const int nwarp = nt >> 5;
+  const int lig   = lane & (kLpg - 1);
+  const int gw    = lane >> 3;
+
+  const int sc_max = sh.sc_max;
+  const int cpb = (sc_max + nb - 1) / nb;
+  const int cA = b * cpb;
+  const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
+
+  const int my_g_len = sh.off[rank + 1] - sh.off[rank];
+  const int my_c_len = (my_g_len + kCg - 1) / kCg;
+  const int cE = cB < my_c_len ? cB : my_c_len;
+  if (cA >= cE) return;
+
+  const int4* my_in  = in4  + (size_t)sh.off[rank] * kLpg;
+  int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
+
+  char* pslot[NPEERS];
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p)
+    pslot[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes + b_off_bytes;
+
+  const uint4*        peer_pay[WS];
+  const uint4*        peer_base[WS];
+  const unsigned int* peer_spill[WS];
+#pragma unroll
+  for (int r = 0; r < WS; ++r) {
+    const char* base = my_base + ((size_t)parity * WS + r) * (size_t)slot_stride_bytes;
+    peer_pay[r]   = (const uint4*)base;
+    peer_base[r]  = (const uint4*)(base + base_off_bytes);
+    peer_spill[r] = (const unsigned int*)(base + shad_off_bytes);
+  }
+
+  for (int c = cA + wid; c < cE; c += nwarp) {
+    const long cbase = (long)c * (kNu4 * kWave) + lane;
+    uint4 pbase[NPEERS];
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) pbase[p] = peer_base[peers.rank[p]][c];
+
+    auto push_u4 = [&](int u, uint4 q) {
+#pragma unroll
+      for (int i = 0; i < NPEERS; ++i) {
+        const int p = (i + rank) % NPEERS;
+        ((uint4*)pslot[p])[cbase + u * kWave] = q;
+      }
+    };
+
+    auto do_t = [&](int t, const unsigned int w0[NPEERS], const unsigned int w1[NPEERS],
+                    const unsigned int w2[NPEERS], unsigned& b32_out) -> Coded4Enc {
+      const int g = c * kCg + t * kGpw + gw;
+      const bool live = (g < my_g_len);
+      float acc[kEpl];
+#pragma unroll
+      for (int e = 0; e < kEpl; ++e) acc[e] = 0.f;
+      if (live) {
+        const size_t sh_idx = ((size_t)c * 4 + t) * kWave + lane;
+#pragma unroll
+        for (int r = 0; r < WS; ++r) {
+          int4 v;
+          if (r == rank) {
+            v = my_in[(size_t)g * kLpg + lig];
+          } else {
+            const int pi = (r < rank) ? r : (r - 1);
+            const unsigned bw = (t == 0) ? pbase[pi].x :
+                                (t == 1) ? pbase[pi].y :
+                                (t == 2) ? pbase[pi].z : pbase[pi].w;
+            const unsigned base = (bw >> (gw * 8)) & 0xFFu;
+            if (base == 0xFFu) {
+              v = make_int4((int)w0[pi], (int)w1[pi], (int)w2[pi], (int)peer_spill[r][sh_idx]);
+            } else {
+              v = coded4_dec_fast(w0[pi], w1[pi], w2[pi], base);
+            }
+          }
+          unpack_bf16_add(v, acc);
+        }
+      }
+      const int4 o = live ? pack_bf16_f32(acc) : make_int4(0, 0, 0, 0);
+      if (live) my_out[(size_t)g * kLpg + lig] = o;
+      Coded4Enc e = coded4_enc_dpp(o, live);
+      b32_out = pack_wave_bases(e.base);
+      if (live && e.base == 0xFFu) {
+        e.w[0] = (unsigned)o.x; e.w[1] = (unsigned)o.y; e.w[2] = (unsigned)o.z;
+        const size_t sh_idx = ((size_t)c * 4 + t) * kWave + lane;
+#pragma unroll
+        for (int i = 0; i < NPEERS; ++i) {
+          const int p = (i + rank) % NPEERS;
+          ((unsigned int*)(pslot[p] + shad_off_bytes))[sh_idx] = (unsigned)o.w;
+        }
+      }
+      return e;
+    };
+
+    uint4 qA[NPEERS], qB[NPEERS];
+    unsigned int w0[NPEERS], w1[NPEERS], w2[NPEERS];
+    unsigned b0, b1, b2, b3;
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
+      qA[p] = peer_pay[peers.rank[p]][cbase + 0 * kWave];
+      qB[p] = peer_pay[peers.rank[p]][cbase + 1 * kWave];
+    }
+    for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].x; w1[p] = qA[p].y; w2[p] = qA[p].z; }
+    const Coded4Enc e0 = do_t(0, w0, w1, w2, b0);
+    for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].w; w1[p] = qB[p].x; w2[p] = qB[p].y; }
+    const Coded4Enc e1 = do_t(1, w0, w1, w2, b1);
+    push_u4(0, make_uint4(e0.w[0], e0.w[1], e0.w[2], e1.w[0]));
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) qA[p] = peer_pay[peers.rank[p]][cbase + 2 * kWave];
+    for (int p = 0; p < NPEERS; ++p) { w0[p] = qB[p].z; w1[p] = qB[p].w; w2[p] = qA[p].x; }
+    const Coded4Enc e2 = do_t(2, w0, w1, w2, b2);
+    push_u4(1, make_uint4(e1.w[1], e1.w[2], e2.w[0], e2.w[1]));
+    for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].y; w1[p] = qA[p].z; w2[p] = qA[p].w; }
+    const Coded4Enc e3 = do_t(3, w0, w1, w2, b3);
+    push_u4(2, make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]));
+    if (lane == 0) {
+      const uint4 bu = make_uint4(b0, b1, b2, b3);
+#pragma unroll
+      for (int i = 0; i < NPEERS; ++i) {
+        const int p = (i + rank) % NPEERS;
+        ((uint4*)(pslot[p] + base_off_bytes))[c] = bu;
+      }
+    }
+  }
+}
+
+__global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
+    const char* __restrict__ my_base, int4* __restrict__ out4,
+    const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
+    long base_off_bytes, long shad_off_bytes, long b_off_bytes, int rank) {
+  constexpr int WS = 4;
+  constexpr int NPEERS = 3;
+  const int parity = (int)(__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
+                                             __HIP_MEMORY_SCOPE_AGENT) & 1u);
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  const int lane  = tid & (kWave - 1);
+  const int wid   = tid >> 5;
+  const int nwarp = nt >> 5;
+  const int lig   = lane & (kLpg - 1);
+  const int gw    = lane >> 3;
+
+  const int sc_max = sh.sc_max;
+  const int cpb = (sc_max + nb - 1) / nb;
+  const int cA = b * cpb;
+  const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
+
+  for (int i = 0; i < NPEERS; ++i) {
+    const int owner = (rank + 1 + i) % WS;
+    const int g_len = sh.off[owner + 1] - sh.off[owner];
+    const int c_len = (g_len + kCg - 1) / kCg;
+    const int cE = cB < c_len ? cB : c_len;
+    if (cA >= cE) continue;
+    const char* baseB = my_base + ((size_t)parity * WS + owner) * (size_t)slot_stride_bytes + b_off_bytes;
+    const uint4*        src_pay   = (const uint4*)baseB;
+    const uint4*        src_base  = (const uint4*)(baseB + base_off_bytes);
+    const unsigned int* src_spill = (const unsigned int*)(baseB + shad_off_bytes);
+    int4* dst = out4 + (size_t)sh.off[owner] * kLpg;
+    for (int c = cA + wid; c < cE; c += nwarp) {
+      const long cbase = (long)c * (kNu4 * kWave) + lane;
+      const uint4 bu = src_base[c];
+      auto dec_t = [&](int t, unsigned bw, unsigned int w0, unsigned int w1, unsigned int w2) {
+        const int g = c * kCg + t * kGpw + gw;
+        if (g < g_len) {
+          const unsigned base = (bw >> (gw * 8)) & 0xFFu;
+          int4 v;
+          if (base == 0xFFu) {
+            v = make_int4((int)w0, (int)w1, (int)w2,
+                          (int)src_spill[((size_t)c * 4 + t) * kWave + lane]);
+          } else {
+            v = coded4_dec_fast(w0, w1, w2, base);
+          }
+          dst[(size_t)g * kLpg + lig] = v;
+        }
+      };
+      const uint4 q0 = src_pay[cbase + 0 * kWave];
+      const uint4 q1 = src_pay[cbase + 1 * kWave];
+      dec_t(0, bu.x, q0.x, q0.y, q0.z);
+      dec_t(1, bu.y, q0.w, q1.x, q1.y);
+      const uint4 q2 = src_pay[cbase + 2 * kWave];
+      dec_t(2, bu.z, q1.z, q1.w, q2.x);
+      dec_t(3, bu.w, q2.y, q2.z, q2.w);
+    }
+  }
+}
+
 } // namespace r2d_coded4
