@@ -972,9 +972,8 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
     const int8_t* ap1 = X + (size_t)agr1 * x_ld + ag * 16u;
     const uint32_t nkt = K >> 6;
     const uint32_t wt0 = tid >> 6, wo0 = (tid & 63u) * 16u;
-    const uint32_t wt1 = (tid + 256u) >> 6, wo1 = ((tid + 256u) & 63u) * 16u;
+    const size_t wp_stride = (size_t)4u * nkt * 1024u;
     const int8_t* wp0 = W_i8 + (size_t)((n0 >> 4) + wt0) * nkt * 1024u + wo0;
-    const int8_t* wp1 = W_i8 + (size_t)((n0 >> 4) + wt1) * nkt * 1024u + wo1;
     const uint32_t sw_col0 = r0 ^ (ag << 3), sw_col1 = r1 ^ (ag << 3), sw_row = ag * 4u;
 
     const float* sp = XS + (size_t)(tid < 128u ? (m0 + tid < M ? m0 + tid : M - 1u) : 0u) * xs_ld;
@@ -1001,7 +1000,7 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
         const r2d_u32x4 ra0 = *(iqr_g4u)ap0;
         const r2d_u32x4 ra1 = *(iqr_g4u)ap1;
         const r2d_u32x4 rw0 = *(iqr_g4u)wp0;
-        const r2d_u32x4 rw1 = *(iqr_g4u)wp1;
+        const r2d_u32x4 rw1 = *(iqr_g4u)(wp0 + wp_stride);
         const float rs = (tid < 128u) ? sp[0] : 0.0f;
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
@@ -1020,6 +1019,17 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
 
     for (uint32_t kt = 0u; kt < kt1; ++kt) {
         const uint32_t buf = kt & 1u, nxt = buf ^ 1u;
+        const bool has_next = (kt + 1u < kt1);
+        r2d_u32x4 ra0{}, ra1{}, rw0{}, rw1{};
+        float rs = 0.0f;
+        if (has_next) {
+            ap0 += 64; ap1 += 64; wp0 += 1024;
+            ra0 = *(iqr_g4u)ap0;
+            ra1 = *(iqr_g4u)ap1;
+            rw0 = *(iqr_g4u)wp0;
+            rw1 = *(iqr_g4u)(wp0 + wp_stride);
+            if (((kt + 1u) & 1u) == 0u && tid < 128u) rs = sp[(kt + 1u) >> 1];
+        }
 
         auto dot_4x4 = [&](const r2d_u32x4& a, const r2d_u32x4& w, int moff, int noff) {
 #pragma unroll
@@ -1050,18 +1060,6 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
                     dot_4x4(a1, w1, 4, 4);
                 }
             }
-        }
-
-        const bool has_next = (kt + 1u < kt1);
-        r2d_u32x4 ra0{}, ra1{}, rw0{}, rw1{};
-        float rs = 0.0f;
-        if (has_next) {
-            ap0 += 64; ap1 += 64; wp0 += 1024; wp1 += 1024;
-            ra0 = *(iqr_g4u)ap0;
-            ra1 = *(iqr_g4u)ap1;
-            rw0 = *(iqr_g4u)wp0;
-            rw1 = *(iqr_g4u)wp1;
-            if (((kt + 1u) & 1u) == 0u && tid < 128u) rs = sp[(kt + 1u) >> 1];
         }
 
         if (kt & 1u) {
