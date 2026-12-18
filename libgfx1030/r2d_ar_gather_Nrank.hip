@@ -512,16 +512,34 @@ __global__ __launch_bounds__(512) void r2d_ar_gather4_pack_push_kernel(
   const int start = b * w;
   const int end = (start + w < tot16) ? (start + w) : tot16;
 
-  for (int step = 1; step <= 3; ++step) {
-    const int dst_rank = rank ^ step;
-    const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
-    int4* dst = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
-    for (int s = 0; s < pk.nseg; ++s) {
-      const int s0 = pk.off16[s], s1 = pk.off16[s + 1];
-      const int lo = start > s0 ? start : s0;
-      const int hi = end < s1 ? end : s1;
-      const int4* src = pk.in[s];
-      for (int k = lo + tid; k < hi; k += 512) r2d_ar_store_nt_i4(&dst[k], r2d_ar_load_nt_i4(&src[k - s0]));
+  int4* dst0 = peers.scratch[((rank ^ 1) < rank) ? (rank ^ 1) : ((rank ^ 1) - 1)] +
+               ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+  int4* dst1 = peers.scratch[((rank ^ 2) < rank) ? (rank ^ 2) : ((rank ^ 2) - 1)] +
+               ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+  int4* dst2 = peers.scratch[((rank ^ 3) < rank) ? (rank ^ 3) : ((rank ^ 3) - 1)] +
+               ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+
+  for (int s = 0; s < pk.nseg; ++s) {
+    const int s0 = pk.off16[s], s1 = pk.off16[s + 1];
+    const int lo = start > s0 ? start : s0;
+    const int hi = end < s1 ? end : s1;
+    const int4* src = pk.in[s];
+    int k = lo + tid;
+    for (; k + 512 < hi; k += 1024) {
+      const int4 v0 = r2d_ar_load_nt_i4(&src[k - s0]);
+      const int4 v1 = r2d_ar_load_nt_i4(&src[k + 512 - s0]);
+      r2d_ar_store_nt_i4(&dst0[k], v0);
+      r2d_ar_store_nt_i4(&dst1[k], v0);
+      r2d_ar_store_nt_i4(&dst2[k], v0);
+      r2d_ar_store_nt_i4(&dst0[k + 512], v1);
+      r2d_ar_store_nt_i4(&dst1[k + 512], v1);
+      r2d_ar_store_nt_i4(&dst2[k + 512], v1);
+    }
+    for (; k < hi; k += 512) {
+      const int4 v = r2d_ar_load_nt_i4(&src[k - s0]);
+      r2d_ar_store_nt_i4(&dst0[k], v);
+      r2d_ar_store_nt_i4(&dst1[k], v);
+      r2d_ar_store_nt_i4(&dst2[k], v);
     }
   }
 }
