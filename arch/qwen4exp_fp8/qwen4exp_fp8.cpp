@@ -324,9 +324,10 @@ struct Model {
     int64_t  sp_cap = 0;
     rad_buf  b_sp_x = 0, b_sp_q8 = 0, b_sp_s8 = 0, b_sp_sg = 0;
     rad_buf  b_sp_ab = 0, b_sp_eids = 0, b_sp_ew = 0, b_sp_k = 0;
-    rad_op   op_rs_ov = 0;
+    rad_op   op_rs_ov = 0, op_rs_fast = 0;
     rad_op   op_ag_moe = 0, op_ag_moe_prot = 0, op_ag_gdn = 0;
-    rad_op   op_ag_qsa = 0, op_ag_qsa_sel = 0, op_ag_h = 0;
+    rad_op   op_ag_qsa = 0, op_ag_qsa_fast = 0;
+    rad_op   op_ag_qsa_sel = 0, op_ag_qsa_sel_fast = 0, op_ag_h = 0;
 };
 
 static bool sp_hc_env_on() {
@@ -709,7 +710,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* Tokens per pass. 2048 is the linear-state checkpoint interval the scheduler clamps the
          * prefill chunk to, so the shipped configuration is one pass. It also sizes four buffers at
          * `rows * top_k`, so a smaller max_tok lowers it. */
-        mc.rows        = g.max_tok < 2048 ? g.max_tok : 2048;
+        const int64_t want_piece = ctx->max_mixed_tok >= 2048 ? ctx->max_mixed_tok : 2048;
+        mc.rows        = g.max_tok < want_piece ? g.max_tok : want_piece;
         /* A piece of a spanned step; `mc.rows` itself grows to the step under
          * --prefill-span-pass step (below, once the span is known). */
         m.piece_rows   = mc.rows;
@@ -2171,6 +2173,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       nullptr, 0),
                         {m.a_x.x}, {m.b_sp_x});
 
+        m.op_rs_fast = rw(b, RAD_OP_OPT(b, "ar_reduce_scatter",
+                                        RAD_PARAMS(RAD_INT("world_size", 4),
+                                                   RAD_RANGE("numel", 256, T * g.n_embd),
+                                                   RAD_STR("dtype", g.dtype),
+                                                   RAD_INT("exact", 1),
+                                                   RAD_INT("overlap", 0)),
+                                        nullptr, 0),
+                          {m.a_x.x}, {m.b_sp_x});
+
         const int64_t ag_hi = std::max(T * g.n_embd, m.sp_cap * HN);
         m.op_ag_moe = rw(b, RAD_OP_OPT(b, "all_gather_pack",
                                        RAD_PARAMS(RAD_INT("world_size", 4),
@@ -2230,6 +2241,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              {m.b_sp_q8, m.b_sp_s8, m.b_sp_k},
                              {m.a_x.q8, m.a_x.s8, m.qsaw.k_all});
 
+            m.op_ag_qsa_fast = rw(b, RAD_OP_OPT(b, "all_gather_pack",
+                                                RAD_PARAMS(RAD_INT("world_size", 4),
+                                                           RAD_RANGE("numel", 16, ag_hi),
+                                                           RAD_STR("dtype", "bf16"),
+                                                           RAD_INT("n_seg", 3),
+                                                           RAD_INT("overlap", 0),
+                                                           RAD_INT("n0", g.n_embd), RAD_STR("d0", "i8"),
+                                                           RAD_INT("n1", ng), RAD_STR("d1", "f32"),
+                                                           RAD_INT("n2", m.qsacfg.head_dim), RAD_STR("d2", "bf16")),
+                                                nullptr, 0),
+                                  {m.b_sp_q8, m.b_sp_s8, m.b_sp_k},
+                                  {m.a_x.q8, m.a_x.s8, m.qsaw.k_all});
+
             m.op_ag_qsa_sel = rw(b, RAD_OP_OPT(b, "all_gather_pack",
                                                RAD_PARAMS(RAD_INT("world_size", 4),
                                                           RAD_RANGE("numel", 16, ag_hi),
@@ -2242,6 +2266,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                nullptr, 0),
                                  {m.qsaw.sel_part, m.qsaw.nsel_part, m.qsaw.sequ_part},
                                  {m.qsaw.sel, m.qsaw.nsel, m.qsaw.sequ});
+
+            m.op_ag_qsa_sel_fast = rw(b, RAD_OP_OPT(b, "all_gather_pack",
+                                                    RAD_PARAMS(RAD_INT("world_size", 4),
+                                                               RAD_RANGE("numel", 16, ag_hi),
+                                                               RAD_STR("dtype", "bf16"),
+                                                               RAD_INT("n_seg", 3),
+                                                               RAD_INT("overlap", 0),
+                                                               RAD_INT("n0", m.qsacfg.topk + 1), RAD_STR("d0", "i32"),
+                                                               RAD_INT("n1", 1), RAD_STR("d1", "i32"),
+                                                               RAD_INT("n2", 1), RAD_STR("d2", "i32")),
+                                                    nullptr, 0),
+                                      {m.qsaw.sel_part, m.qsaw.nsel_part, m.qsaw.sequ_part},
+                                      {m.qsaw.sel, m.qsaw.nsel, m.qsaw.sequ});
         }
 
         m.op_ag_h = rw(b, RAD_OP_OPT(b, "all_gather_pack",
@@ -2249,13 +2286,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                 RAD_RANGE("numel", 16, ag_hi),
                                                 RAD_STR("dtype", "bf16"),
                                                 RAD_INT("n_seg", 1),
-                                                RAD_INT("overlap", 1),
+                                                RAD_INT("overlap", 0),
                                                 RAD_INT("n0", HN), RAD_STR("d0", g.dtype)),
                                      nullptr, 0),
                        {m.b_h}, {m.b_h});
 
-        m.sp_hc_on = m.op_rs_ov && m.op_ag_moe && m.op_ag_moe_prot && m.op_ag_gdn && m.op_ag_h &&
-                     (!m.qsaw.qk || (m.op_ag_qsa && m.op_ag_qsa_sel));
+        m.sp_hc_on = m.op_rs_ov && m.op_rs_fast && m.op_ag_moe && m.op_ag_moe_prot && m.op_ag_gdn &&
+                     m.op_ag_h &&
+                     (!m.qsaw.qk || (m.op_ag_qsa && m.op_ag_qsa_fast &&
+                                     m.op_ag_qsa_sel && m.op_ag_qsa_sel_fast));
     }
     return RAD_OK;
 }
@@ -2536,7 +2575,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     auto sp0 = [&](int64_t p) { return p * m.sp_cap; };
     auto rp  = [&](int64_t p) { return r0(p) + (int64_t)g.rank * sr(p); };
     auto issue_rs = [&](int64_t p) {
-        RAD_ISSUE_N(c, m.op_rs_ov, rn(p) * g.n_embd,
+        RAD_ISSUE_N(c, p == 0 ? m.op_rs_ov : m.op_rs_fast, rn(p) * g.n_embd,
                     brow_slice(m.a_x.x, r0(p), rn(p), g.n_embd),
                     brow_slice(m.b_sp_x, sp0(p), sr(p), g.n_embd));
     };
@@ -2553,7 +2592,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         const int64_t s = sr(p), q = sp0(p), r = r0(p), nn = rn(p);
         const int64_t ne = g.n_embd, ng = ne / RAD_SCALE_GROUP, hd = m.qsacfg.head_dim;
         const int64_t tot_bf16 = (s * (ne * 1 + ng * 4 + hd * 2) + 1) / 2;
-        RAD_ISSUE_N(c, m.op_ag_qsa, tot_bf16,
+        RAD_ISSUE_N(c, p == 0 ? m.op_ag_qsa : m.op_ag_qsa_fast, tot_bf16,
                     brow_slice(m.b_sp_q8, q, s, ne), brow_slice(m.a_x.q8,    r, nn, ne),
                     brow_slice(m.b_sp_s8, q, s, ng), brow_slice(m.a_x.s8,    r, nn, ng),
                     brow_slice(m.b_sp_k,  q, s, hd), brow_slice(m.qsaw.k_all, r, nn, hd));
@@ -2561,7 +2600,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     auto issue_ag_qsa_sel = [&](int64_t p) {
         const int64_t s = sr(p), r = r0(p), nn = rn(p), tk = m.qsacfg.topk;
         const int64_t tot_bf16 = (s * ((tk + 1) * 4 + 4 + 4) + 1) / 2;
-        RAD_ISSUE_N(c, m.op_ag_qsa_sel, tot_bf16,
+        RAD_ISSUE_N(c, p == 0 ? m.op_ag_qsa_sel : m.op_ag_qsa_sel_fast, tot_bf16,
                     brows(m.qsaw.sel_part, s),  brow_slice(m.qsaw.sel,  r, nn, tk + 1),
                     brows(m.qsaw.nsel_part, s), brow_slice(m.qsaw.nsel, r, nn, 1),
                     brows(m.qsaw.sequ_part, s), brow_slice(m.qsaw.sequ, r, nn, 1));

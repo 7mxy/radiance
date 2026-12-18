@@ -1005,9 +1005,10 @@ extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
         tot_bytes    += nb_in;
     }
     if (tot_bytes / 16 > in->slot16) return R2D_NO(RAD_E_SCRATCH);
+    const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
-    const int nb = cfgv.nblocks > 0 ? cfgv.nblocks : 16;
+    const int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 16 : 48);
     const long gate = link_gate(a);
     R2D_TRY("ar_gather_pack_4rank_coarse",
         r2d_ar_gather_pack_4rank_coarse(
