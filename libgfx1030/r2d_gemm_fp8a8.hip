@@ -1502,7 +1502,7 @@ void r2d_gemm_i8a8_pf_dot4_kernel(
 
     const int nk = K / 64;
     for (int kt = 0; kt < nk; ++kt) {
-        lds_barrier();
+        if (kt) lds_barrier();
 #pragma unroll
         for (int t = 0; t < 4; ++t) sA[ag * 4 + t][asw_col] = ra[t];
         sW[wk0 + 0][wn0] = rw0[0]; sW[wk0 + 1][wn0] = rw0[1];
@@ -1566,6 +1566,197 @@ void r2d_gemm_i8a8_pf_dot4_kernel(
                     acc[im][in] = fmaf((float)tmp[im][in], as * ws[in], acc[im][in]);
                     tmp[im][in] = 0;
                 }
+            }
+        }
+    }
+
+    const int mbase = m0 + wm * 32 + lm * 4;
+    const int ncol0 = n0 + wn * 32 + ln * 4;
+    const int ncol1 = ncol0 + 16;
+    if (m0 + wm * 32 + 32 <= M) {
+#pragma unroll
+        for (int im = 0; im < 4; ++im) {
+            __hip_bfloat16* rp = C + (size_t)(mbase + im) * c_ld;
+            *(i8pf_g2uw)(rp + ncol0) = i8pf_v2u{ bf16x2_rne_nan(acc[im][0], acc[im][1]),
+                                                 bf16x2_rne_nan(acc[im][2], acc[im][3]) };
+            *(i8pf_g2uw)(rp + ncol1) = i8pf_v2u{ bf16x2_rne_nan(acc[im][4], acc[im][5]),
+                                                 bf16x2_rne_nan(acc[im][6], acc[im][7]) };
+        }
+    } else {
+#pragma unroll
+        for (int im = 0; im < 4; ++im) {
+            const int m = mbase + im;
+            if (m < M) {
+                __hip_bfloat16* rp = C + (size_t)m * c_ld;
+                *(i8pf_g2uw)(rp + ncol0) = i8pf_v2u{ bf16x2_rne_nan(acc[im][0], acc[im][1]),
+                                                     bf16x2_rne_nan(acc[im][2], acc[im][3]) };
+                *(i8pf_g2uw)(rp + ncol1) = i8pf_v2u{ bf16x2_rne_nan(acc[im][4], acc[im][5]),
+                                                     bf16x2_rne_nan(acc[im][6], acc[im][7]) };
+            }
+        }
+    }
+}
+
+/* Narrow 64x64x64 double-buffered tile (128 threads, 2x2 waves, 4x8 thread tile, 7w/SIMD, 16.5 KB LDS). */
+template <int SB>
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(4, 8)))
+void r2d_gemm_i8a8_pf_dot4_64_kernel(
+        const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
+        const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
+        __hip_bfloat16* __restrict__ C, int M, int K, int N, int a_ld, int sa_ld, int c_ld) {
+    constexpr int TPG = SB / 64;
+    __shared__ __attribute__((aligned(16))) uint32_t sA[2][16][64];
+    __shared__ __attribute__((aligned(16))) uint32_t sW[2][16][64];
+    __shared__ float sS[2][64];
+
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int wm = wave >> 1, wn = wave & 1;
+    const int lm = lane >> 2, ln = lane & 3;
+
+    int m0, n0;
+    fp8_tiled_origin(64, 64, &m0, &n0);
+
+    const int ar0 = tid >> 2, ag = tid & 3;
+    const int agr0 = m0 + ar0 < M ? m0 + ar0 : M - 1;
+    const int agr1 = m0 + ar0 + 32 < M ? m0 + ar0 + 32 : M - 1;
+    const uint8_t* ap0 = A + (size_t)agr0 * a_ld + ag * 16;
+    const long a_step32 = (long)(agr1 - agr0) * a_ld;
+    const int asw0 = ar0 ^ (ag << 3);
+
+    const int wc0 = tid, wt0 = wc0 >> 6, wo0 = (wc0 & 63) * 16;
+    const int wc1 = tid + 128, wt1 = wc1 >> 6, wo1 = (wc1 & 63) * 16;
+    const uint8_t* wp0 = W + (size_t)((n0 >> 4) + wt0) * (size_t)(K >> 6) * 1024 + wo0;
+    const uint8_t* wp1 = W + (size_t)((n0 >> 4) + wt1) * (size_t)(K >> 6) * 1024 + wo1;
+
+    const int wh0 = wo0 >> 9, wrow0 = (wo0 >> 5) & 15, wf0 = (wo0 & 31) >> 3;
+    const int wh1 = wo1 >> 9, wrow1 = (wo1 >> 5) & 15, wf1 = (wo1 & 31) >> 3;
+    const int wn0 = (wt0 * 16 + wrow0) ^ ((wf0 >> 1) << 4), wk0 = wf0 * 4 + wh0 * 2;
+    const int wn1 = (wt1 * 16 + wrow1) ^ ((wf1 >> 1) << 4), wk1 = wf1 * 4 + wh1 * 2;
+
+    const float* sp = Ascale + (size_t)(tid < 64 ? (m0 + tid < M ? m0 + tid : M - 1) : 0) * sa_ld;
+    const int nkb = K / SB;
+    const uint16_t* wsp0 = Ws + (size_t)((n0 >> 4) + wn * 2) * (size_t)nkb * 16 + ln * 4;
+    const uint16_t* wsp1 = wsp0 + (size_t)nkb * 16;
+
+    float acc[4][8];
+    int tmp[4][8];
+#pragma unroll
+    for (int im = 0; im < 4; ++im) {
+#pragma unroll
+        for (int in = 0; in < 8; ++in) {
+            acc[im][in] = 0.0f;
+            tmp[im][in] = 0;
+        }
+    }
+
+    r2d_u32x4 ra0 = *(i8pf_g4u)ap0;
+    r2d_u32x4 ra1 = *(i8pf_g4u)(ap0 + a_step32);
+    r2d_u32x4 rw0 = *(i8pf_g4u)wp0;
+    r2d_u32x4 rw1 = *(i8pf_g4u)wp1;
+    float rs = (tid < 64) ? sp[0] : 0.0f;
+
+    const int a_col0 = wm * 32 + lm * 4;
+    const int w_col0 = wn * 32 + ln * 4;
+    const int w_col1 = w_col0 + 16;
+
+    const int nk = K / 64;
+    if (nk > 0) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            sA[0][ag * 4 + t][asw0] = ra0[t];
+            sA[0][ag * 4 + t][asw0 + 32] = ra1[t];
+        }
+        sW[0][wk0 + 0][wn0] = rw0[0]; sW[0][wk0 + 1][wn0] = rw0[1];
+        sW[0][wk0 + 4][wn0] = rw0[2]; sW[0][wk0 + 5][wn0] = rw0[3];
+        sW[0][wk1 + 0][wn1] = rw1[0]; sW[0][wk1 + 1][wn1] = rw1[1];
+        sW[0][wk1 + 4][wn1] = rw1[2]; sW[0][wk1 + 5][wn1] = rw1[3];
+        if (tid < 64) sS[0][tid] = rs;
+        lds_barrier();
+        if (nk > 1) {
+            ap0 += 64;
+            wp0 += 1024; wp1 += 1024;
+            ra0 = *(i8pf_g4u)ap0;
+            ra1 = *(i8pf_g4u)(ap0 + a_step32);
+            rw0 = *(i8pf_g4u)wp0;
+            rw1 = *(i8pf_g4u)wp1;
+            if ((1 % TPG) == 0 && tid < 64) rs = sp[1 / TPG];
+        }
+    }
+
+    for (int kt = 0; kt < nk; ++kt) {
+        const int buf = kt & 1, nxt = buf ^ 1, sbuf = (kt / TPG) & 1;
+
+#pragma unroll 1
+        for (int kg = 0; kg < 4; ++kg) {
+            const uint32_t* pa  = &sA[buf][kg * 4][a_col0 ^ (kg << 3)];
+            const uint32_t* pw0 = &sW[buf][kg * 4][w_col0 ^ ((kg >> 1) << 4)];
+            const uint32_t* pw1 = &sW[buf][kg * 4][w_col1 ^ ((kg >> 1) << 4)];
+#pragma unroll 1
+            for (int t = 0; t < 4; ++t) {
+                const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa + t * 64);
+                {
+                    const r2d_u32x4 w0 = *(const r2d_u32x4*)(pw0 + t * 64);
+#pragma unroll
+                    for (int im = 0; im < 4; ++im)
+#pragma unroll
+                        for (int in = 0; in < 4; ++in)
+                            tmp[im][in] = r2d_sdot4((int)a4[im], (int)w0[in], tmp[im][in]);
+                }
+                {
+                    const r2d_u32x4 w1 = *(const r2d_u32x4*)(pw1 + t * 64);
+#pragma unroll
+                    for (int im = 0; im < 4; ++im)
+#pragma unroll
+                        for (int in = 0; in < 4; ++in)
+                            tmp[im][in + 4] = r2d_sdot4((int)a4[im], (int)w1[in], tmp[im][in + 4]);
+                }
+            }
+        }
+
+        if ((kt % TPG) == TPG - 1) {
+            const int g = kt / TPG;
+            const i8pf_v2u rws0 = *(i8pf_g2u)(wsp0 + (size_t)g * 16);
+            const i8pf_v2u rws1 = *(i8pf_g2u)(wsp1 + (size_t)g * 16);
+            float ws[8];
+            ws[0] = __uint_as_float(rws0[0] << 16);
+            ws[1] = __uint_as_float(rws0[0] & 0xFFFF0000u);
+            ws[2] = __uint_as_float(rws0[1] << 16);
+            ws[3] = __uint_as_float(rws0[1] & 0xFFFF0000u);
+            ws[4] = __uint_as_float(rws1[0] << 16);
+            ws[5] = __uint_as_float(rws1[0] & 0xFFFF0000u);
+            ws[6] = __uint_as_float(rws1[1] << 16);
+            ws[7] = __uint_as_float(rws1[1] & 0xFFFF0000u);
+#pragma unroll
+            for (int im = 0; im < 4; ++im) {
+                const float as = sS[sbuf][a_col0 + im];
+#pragma unroll
+                for (int in = 0; in < 8; ++in) {
+                    acc[im][in] = fmaf((float)tmp[im][in], as * ws[in], acc[im][in]);
+                    tmp[im][in] = 0;
+                }
+            }
+        }
+
+        if (kt + 1 < nk) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                sA[nxt][ag * 4 + t][asw0] = ra0[t];
+                sA[nxt][ag * 4 + t][asw0 + 32] = ra1[t];
+            }
+            sW[nxt][wk0 + 0][wn0] = rw0[0]; sW[nxt][wk0 + 1][wn0] = rw0[1];
+            sW[nxt][wk0 + 4][wn0] = rw0[2]; sW[nxt][wk0 + 5][wn0] = rw0[3];
+            sW[nxt][wk1 + 0][wn1] = rw1[0]; sW[nxt][wk1 + 1][wn1] = rw1[1];
+            sW[nxt][wk1 + 4][wn1] = rw1[2]; sW[nxt][wk1 + 5][wn1] = rw1[3];
+            if (((kt + 1) % TPG) == 0 && tid < 64) sS[((kt + 1) / TPG) & 1][tid] = rs;
+            lds_barrier();
+            if (kt + 2 < nk) {
+                ap0 += 64;
+                wp0 += 1024; wp1 += 1024;
+                ra0 = *(i8pf_g4u)ap0;
+                ra1 = *(i8pf_g4u)(ap0 + a_step32);
+                rw0 = *(i8pf_g4u)wp0;
+                rw1 = *(i8pf_g4u)wp1;
+                if (((kt + 2) % TPG) == 0 && tid < 64) rs = sp[(kt + 2) / TPG];
             }
         }
     }
@@ -1778,13 +1969,24 @@ static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K,
     auto W = (const uint8_t*)wq; auto Ws = (const uint16_t*)ws;
     auto C = (__hip_bfloat16*)c;
     hipStream_t st = (hipStream_t)stream;
-    const dim3 grid((unsigned)(N / 128), (unsigned)((M + 63) / 64));
-    if (sb == 256) {
-        hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<256>), grid, dim3(256), 0, st,
-                           A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+    if (N <= 512 && ((N / 128) * ((M + 63) / 64)) < 128) {
+        const dim3 grid64((unsigned)(N / 64), (unsigned)((M + 63) / 64));
+        if (sb == 256) {
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_64_kernel<256>), grid64, dim3(128), 0, st,
+                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+        } else {
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_64_kernel<128>), grid64, dim3(128), 0, st,
+                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+        }
     } else {
-        hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<128>), grid, dim3(256), 0, st,
-                           A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+        const dim3 grid((unsigned)(N / 128), (unsigned)((M + 63) / 64));
+        if (sb == 256) {
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<256>), grid, dim3(256), 0, st,
+                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+        } else {
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<128>), grid, dim3(256), 0, st,
+                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+        }
     }
     return hipGetLastError() == hipSuccess ? 0 : -5;
 }

@@ -1430,7 +1430,7 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
         return;
     }
 
-    __shared__ __attribute__((aligned(16))) uint32_t sA[32][64];
+    __shared__ __attribute__((aligned(16))) uint32_t sA[2][32][64];
     __shared__ __attribute__((aligned(16))) uint32_t sW[32][128];
     __shared__ __attribute__((aligned(16))) uint32_t sP[8][32][4];
     __shared__ int32_t s_tok[128];
@@ -1520,6 +1520,12 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
             a_loc0 = *(iqr_g4)(asrc0 + koff);
             a_loc1 = *(iqr_g4)(asrc0 + koff + 16u);
         }
+        v4u a_hi0{ 0u, 0u, 0u, 0u }, a_hi1{ 0u, 0u, 0u, 0u };
+        if (has_hi && w_act1 && aok1) {
+            const uint32_t koff = kb * 128u;
+            a_hi0 = *(iqr_g4)(asrc1 + koff);
+            a_hi1 = *(iqr_g4)(asrc1 + koff + 16u);
+        }
         const float xs_loc = (tid < 128u && aok_t) ? astp[kb >> ash] : 0.0f;
         if (sp_ok) {
             const v4u pv = *(const v4u*)&sP[(wave + 7u) & 7u][lane][0];
@@ -1556,10 +1562,16 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
             }
         }
         if (w_act0) {
-            sA[ak + 0u][ax] = a_loc0[0]; sA[ak + 1u][ax] = a_loc0[1];
-            sA[ak + 2u][ax] = a_loc0[2]; sA[ak + 3u][ax] = a_loc0[3];
-            sA[ak + 4u][ax] = a_loc1[0]; sA[ak + 5u][ax] = a_loc1[1];
-            sA[ak + 6u][ax] = a_loc1[2]; sA[ak + 7u][ax] = a_loc1[3];
+            sA[0][ak + 0u][ax] = a_loc0[0]; sA[0][ak + 1u][ax] = a_loc0[1];
+            sA[0][ak + 2u][ax] = a_loc0[2]; sA[0][ak + 3u][ax] = a_loc0[3];
+            sA[0][ak + 4u][ax] = a_loc1[0]; sA[0][ak + 5u][ax] = a_loc1[1];
+            sA[0][ak + 6u][ax] = a_loc1[2]; sA[0][ak + 7u][ax] = a_loc1[3];
+        }
+        if (has_hi && w_act1) {
+            sA[1][ak + 0u][ax] = a_hi0[0]; sA[1][ak + 1u][ax] = a_hi0[1];
+            sA[1][ak + 2u][ax] = a_hi0[2]; sA[1][ak + 3u][ax] = a_hi0[3];
+            sA[1][ak + 4u][ax] = a_hi1[0]; sA[1][ak + 5u][ax] = a_hi1[1];
+            sA[1][ak + 6u][ax] = a_hi1[2]; sA[1][ak + 7u][ax] = a_hi1[3];
         }
         if (tid < 128u) s_xs[tid] = xs_loc;
         lds_barrier();
@@ -1578,7 +1590,7 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
         const uint32_t a_row_base = wm * 8u + ty * 4u;
         const uint32_t w_col0 = tx * 4u;
         const uint32_t w_col1 = w_col0 + 64u;
-        auto run_dot = [&](float (&out)[4][8], float (&corr)[4], uint32_t xs_off) {
+        auto run_dot = [&](float (&out)[4][8], float (&corr)[4], uint32_t xs_off, uint32_t abuf) {
             int acc[4][8];
 #pragma unroll
             for (uint32_t r = 0; r < 4u; ++r)
@@ -1596,7 +1608,7 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
 #pragma unroll 1
             for (uint32_t kp = 0u; kp < 32u; ++kp) {
                 const uint32_t xora = kp & 24u, xorb = (kp & 7u) << 2;
-                const v4u av = *(const v4u*)&sA[kp][a_row_base ^ xora];
+                const v4u av = *(const v4u*)&sA[abuf][kp][a_row_base ^ xora];
                 const v4u b0 = *(const v4u*)&sW[kp][w_col0 ^ xorb];
                 const v4u b1 = *(const v4u*)&sW[kp][w_col1 ^ xorb];
                 mma_half(av, b0, 0u);
@@ -1621,24 +1633,8 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
             }
         };
 
-        if (w_act0) run_dot(out0, corr0, 0u);
-        if (has_hi) {
-            v4u a_hi0{ 0u, 0u, 0u, 0u }, a_hi1{ 0u, 0u, 0u, 0u };
-            if (w_act1 && aok1) {
-                const uint32_t koff = kb * 128u;
-                a_hi0 = *(iqr_g4)(asrc1 + koff);
-                a_hi1 = *(iqr_g4)(asrc1 + koff + 16u);
-            }
-            lds_barrier();
-            if (w_act1) {
-                sA[ak + 0u][ax] = a_hi0[0]; sA[ak + 1u][ax] = a_hi0[1];
-                sA[ak + 2u][ax] = a_hi0[2]; sA[ak + 3u][ax] = a_hi0[3];
-                sA[ak + 4u][ax] = a_hi1[0]; sA[ak + 5u][ax] = a_hi1[1];
-                sA[ak + 6u][ax] = a_hi1[2]; sA[ak + 7u][ax] = a_hi1[3];
-            }
-            lds_barrier();
-            if (w_act1) run_dot(out1, corr1, 64u);
-        }
+        if (w_act0) run_dot(out0, corr0, 0u, 0u);
+        if (has_hi && w_act1) run_dot(out1, corr1, 64u, 1u);
         nflush = do_flush ? 0u : (nflush + 1u);
     }
 
