@@ -189,6 +189,8 @@ struct HyperConn {
                   rad_buf x_sp, rad_buf q8_sp, rad_buf s8_sp, int64_t sp0) const;
 
     void read (RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
+    void read_sp(RadCtx* c_, int64_t r_h, int64_t rows,
+                 rad_buf x_sp, rad_buf q8_sp, rad_buf s8_sp, int64_t sp0) const;
     void write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
     void write_sp(RadCtx* c_, int64_t r_h, int64_t rows, rad_buf x_sp, int64_t sp0) const;
     /* The read over rows [0, T), in pieces of Config::read_rows where it is set; one read
@@ -510,6 +512,23 @@ inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) con
                                    : RAD_NONE,
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, r0, rows,
                                                 scale_groups(g.n_embd)) : RAD_NONE);
+}
+
+inline void HyperConn::read_sp(RadCtx* c_, int64_t r_h, int64_t rows,
+                               rad_buf x_sp, rad_buf q8_sp, rad_buf s8_sp,
+                               int64_t sp0) const {
+    const int64_t HN = hn();
+    RAD_ISSUE_N(c_, op_read, rows,
+                brow_slice(w.h, r_h, rows, HN), RAD_W(w_norm), RAD_W(w_down), RAD_W(w_up),
+                c.inject ? RAD_W(w_inj) : RAD_NONE,
+                brow_slice(x_sp, sp0, rows, g.n_embd),
+                c.inject ? brow_slice(w.inj, r_h, rows, c.hc) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(q8_sp, sp0, rows, g.n_embd) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(s8_sp, sp0, rows, scale_groups(g.n_embd))
+                                   : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(q8_sp, sp0, rows, g.n_embd) : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(s8_sp, sp0, rows, scale_groups(g.n_embd))
+                                   : RAD_NONE);
 }
 
 /* ================================================================== control-vector steering

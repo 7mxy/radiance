@@ -2301,6 +2301,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      m.op_ag_h &&
                      (!m.qsaw.qk || (m.op_ag_qsa && m.op_ag_qsa_fast &&
                                      m.op_ag_qsa_sel && m.op_ag_qsa_sel_fast));
+
+        if (m.sp_hc_on && m.have_mtp && m.mtp.attn.w.h.q8 && m.mtp.attn.w.h.s8 && m.mtp.attn.w.h.x) {
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.mtp.attn.w.h.x));
+            const rad_buf sp_wr[3] = { m.b_sp_x, m.b_sp_q8, m.b_sp_s8 };
+            RAD_ARCH_TRY(rad_op_writes(b, m.mtp.hc_attn.op_read, sp_wr, 3));
+            const int64_t mtp_ag_hi = std::max(T * g.n_embd,
+                                               (2 * m.sp_cap) * (g.n_embd * 3 / 2 + ng * 2 + 16));
+            m.mtp.op_ag_hist = rw(b, RAD_OP_OPT(b, "all_gather_pack",
+                                                RAD_PARAMS(RAD_INT("world_size", 4),
+                                                           RAD_RANGE("numel", 16, mtp_ag_hi),
+                                                           RAD_STR("dtype", "bf16"),
+                                                           RAD_INT("n_seg", 3),
+                                                           RAD_INT("overlap", 0),
+                                                           RAD_INT("n0", g.n_embd), RAD_STR("d0", "i8"),
+                                                           RAD_INT("n1", ng),       RAD_STR("d1", "f32"),
+                                                           RAD_INT("n2", g.n_embd), RAD_STR("d2", "bf16")),
+                                                nullptr, 0),
+                                  {m.b_sp_q8, m.b_sp_s8, m.b_sp_x},
+                                  {m.mtp.attn.w.h.q8, m.mtp.attn.w.h.s8, m.mtp.attn.w.h.x});
+            m.mtp.sp_q8 = m.b_sp_q8;
+            m.mtp.sp_s8 = m.b_sp_s8;
+            m.mtp.sp_x  = m.b_sp_x;
+            m.mtp.sp_rows_cap = 2 * m.sp_cap;
+        }
     }
     return RAD_OK;
 }

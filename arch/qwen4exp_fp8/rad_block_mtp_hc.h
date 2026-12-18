@@ -153,6 +153,9 @@ struct MtpHcBlock {
     MoeQ       mlp{};
 
     rad_op op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
+    rad_op  op_ag_hist = 0;
+    rad_buf sp_x = 0, sp_q8 = 0, sp_s8 = 0;
+    int64_t sp_rows_cap = 0;
     /* The selected draft calibration also records the bf16 attention input shared by
      * qg/k/v, independently of the expert gate's later input. */
     rad_buf b_attn_gram = 0;
@@ -457,6 +460,36 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     mrows.step(c, batch, w.e, T);
     if (op_embed_ar)
         RAD_ISSUE_N(c, op_embed_ar, (int64_t)T * g.n_embd, brows(w.e, T), RAD_NONE);
+
+    if (r < 0 && batch->n_draft_out <= 0 && !tap_history && g.world == 4 &&
+        op_ag_hist && sp_x && sp_q8 && sp_s8 &&
+        T >= 256 && (T % 4) == 0 && (T / 4) <= sp_rows_cap) {
+        const int64_t sr = T / 4;
+        const int64_t r0 = (int64_t)g.rank * sr;
+        const int64_t HN = hc_attn.hn();
+        const int64_t ng = scale_groups(g.n_embd);
+        RAD_ISSUE_N(c, op_enter, sr,
+                    brow_slice(w.hin, r0, sr, HN), brow_slice(w.e, r0, sr, g.n_embd),
+                    RAD_W(w_pre_h), RAD_W(w_pre_e), RAD_W(w_fc_h), RAD_W(w_fc_e),
+                    brow_slice(w.hw, r0, sr, HN));
+        const int64_t piece = hc_attn.c.read_rows;
+        if (piece <= 0 || sr <= piece) {
+            hc_attn.read_sp(c, r0, sr, sp_x, sp_q8, sp_s8, 0);
+        } else {
+            for (int64_t off = 0; off < sr; off += piece) {
+                const int64_t n = sr - off < piece ? sr - off : piece;
+                hc_attn.read_sp(c, r0 + off, n, sp_x, sp_q8, sp_s8, off);
+            }
+        }
+        const int64_t tot_bf16 = (sr * (g.n_embd * 1 + ng * 4 + g.n_embd * 2) + 1) / 2;
+        RAD_ISSUE_N(c, op_ag_hist, tot_bf16,
+                    brow_slice(sp_q8, 0, sr, g.n_embd), brows(attn.w.h.q8, T),
+                    brow_slice(sp_s8, 0, sr, ng),       brows(attn.w.h.s8, T),
+                    brow_slice(sp_x,  0, sr, g.n_embd), brows(attn.w.h.x,  T));
+        qsa.store(c, attn.w.h, batch);
+        attn.store_kv(c, batch);
+        return;
+    }
 
     RAD_ISSUE(c, op_enter, brows(w.hin, T), brows(w.e, T), RAD_W(w_pre_h), RAD_W(w_pre_e),
               RAD_W(w_fc_h), RAD_W(w_fc_e), brows(w.hw, T));
