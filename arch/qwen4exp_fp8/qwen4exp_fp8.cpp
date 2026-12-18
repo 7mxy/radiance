@@ -1160,7 +1160,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * activation by 256 bytes, which on Flash-Next at four ranks slows the MoE gather by 73 % and
      * a prefill by 3 %. Every step that reads it rewrites it (pipe_bounds). */
     if (m.span_on)
-        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {12});
+        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {16});
     /* Under a span every connection reads a step wider than a pass a pass at a time
      * (HyperConn::read_pieces, and the pipelined step's own reads), so the reads are declared no
      * wider than a pass and their scratch is sized for that band. */
@@ -2336,13 +2336,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * including the embedding's; none carries an arrival counter; and the one buffer it touches is out
  * of the sharing pool (declare). The collectives there are declared at `overlap` 1, whose rows
  * leave the CUs to the work beside them. */
+static inline int64_t pipe_piece_rows(int64_t T, int64_t piece_rows) {
+    if (T < 2 * piece_rows) {
+        int64_t r = ((T + 1) / 2 + 63) & ~63LL;
+        if (r >= T) r = ((T + 1) / 2 + 15) & ~15LL;
+        if (r > 0 && r < T && r <= piece_rows) return r;
+    }
+    return piece_rows;
+}
+
+static inline bool pipe_ckpt_ok(const RadBatch* batch, int64_t T, int64_t R) {
+    return batch->ckpt_cut <= 0 ||
+           (batch->ckpt_cut >= R && batch->ckpt_cut < T && batch->ckpt_cu != nullptr);
+}
+
 static bool pipelined(const Model& m, const RadBatch* batch) {
     const int64_t T = batch->n_tok;
     const int64_t R = m.piece_rows;
     if (!m.pipe_on || R <= 0) return false;
+    const int64_t R_eff = pipe_piece_rows(T, R);
     if (T <= R &&
         !(T >= 1024 && batch->phase == RAD_PHASE_PREFILL && batch->n_seq == 1 &&
-          batch->n_tok_decode == 0 && batch->ckpt_cut <= 0))
+          batch->n_tok_decode == 0 && pipe_ckpt_ok(batch, T, R_eff)))
         return false;
     if (m.moecfg.calib || m.calib.on || dbg_resid_on() || !m.op_embed_ar) return false;
     for (const Layer& l : m.layers) {
@@ -2373,15 +2388,6 @@ static void mix_ar_piece(void* u, int64_t r0, int64_t n) {
  * step's cu_seqlens. Both are issued on the step's stream ahead of every layer by each step of one
  * sequence wider than a pass, since the buffer is a transient (declare). Null where no step can be
  * wider than a pass (no b_pipe_cu) or the pinned copy could not be allocated. */
-static inline int64_t pipe_piece_rows(int64_t T, int64_t piece_rows) {
-    if (T < 2 * piece_rows) {
-        int64_t r = ((T + 1) / 2 + 63) & ~63LL;
-        if (r >= T) r = ((T + 1) / 2 + 15) & ~15LL;
-        if (r > 0 && r < T && r <= piece_rows) return r;
-    }
-    return piece_rows;
-}
-
 static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     if (!m.b_pipe_cu) return nullptr;
     const size_t pr = (size_t)(m.piece_rows > 0 ? m.piece_rows : 2048);
@@ -2412,9 +2418,9 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     };
     if (batch->n_seq == 1) {
         const int64_t T = batch->n_tok;
+        const int64_t R = pipe_piece_rows(T, m.piece_rows);
         if (T > m.piece_rows ||
-            (T >= 1024 && batch->phase == RAD_PHASE_PREFILL && batch->ckpt_cut <= 0)) {
-            const int64_t R = pipe_piece_rows(T, m.piece_rows);
+            (T >= 1024 && batch->phase == RAD_PHASE_PREFILL && pipe_ckpt_ok(batch, T, R))) {
             const int32_t* rp = pair_for(R);
             const size_t rem = (size_t)(T % m.piece_rows);
             if (!rp ||
@@ -2424,6 +2430,11 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
             if (rem > 0 &&
                 rad_memcpy_async(d + 3, m.pipe_cu_h + 2 + 2 * rem, 2 * sizeof(int32_t), s) != RAD_OK)
                 return nullptr;
+            if (batch->ckpt_cut > R && batch->ckpt_cut < T && batch->ckpt_cu) {
+                if (rad_memcpy_async(d + 11, rp + 1, sizeof(int32_t), s) != RAD_OK ||
+                    rad_memcpy_async(d + 12, batch->ckpt_cu + 1, 2 * sizeof(int32_t), s) != RAD_OK)
+                    return nullptr;
+            }
             const int64_t rn0 = R;
             const int64_t rn1 = T - R;
             const int64_t rn1_pad = (rn1 + 31) & ~31LL;
@@ -2527,8 +2538,10 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     /* The delta net runs a piece at a time over the bounds (ArPieces::cu) in a step of one
      * prefill sequence in two pieces. */
     const int32_t* gcu = pcu && K == 2 && batch->n_seq == 1 &&
-                         batch->phase == RAD_PHASE_PREFILL && batch->ckpt_cut <= 0
+                         batch->phase == RAD_PHASE_PREFILL && pipe_ckpt_ok(batch, T, R)
                        ? pcu : nullptr;
+    const int32_t* gcu_ck = (gcu && batch->ckpt_cut > R && batch->ckpt_cut < T && batch->ckpt_cu)
+                          ? (pcu + 11) : nullptr;
 
     const bool wfuse = !m.calib.on && !m.moecfg.calib && !dbg_resid_on();
 
@@ -2538,14 +2551,14 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     bool sp_hc_ok = sp_hc_env_on() && m.sp_hc_on && K == 2 && sp_start < n &&
                     gcu != nullptr && pcu != nullptr && wfuse &&
                     batch->phase == RAD_PHASE_PREFILL && batch->n_seq == 1 &&
-                    batch->n_tok_decode == 0 && batch->ckpt_cut <= 0 &&
+                    batch->n_tok_decode == 0 && pipe_ckpt_ok(batch, T, R) &&
                     !batch->control_vector && !rope_mixed(batch) &&
                     rn(0) >= 32 && (rn(0) % 32) == 0 &&
                     rn(1) >= 96 && (r0(1) + rn_pad(1)) <= g.max_tok &&
                     (rn_pad(0) / 4) <= m.sp_cap && (rn_pad(1) / 4) <= m.sp_cap;
     if (sp_hc_ok) {
         ArPieces chk_pc{};
-        chk_pc.rows = R; chk_pc.done = mix_rs_piece; chk_pc.cu = gcu;
+        chk_pc.rows = R; chk_pc.done = mix_rs_piece; chk_pc.cu = gcu; chk_pc.cu_ck = gcu_ck;
         for (int64_t li = sp_start; li < n && sp_hc_ok; ++li) {
             const Layer& l = m.layers[(size_t)li];
             const Layer& prev = m.layers[(size_t)li - 1];
@@ -2661,7 +2674,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         auto run_sp_tail = [&]() {
             if (nx && !nx->full) {
                 ArPieces nx_pc{};
-                nx_pc.rows = R; nx_pc.done = mix_ar_piece; nx_pc.cu = gcu;
+                nx_pc.rows = R; nx_pc.done = mix_ar_piece; nx_pc.cu = gcu; nx_pc.cu_ck = gcu_ck;
                 nx->hc_mix.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
                 nx->gdn.step_ab_sp(c, m.b_sp_x, m.b_sp_ab, sp0(0), sr(0));
                 wait1();
@@ -2769,7 +2782,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
          * first piece's all-reduce runs beside the next piece's attention or out projection. */
         MixAr ms{c, &l};
         ArPieces pc{};
-        pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu;
+        pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu; pc.cu_ck = gcu_ck;
         auto ar_mix = [&](int64_t p) {
             if (l.full) l.attn.issue_ar(c, r0(p), rn(p));
             else        l.gdn.issue_ar(c, r0(p), rn(p));
