@@ -654,9 +654,11 @@ void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint
         raw.p[0] = pv[0]; raw.p[1] = pv[1]; raw.p[2] = pv[2]; raw.p[3] = pv[3];
         uint32_t w[16];
         D::rows(raw, c, 1.0f, w);
-        int8_t* dst = W_out + (size_t)(rt_local * 16u) * K + kb * kBlock + 4u * lane;
+            const uint32_t kt = kb * 2u + (lane >> 4);
+            const uint32_t col4 = lane & 15u;
+            int8_t* dst = W_out + ((size_t)rt_local * (K >> 6) + kt) * 1024u + col4 * 4u;
 #pragma unroll
-        for (uint32_t q = 0; q < 16u; ++q) *(uint32_t*)(dst + (size_t)q * K) = w[q];
+            for (uint32_t q = 0; q < 16u; ++q) *(uint32_t*)(dst + (size_t)q * 64u) = w[q];
     } else {
         const uint32_t uid = blockIdx.x * 8u + wave;
         if (uid < nunits) {
@@ -664,9 +666,11 @@ void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint
             const typename D::Raw raw = D::fetch(c, rt, kb, lane, true);
             uint32_t w[16];
             D::rows(raw, c, 1.0f, w);
-            int8_t* dst = W_out + (size_t)(rt_local * 16u) * K + kb * kBlock + 4u * lane;
+            const uint32_t kt = kb * 2u + (lane >> 4);
+            const uint32_t col4 = lane & 15u;
+            int8_t* dst = W_out + ((size_t)rt_local * (K >> 6) + kt) * 1024u + col4 * 4u;
 #pragma unroll
-            for (uint32_t q = 0; q < 16u; ++q) *(uint32_t*)(dst + (size_t)q * K) = w[q];
+            for (uint32_t q = 0; q < 16u; ++q) *(uint32_t*)(dst + (size_t)q * 64u) = w[q];
         }
     }
     if (done_flag) {
@@ -725,8 +729,11 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
 
     const uint32_t wc0 = tid, wr0 = wc0 >> 2, wg0 = wc0 & 3u;
     const uint32_t wc1 = tid + 256u, wr1 = wc1 >> 2, wg1 = wc1 & 3u;
-    const int8_t* wp0 = W_i8 + (size_t)(n0 + wr0) * K + wg0 * 16u + (size_t)g0 * 128u;
-    const int8_t* wp1 = W_i8 + (size_t)(n0 + wr1) * K + wg1 * 16u + (size_t)g0 * 128u;
+    const uint32_t nkt = K >> 6;
+    const uint32_t wt0 = wc0 >> 6, wo0 = (wc0 & 63u) * 16u;
+    const uint32_t wt1 = wc1 >> 6, wo1 = (wc1 & 63u) * 16u;
+    const int8_t* wp0 = W_i8 + ((size_t)((n0 >> 4) + wt0) * nkt + kt0) * 1024u + wo0;
+    const int8_t* wp1 = W_i8 + ((size_t)((n0 >> 4) + wt1) * nkt + kt0) * 1024u + wo1;
     const uint32_t wsw_col0 = wr0 ^ (wg0 << 3), wsw_row0 = wg0 * 4u;
     const uint32_t wsw_col1 = wr1 ^ (wg1 << 3), wsw_row1 = wg1 * 4u;
 
@@ -770,8 +777,8 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
         lds_barrier();
         if (kt0 + 1u < kt1) {
             ap  += 64;
-            wp0 += 64;
-            wp1 += 64;
+            wp0 += 1024;
+            wp1 += 1024;
             ra  = *(iqr_g4u)ap;
             rw0 = *(iqr_g4u)wp0;
             rw1 = *(iqr_g4u)wp1;
@@ -860,8 +867,8 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
             lds_barrier();
             if (kt + 2u < kt1) {
                 ap  += 64;
-                wp0 += 64;
-                wp1 += 64;
+                wp0 += 1024;
+                wp1 += 1024;
                 ra  = *(iqr_g4u)ap;
                 rw0 = *(iqr_g4u)wp0;
                 rw1 = *(iqr_g4u)wp1;
@@ -963,8 +970,11 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
     const uint32_t agr1 = m0 + r1 < M ? m0 + r1 : M - 1u;
     const int8_t* ap0 = X + (size_t)agr0 * x_ld + ag * 16u;
     const int8_t* ap1 = X + (size_t)agr1 * x_ld + ag * 16u;
-    const int8_t* wp0 = W_i8 + (size_t)(n0 + r0) * K + ag * 16u;
-    const int8_t* wp1 = W_i8 + (size_t)(n0 + r1) * K + ag * 16u;
+    const uint32_t nkt = K >> 6;
+    const uint32_t wt0 = tid >> 6, wo0 = (tid & 63u) * 16u;
+    const uint32_t wt1 = (tid + 256u) >> 6, wo1 = ((tid + 256u) & 63u) * 16u;
+    const int8_t* wp0 = W_i8 + (size_t)((n0 >> 4) + wt0) * nkt * 1024u + wo0;
+    const int8_t* wp1 = W_i8 + (size_t)((n0 >> 4) + wt1) * nkt * 1024u + wo1;
     const uint32_t sw_col0 = r0 ^ (ag << 3), sw_col1 = r1 ^ (ag << 3), sw_row = ag * 4u;
 
     const float* sp = XS + (size_t)(tid < 128u ? (m0 + tid < M ? m0 + tid : M - 1u) : 0u) * xs_ld;
@@ -1025,7 +1035,7 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
             const uint32_t* pa1 = &sA[buf][kg * 4u][a_col1 ^ sw];
             const uint32_t* pw0 = &sW[buf][kg * 4u][w_col0 ^ sw];
             const uint32_t* pw1 = &sW[buf][kg * 4u][w_col1 ^ sw];
-#pragma unroll 1
+#pragma unroll 2
             for (uint32_t t = 0u; t < 4u; ++t) {
                 const r2d_u32x4 w0 = *(const r2d_u32x4*)(pw0 + t * 128u);
                 const r2d_u32x4 w1 = *(const r2d_u32x4*)(pw1 + t * 128u);
@@ -1046,7 +1056,7 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
         r2d_u32x4 ra0{}, ra1{}, rw0{}, rw1{};
         float rs = 0.0f;
         if (has_next) {
-            ap0 += 64; ap1 += 64; wp0 += 64; wp1 += 64;
+            ap0 += 64; ap1 += 64; wp0 += 1024; wp1 += 1024;
             ra0 = *(iqr_g4u)ap0;
             ra1 = *(iqr_g4u)ap1;
             rw0 = *(iqr_g4u)wp0;
@@ -1337,7 +1347,7 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                     }
                 } else {
                     const uint32_t g128 = (ns / 128u) * ((M + 127u) / 128u);
-                    if (M >= 128u && g128 >= 108u) {
+                    if (M >= 128u && ns >= 3072u && ns <= 4096u && g128 >= 108u) {
                         const dim3 pgrid(ns / 128u, (M + 127u) / 128u);
                         rc = R2D_EMIT(stream, (iqr_pf_dot4_128_kernel<F, CH>), pgrid, dim3(256), 0,
                                       c, x, xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0);
@@ -1397,7 +1407,7 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                         }
                     } else {
                         const uint32_t g128 = (ns / 128u) * ((M + 127u) / 128u);
-                        if (M >= 128u && g128 >= 108u) {
+                        if (M >= 128u && ns >= 3072u && ns <= 4096u && g128 >= 108u) {
                             const dim3 pgrid(ns / 128u, (M + 127u) / 128u);
                             rc = R2D_EMIT(stream, (iqr_pf_dot4_128_kernel<F, CH>), pgrid, dim3(256), 0,
                                           c, x, xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0);

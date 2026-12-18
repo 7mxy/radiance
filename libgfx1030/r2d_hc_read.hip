@@ -1607,6 +1607,16 @@ void hcf_down_i8_64_kernel(
     }
     lds_barrier();
 
+    uint4 ra0_n{}, ra1_n{}, rb0_n{}, rb1_n{};
+    float rs_n = 0.0f;
+    if (nk > 1) {
+        ap0 += 64; bp0 += 64;
+        ra0_n = *(const uint4*)ap0;
+        ra1_n = *(const uint4*)(ap0 + a_step32);
+        rb0_n = *(const uint4*)bp0;
+        rb1_n = *(const uint4*)(bp0 + b_step32);
+    }
+
     for (int kt = 0; kt < nk; ++kt) {
         const int buf = kt & 1, nxt = buf ^ 1, sbuf = (kt >> 1) & 1;
 
@@ -1623,7 +1633,7 @@ void hcf_down_i8_64_kernel(
             const uint32_t* pa  = &sA[buf][kg * 4][a_col0 ^ sw];
             const uint32_t* pb0 = &sB[buf][kg * 4][b_col0 ^ sw];
             const uint32_t* pb1 = &sB[buf][kg * 4][b_col1 ^ sw];
-#pragma unroll 1
+#pragma unroll 2
             for (int t = 0; t < 4; ++t) {
                 const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa  + t * 64);
                 const r2d_u32x4 b0 = *(const r2d_u32x4*)(pb0 + t * 64);
@@ -1647,26 +1657,32 @@ void hcf_down_i8_64_kernel(
             }
         }
         if (kt + 1 < nk) {
-            ap0 += 64; bp0 += 64;
-            const uint4 ra0 = *(const uint4*)ap0;
-            const uint4 ra1 = *(const uint4*)(ap0 + a_step32);
-            const uint4 rb0 = *(const uint4*)bp0;
-            const uint4 rb1 = *(const uint4*)(bp0 + b_step32);
-            sA[nxt][kba + 0][xa0] = ra0.x; sA[nxt][kba + 1][xa0] = ra0.y;
-            sA[nxt][kba + 2][xa0] = ra0.z; sA[nxt][kba + 3][xa0] = ra0.w;
-            sA[nxt][kba + 0][xa1] = ra1.x; sA[nxt][kba + 1][xa1] = ra1.y;
-            sA[nxt][kba + 2][xa1] = ra1.z; sA[nxt][kba + 3][xa1] = ra1.w;
-            sB[nxt][kba + 0][xa0] = rb0.x; sB[nxt][kba + 1][xa0] = rb0.y;
-            sB[nxt][kba + 2][xa0] = rb0.z; sB[nxt][kba + 3][xa0] = rb0.w;
-            sB[nxt][kba + 0][xa1] = rb1.x; sB[nxt][kba + 1][xa1] = rb1.y;
-            sB[nxt][kba + 2][xa1] = rb1.z; sB[nxt][kba + 3][xa1] = rb1.w;
+            sA[nxt][kba + 0][xa0] = ra0_n.x; sA[nxt][kba + 1][xa0] = ra0_n.y;
+            sA[nxt][kba + 2][xa0] = ra0_n.z; sA[nxt][kba + 3][xa0] = ra0_n.w;
+            sA[nxt][kba + 0][xa1] = ra1_n.x; sA[nxt][kba + 1][xa1] = ra1_n.y;
+            sA[nxt][kba + 2][xa1] = ra1_n.z; sA[nxt][kba + 3][xa1] = ra1_n.w;
+            sB[nxt][kba + 0][xa0] = rb0_n.x; sB[nxt][kba + 1][xa0] = rb0_n.y;
+            sB[nxt][kba + 2][xa0] = rb0_n.z; sB[nxt][kba + 3][xa0] = rb0_n.w;
+            sB[nxt][kba + 0][xa1] = rb1_n.x; sB[nxt][kba + 1][xa1] = rb1_n.y;
+            sB[nxt][kba + 2][xa1] = rb1_n.z; sB[nxt][kba + 3][xa1] = rb1_n.w;
             if (((kt + 1) & 1) == 0) {
-                const int g_k = (s * K_slice >> 7) + ((kt + 1) >> 1);
                 const int snxt = sbuf ^ 1;
-                if (tid < 64) sSA[snxt][tid] = Nf_s[(long)min(m0 + tid, rows - 1) * (HN >> 7) + g_k];
-                else          sSB[snxt][tid - 64] = Wdn_s[(long)g_k * lr + n0 + (tid - 64)];
+                if (tid < 64) sSA[snxt][tid] = rs_n;
+                else          sSB[snxt][tid - 64] = rs_n;
             }
             lds_barrier();
+            if (kt + 2 < nk) {
+                ap0 += 64; bp0 += 64;
+                ra0_n = *(const uint4*)ap0;
+                ra1_n = *(const uint4*)(ap0 + a_step32);
+                rb0_n = *(const uint4*)bp0;
+                rb1_n = *(const uint4*)(bp0 + b_step32);
+                if (((kt + 2) & 1) == 0) {
+                    const int g_k = (s * K_slice >> 7) + ((kt + 2) >> 1);
+                    rs_n = (tid < 64) ? Nf_s[(long)min(m0 + tid, rows - 1) * (HN >> 7) + g_k]
+                                      : Wdn_s[(long)g_k * lr + n0 + (tid - 64)];
+                }
+            }
         }
     }
 
