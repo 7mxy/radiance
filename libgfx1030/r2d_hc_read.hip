@@ -1961,8 +1961,9 @@ void hcf_upmix_i8_kernel(
     uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
     uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
     int rows, int n, int i8) {
-    __shared__ __attribute__((aligned(16))) uint32_t sD[2][16][64];
-    __shared__ __attribute__((aligned(16))) uint32_t sW[2][16][128];
+    constexpr int nkt = LR >> 6;
+    __shared__ __attribute__((aligned(16))) uint32_t sD[nkt][16][64];
+    __shared__ __attribute__((aligned(16))) uint32_t sW[16][128];
     __shared__ __attribute__((aligned(16))) float sSD[64];
     __shared__ float sSM[64][4];
 
@@ -1986,29 +1987,23 @@ void hcf_upmix_i8_kernel(
 #pragma unroll
         for (int e = 0; e < 4; ++e) ax[r][e] = 0.0f;
 
-    constexpr int nkt = LR >> 6;
     constexpr int total_steps = 4 * nkt;
     const int8_t* dp = D_q + (long)min(m0 + d_row, rows - 1) * LR + d_q * 16;
     const int8_t* wp = Wup_q + (((long)g * 4 * nkt) << 13) + tid * 16;
 
-    uint4 rd  = *(const uint4*)dp;
     uint4 rw0 = *(const uint4*)wp;
     uint4 rw1 = *(const uint4*)(wp + 4096);
     {
-        sD[0][d_q * 4 + 0][xd] = rd.x;  sD[0][d_q * 4 + 1][xd] = rd.y;
-        sD[0][d_q * 4 + 2][xd] = rd.z;  sD[0][d_q * 4 + 3][xd] = rd.w;
-        sW[0][w_q * 4 + 0][xw0] = rw0.x; sW[0][w_q * 4 + 1][xw0] = rw0.y;
-        sW[0][w_q * 4 + 2][xw0] = rw0.z; sW[0][w_q * 4 + 3][xw0] = rw0.w;
-        sW[0][w_q * 4 + 0][xw1] = rw1.x; sW[0][w_q * 4 + 1][xw1] = rw1.y;
-        sW[0][w_q * 4 + 2][xw1] = rw1.z; sW[0][w_q * 4 + 3][xw1] = rw1.w;
-    }
-    lds_barrier();
-
-    if (total_steps > 1) {
-        wp += 8192;
-        rd  = *(const uint4*)(dp + 64);
-        rw0 = *(const uint4*)wp;
-        rw1 = *(const uint4*)(wp + 4096);
+        uint4 rd_arr[nkt];
+#pragma unroll
+        for (int kt = 0; kt < nkt; ++kt) rd_arr[kt] = *(const uint4*)(dp + kt * 64);
+#pragma unroll
+        for (int kt = 0; kt < nkt; ++kt) {
+            sD[kt][d_q * 4 + 0][xd] = rd_arr[kt].x;
+            sD[kt][d_q * 4 + 1][xd] = rd_arr[kt].y;
+            sD[kt][d_q * 4 + 2][xd] = rd_arr[kt].z;
+            sD[kt][d_q * 4 + 3][xd] = rd_arr[kt].w;
+        }
     }
 
     for (int c = 0; c < 4; ++c) {
@@ -2020,7 +2015,17 @@ void hcf_upmix_i8_kernel(
 
         for (int kt = 0; kt < nkt; ++kt) {
             const int step = c * nkt + kt;
-            const int buf = step & 1, nxt = buf ^ 1;
+            if (step) lds_barrier();
+            sW[w_q * 4 + 0][xw0] = rw0.x; sW[w_q * 4 + 1][xw0] = rw0.y;
+            sW[w_q * 4 + 2][xw0] = rw0.z; sW[w_q * 4 + 3][xw0] = rw0.w;
+            sW[w_q * 4 + 0][xw1] = rw1.x; sW[w_q * 4 + 1][xw1] = rw1.y;
+            sW[w_q * 4 + 2][xw1] = rw1.z; sW[w_q * 4 + 3][xw1] = rw1.w;
+            lds_barrier();
+            if (step + 1 < total_steps) {
+                wp += 8192;
+                rw0 = *(const uint4*)wp;
+                rw1 = *(const uint4*)(wp + 4096);
+            }
 
             auto dot_half = [&](const r2d_u32x4& a, const r2d_u32x4& bv, int roff) {
                 const uint32_t au[4] = { a.x, a.y, a.z, a.w };
@@ -2032,51 +2037,33 @@ void hcf_upmix_i8_kernel(
                         acc[roff + r][e] = r2d_sdot4((int)au[r], (int)bu[e], acc[roff + r][e]);
             };
             const int wa = wave * 8, la = lane * 4;
-            r2d_u32x4 a0 = *(const r2d_u32x4*)(&sD[buf][0][wa]);
-            r2d_u32x4 bv = *(const r2d_u32x4*)(&sW[buf][0][la]);
+            r2d_u32x4 a0 = *(const r2d_u32x4*)(&sD[kt][0][wa]);
+            r2d_u32x4 bv = *(const r2d_u32x4*)(&sW[0][la]);
 #pragma unroll 1
             for (int r = 0; r < 14; r += 2) {
                 const int sw0 = (r >> 2) << 3;
-                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[buf][r][(wa ^ sw0) + 4]);
+                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[kt][r][(wa ^ sw0) + 4]);
                 dot_half(a0, bv, 0);
                 const int r1 = r + 1, sw1 = (r1 >> 2) << 3;
-                a0 = *(const r2d_u32x4*)(&sD[buf][r1][wa ^ sw1]);
-                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[buf][r1][la ^ sw1]);
+                a0 = *(const r2d_u32x4*)(&sD[kt][r1][wa ^ sw1]);
+                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[r1][la ^ sw1]);
                 dot_half(a1, bv, 4);
-                a1 = *(const r2d_u32x4*)(&sD[buf][r1][(wa ^ sw1) + 4]);
+                a1 = *(const r2d_u32x4*)(&sD[kt][r1][(wa ^ sw1) + 4]);
                 dot_half(a0, bv1, 0);
                 const int r2 = r + 2, sw2 = (r2 >> 2) << 3;
-                a0 = *(const r2d_u32x4*)(&sD[buf][r2][wa ^ sw2]);
-                bv = *(const r2d_u32x4*)(&sW[buf][r2][la ^ sw2]);
+                a0 = *(const r2d_u32x4*)(&sD[kt][r2][wa ^ sw2]);
+                bv = *(const r2d_u32x4*)(&sW[r2][la ^ sw2]);
                 dot_half(a1, bv1, 4);
             }
             {
-                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[buf][14][(wa ^ 24) + 4]);
+                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[kt][14][(wa ^ 24) + 4]);
                 dot_half(a0, bv, 0);
-                a0 = *(const r2d_u32x4*)(&sD[buf][15][wa ^ 24]);
-                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[buf][15][la ^ 24]);
+                a0 = *(const r2d_u32x4*)(&sD[kt][15][wa ^ 24]);
+                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[15][la ^ 24]);
                 dot_half(a1, bv, 4);
-                a1 = *(const r2d_u32x4*)(&sD[buf][15][(wa ^ 24) + 4]);
+                a1 = *(const r2d_u32x4*)(&sD[kt][15][(wa ^ 24) + 4]);
                 dot_half(a0, bv1, 0);
                 dot_half(a1, bv1, 4);
-            }
-
-            if (step + 1 < total_steps) {
-                sD[nxt][d_q * 4 + 0][xd] = rd.x;  sD[nxt][d_q * 4 + 1][xd] = rd.y;
-                sD[nxt][d_q * 4 + 2][xd] = rd.z;  sD[nxt][d_q * 4 + 3][xd] = rd.w;
-                sW[nxt][w_q * 4 + 0][xw0] = rw0.x; sW[nxt][w_q * 4 + 1][xw0] = rw0.y;
-                sW[nxt][w_q * 4 + 2][xw0] = rw0.z; sW[nxt][w_q * 4 + 3][xw0] = rw0.w;
-                sW[nxt][w_q * 4 + 0][xw1] = rw1.x; sW[nxt][w_q * 4 + 1][xw1] = rw1.y;
-                sW[nxt][w_q * 4 + 2][xw1] = rw1.z; sW[nxt][w_q * 4 + 3][xw1] = rw1.w;
-                lds_barrier();
-                if (step + 2 < total_steps) {
-                    int kt_p = kt + 2;
-                    if (kt_p >= nkt) kt_p -= nkt;
-                    wp += 8192;
-                    rd  = *(const uint4*)(dp + kt_p * 64);
-                    rw0 = *(const uint4*)wp;
-                    rw1 = *(const uint4*)(wp + 4096);
-                }
             }
         }
 
