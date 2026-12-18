@@ -293,9 +293,19 @@ __device__ __forceinline__ void r2d_ar_store_nt_u1(unsigned int* dst, unsigned i
   asm volatile("global_store_dword %0, %1, off slc dlc\n" :: "v"(addr), "v"(v) : "memory");
 }
 
-__device__ __forceinline__ uint4 r2d_ar_load_nt_u4(const uint4* src) { return *src; }
-__device__ __forceinline__ int4 r2d_ar_load_nt_i4(const int4* src) { return *src; }
-__device__ __forceinline__ unsigned int r2d_ar_load_nt_u1(const unsigned int* src) { return *src; }
+__device__ __forceinline__ uint4 r2d_ar_load_nt_u4(const uint4* src) {
+  typedef unsigned int v4u __attribute__((ext_vector_type(4)));
+  const v4u vec = __builtin_nontemporal_load((const v4u*)src);
+  return make_uint4(vec[0], vec[1], vec[2], vec[3]);
+}
+__device__ __forceinline__ int4 r2d_ar_load_nt_i4(const int4* src) {
+  typedef int v4i __attribute__((ext_vector_type(4)));
+  const v4i vec = __builtin_nontemporal_load((const v4i*)src);
+  return make_int4(vec[0], vec[1], vec[2], vec[3]);
+}
+__device__ __forceinline__ unsigned int r2d_ar_load_nt_u1(const unsigned int* src) {
+  return __builtin_nontemporal_load(src);
+}
 
 // Host side: checks stride and grid against the real allocations. Every scratch, flag and seq
 // pointer comes from hipMalloc / hipIpcOpenMemHandle, so the runtime can report its extent; a
