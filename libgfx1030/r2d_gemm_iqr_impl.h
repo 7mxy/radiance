@@ -704,40 +704,40 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
             if (((kt + 1u) & 1u) == 0u && tid < 64u) rs = sp[(kt + 1u) >> 1];
         }
 
-        auto dot_step = [&](const r2d_u32x4& a4, const r2d_u32x4& w0, const r2d_u32x4& w1) {
+        auto dot_half = [&](const r2d_u32x4& a4, const r2d_u32x4& w, int coff) {
 #pragma unroll
-            for (int im = 0; im < 4; ++im) {
+            for (int im = 0; im < 4; ++im)
 #pragma unroll
-                for (int in = 0; in < 4; ++in) {
-                    tmp[im][in]     = r2d_sdot4((int)a4[im], (int)w0[in], tmp[im][in]);
-                    tmp[im][in + 4] = r2d_sdot4((int)a4[im], (int)w1[in], tmp[im][in + 4]);
-                }
-            }
+                for (int in = 0; in < 4; ++in)
+                    tmp[im][coff + in] = r2d_sdot4((int)a4[im], (int)w[in], tmp[im][coff + in]);
         };
         r2d_u32x4 a4_0 = *(const r2d_u32x4*)(&sA[0][a_col0]);
-        r2d_u32x4 w0_0 = *(const r2d_u32x4*)(&sW[0][w_col0]);
-        r2d_u32x4 w1_0 = *(const r2d_u32x4*)(&sW[0][w_col1]);
+        r2d_u32x4 w0   = *(const r2d_u32x4*)(&sW[0][w_col0]);
 #pragma unroll 1
         for (uint32_t r = 0u; r < 14u; r += 2u) {
-            const uint32_t r1 = r + 1u;
-            const uint32_t sw1 = (r1 >> 2) << 3;
+            const uint32_t sw0 = (r >> 2) << 3;
+            r2d_u32x4 w1 = *(const r2d_u32x4*)(&sW[r][w_col1 ^ sw0]);
+            dot_half(a4_0, w0, 0);
+            const uint32_t r1 = r + 1u, sw1 = (r1 >> 2) << 3;
             const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[r1][a_col0 ^ sw1]);
-            const r2d_u32x4 w0_1 = *(const r2d_u32x4*)(&sW[r1][w_col0 ^ sw1]);
-            const r2d_u32x4 w1_1 = *(const r2d_u32x4*)(&sW[r1][w_col1 ^ sw1]);
-            dot_step(a4_0, w0_0, w1_0);
-            const uint32_t r2 = r + 2u;
-            const uint32_t sw2 = (r2 >> 2) << 3;
+            w0 = *(const r2d_u32x4*)(&sW[r1][w_col0 ^ sw1]);
+            dot_half(a4_0, w1, 4);
+            w1 = *(const r2d_u32x4*)(&sW[r1][w_col1 ^ sw1]);
+            dot_half(a4_1, w0, 0);
+            const uint32_t r2 = r + 2u, sw2 = (r2 >> 2) << 3;
             a4_0 = *(const r2d_u32x4*)(&sA[r2][a_col0 ^ sw2]);
-            w0_0 = *(const r2d_u32x4*)(&sW[r2][w_col0 ^ sw2]);
-            w1_0 = *(const r2d_u32x4*)(&sW[r2][w_col1 ^ sw2]);
-            dot_step(a4_1, w0_1, w1_1);
+            w0   = *(const r2d_u32x4*)(&sW[r2][w_col0 ^ sw2]);
+            dot_half(a4_1, w1, 4);
         }
         {
+            r2d_u32x4 w1 = *(const r2d_u32x4*)(&sW[14u][w_col1 ^ 24u]);
+            dot_half(a4_0, w0, 0);
             const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[15u][a_col0 ^ 24u]);
-            const r2d_u32x4 w0_1 = *(const r2d_u32x4*)(&sW[15u][w_col0 ^ 24u]);
-            const r2d_u32x4 w1_1 = *(const r2d_u32x4*)(&sW[15u][w_col1 ^ 24u]);
-            dot_step(a4_0, w0_0, w1_0);
-            dot_step(a4_1, w0_1, w1_1);
+            w0 = *(const r2d_u32x4*)(&sW[15u][w_col0 ^ 24u]);
+            dot_half(a4_0, w1, 4);
+            w1 = *(const r2d_u32x4*)(&sW[15u][w_col1 ^ 24u]);
+            dot_half(a4_1, w0, 0);
+            dot_half(a4_1, w1, 4);
         }
 
         if (kt & 1u) {

@@ -254,7 +254,6 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
     if (c >= n) return;
     /* No break or continue in these loops: an early exit keeps the slot loop rolled and `yv` goes
      * to scratch. Uniform branches over a constant trip count keep every slot in a register. */
-    typedef unsigned int u4v_t __attribute__((ext_vector_type(4)));
     bool  lv[MAX_SLOTS];
     uint4 yv[MAX_SLOTS];
 #pragma unroll
@@ -262,9 +261,7 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
         lv[j] = j < top_k && si[j] >= 0;
         yv[j] = make_uint4(0, 0, 0, 0);
         if (lv[j]) {
-            const u4v_t tmp = __builtin_nontemporal_load(
-                reinterpret_cast<const u4v_t*>(ye + (size_t)si[j] * ye_ld + c));
-            yv[j] = make_uint4(tmp[0], tmp[1], tmp[2], tmp[3]);
+            yv[j] = *(const uint4*)(ye + (size_t)si[j] * ye_ld + c);
         }
     }
     /* The shared arm after the slots, so its loads do not delay theirs. */

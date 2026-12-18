@@ -1579,39 +1579,44 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
             const uint32_t a_row_base = wm * 8u + ty * 4u;
             const uint32_t w_col0 = tx * 4u;
             const uint32_t w_col1 = w_col0 + 64u;
-            auto mma_step = [&](const v4u& av, const v4u& b0, const v4u& b1) {
+            auto mma_half = [&](const v4u& av, const v4u& bw, uint32_t coff) {
                 const uint32_t au[4] = { av[0], av[1], av[2], av[3] };
-                const uint32_t bu[8] = { b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3] };
+                const uint32_t bu[4] = { bw[0], bw[1], bw[2], bw[3] };
 #pragma unroll
                 for (uint32_t r = 0; r < 4u; ++r)
 #pragma unroll
-                    for (uint32_t cc = 0; cc < 8u; ++cc)
-                        acc[r][cc] = r2d_sdot4((int)au[r], (int)bu[cc], acc[r][cc]);
+                    for (uint32_t cc = 0; cc < 4u; ++cc)
+                        acc[r][coff + cc] = r2d_sdot4((int)au[r], (int)bu[cc], acc[r][coff + cc]);
             };
             v4u av0 = *(const v4u*)&sA[0][a_row_base];
-            v4u b00 = *(const v4u*)&sW[0][w_col0];
-            v4u b10 = *(const v4u*)&sW[0][w_col1];
+            v4u b0  = *(const v4u*)&sW[0][w_col0];
 #pragma unroll 1
             for (uint32_t kp = 0u; kp < 30u; kp += 2u) {
+                const uint32_t xorb0 = (kp & 7u) << 2;
+                v4u b1 = *(const v4u*)&sW[kp][w_col1 ^ xorb0];
+                mma_half(av0, b0, 0u);
                 const uint32_t kp1 = kp + 1u;
                 const uint32_t xora1 = kp1 & 24u, xorb1 = (kp1 & 7u) << 2;
                 const v4u av1 = *(const v4u*)&sA[kp1][a_row_base ^ xora1];
-                const v4u b01 = *(const v4u*)&sW[kp1][w_col0 ^ xorb1];
-                const v4u b11 = *(const v4u*)&sW[kp1][w_col1 ^ xorb1];
-                mma_step(av0, b00, b10);
+                b0 = *(const v4u*)&sW[kp1][w_col0 ^ xorb1];
+                mma_half(av0, b1, 4u);
+                b1 = *(const v4u*)&sW[kp1][w_col1 ^ xorb1];
+                mma_half(av1, b0, 0u);
                 const uint32_t kp2 = kp + 2u;
                 const uint32_t xora2 = kp2 & 24u, xorb2 = (kp2 & 7u) << 2;
                 av0 = *(const v4u*)&sA[kp2][a_row_base ^ xora2];
-                b00 = *(const v4u*)&sW[kp2][w_col0 ^ xorb2];
-                b10 = *(const v4u*)&sW[kp2][w_col1 ^ xorb2];
-                mma_step(av1, b01, b11);
+                b0 = *(const v4u*)&sW[kp2][w_col0 ^ xorb2];
+                mma_half(av1, b1, 4u);
             }
             {
+                v4u b1 = *(const v4u*)&sW[30u][w_col1 ^ 24u];
+                mma_half(av0, b0, 0u);
                 const v4u av1 = *(const v4u*)&sA[31u][a_row_base ^ 24u];
-                const v4u b01 = *(const v4u*)&sW[31u][w_col0 ^ 28u];
-                const v4u b11 = *(const v4u*)&sW[31u][w_col1 ^ 28u];
-                mma_step(av0, b00, b10);
-                mma_step(av1, b01, b11);
+                b0 = *(const v4u*)&sW[31u][w_col0 ^ 28u];
+                mma_half(av0, b1, 4u);
+                b1 = *(const v4u*)&sW[31u][w_col1 ^ 28u];
+                mma_half(av1, b0, 0u);
+                mma_half(av1, b1, 4u);
             }
             const uint32_t rbase = wm * 8u + ty * 4u;
 #pragma unroll

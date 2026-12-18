@@ -1619,24 +1619,40 @@ void hcf_down_i8_160_kernel(
             rb0 = *(const uint4*)bp0;
             rb1 = *(const uint4*)bp1;
         }
+        auto dot_half = [&](const r2d_u32x4& a4, const r2d_u32x4& b, int coff) {
+#pragma unroll
+            for (int im = 0; im < 4; ++im)
+#pragma unroll
+                for (int in = 0; in < 4; ++in)
+                    tmp[im][coff + in] = r2d_sdot4((int)a4[im], (int)b[in], tmp[im][coff + in]);
+        };
+        r2d_u32x4 a4_0 = *(const r2d_u32x4*)(&sA[0][a_col0]);
+        r2d_u32x4 b0   = *(const r2d_u32x4*)(&sB[0][b_col0]);
 #pragma unroll 1
-        for (int kg = 0; kg < 4; ++kg) {
-            const uint32_t* pa  = &sA[kg * 4][a_col0 ^ (kg << 3)];
-            const uint32_t* pb0 = &sB[kg * 4][b_col0 ^ (kg << 3)];
-            const uint32_t* pb1 = &sB[kg * 4][b_col1 ^ (kg << 3)];
-#pragma unroll 2
-            for (int t = 0; t < 4; ++t) {
-                const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa  + t * 64);
-                const r2d_u32x4 b0 = *(const r2d_u32x4*)(pb0 + t * 160);
-                const r2d_u32x4 b1 = *(const r2d_u32x4*)(pb1 + t * 160);
-#pragma unroll
-                for (int im = 0; im < 4; ++im)
-#pragma unroll
-                    for (int in = 0; in < 4; ++in) {
-                        tmp[im][in]     = r2d_sdot4((int)a4[im], (int)b0[in], tmp[im][in]);
-                        tmp[im][in + 4] = r2d_sdot4((int)a4[im], (int)b1[in], tmp[im][in + 4]);
-                    }
-            }
+        for (int r = 0; r < 14; r += 2) {
+            const int sw0 = (r >> 2) << 3;
+            r2d_u32x4 b1 = *(const r2d_u32x4*)(&sB[r][b_col1 ^ sw0]);
+            dot_half(a4_0, b0, 0);
+            const int r1 = r + 1, sw1 = (r1 >> 2) << 3;
+            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[r1][a_col0 ^ sw1]);
+            b0 = *(const r2d_u32x4*)(&sB[r1][b_col0 ^ sw1]);
+            dot_half(a4_0, b1, 4);
+            b1 = *(const r2d_u32x4*)(&sB[r1][b_col1 ^ sw1]);
+            dot_half(a4_1, b0, 0);
+            const int r2 = r + 2, sw2 = (r2 >> 2) << 3;
+            a4_0 = *(const r2d_u32x4*)(&sA[r2][a_col0 ^ sw2]);
+            b0   = *(const r2d_u32x4*)(&sB[r2][b_col0 ^ sw2]);
+            dot_half(a4_1, b1, 4);
+        }
+        {
+            r2d_u32x4 b1 = *(const r2d_u32x4*)(&sB[14][b_col1 ^ 24]);
+            dot_half(a4_0, b0, 0);
+            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[15][a_col0 ^ 24]);
+            b0 = *(const r2d_u32x4*)(&sB[15][b_col0 ^ 24]);
+            dot_half(a4_0, b1, 4);
+            b1 = *(const r2d_u32x4*)(&sB[15][b_col1 ^ 24]);
+            dot_half(a4_1, b0, 0);
+            dot_half(a4_1, b1, 4);
         }
         if ((kt & 1) == 1) {
             const float4 sb0 = *(const float4*)&sSB[b_col0];
@@ -1798,23 +1814,44 @@ void hcf_upmix_i8_kernel(
                 rw1 = *(const uint4*)(wnext + (long)w_row1 * LR);
             }
 
+            auto dot_half = [&](const r2d_u32x4& a, const r2d_u32x4& bv, int roff) {
+                const uint32_t au[4] = { a.x, a.y, a.z, a.w };
+                const uint32_t bu[4] = { bv.x, bv.y, bv.z, bv.w };
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        acc[roff + r][e] = r2d_sdot4((int)au[r], (int)bu[e], acc[roff + r][e]);
+            };
+            const int kt_base = kt * 16;
+            const int wa = wave * 8, la = lane * 4;
+            r2d_u32x4 a0 = *(const r2d_u32x4*)(&sD[kt_base][wa]);
+            r2d_u32x4 bv = *(const r2d_u32x4*)(&sW[0][la]);
 #pragma unroll 1
-            for (int kg = 0; kg < 4; ++kg) {
-                const uint32_t* pa = &sD[kt * 16 + kg * 4][(wave * 8) ^ (kg << 3)];
-                const uint32_t* pw = &sW[kg * 4][(lane * 4) ^ (kg << 3)];
-#pragma unroll 2
-                for (int t = 0; t < 4; ++t) {
-                    const r2d_u32x4 a0 = *(const r2d_u32x4*)(pa + t * 64 + 0);
-                    const r2d_u32x4 a1 = *(const r2d_u32x4*)(pa + t * 64 + 4);
-                    const r2d_u32x4 bv = *(const r2d_u32x4*)(pw + t * 128);
-                    const uint32_t au[8] = { a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w };
-                    const uint32_t bu[4] = { bv.x, bv.y, bv.z, bv.w };
-#pragma unroll
-                    for (int r = 0; r < 8; ++r)
-#pragma unroll
-                        for (int e = 0; e < 4; ++e)
-                            acc[r][e] = r2d_sdot4((int)au[r], (int)bu[e], acc[r][e]);
-                }
+            for (int r = 0; r < 14; r += 2) {
+                const int sw0 = (r >> 2) << 3;
+                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[kt_base + r][(wa ^ sw0) + 4]);
+                dot_half(a0, bv, 0);
+                const int r1 = r + 1, sw1 = (r1 >> 2) << 3;
+                a0 = *(const r2d_u32x4*)(&sD[kt_base + r1][wa ^ sw1]);
+                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[r1][la ^ sw1]);
+                dot_half(a1, bv, 4);
+                a1 = *(const r2d_u32x4*)(&sD[kt_base + r1][(wa ^ sw1) + 4]);
+                dot_half(a0, bv1, 0);
+                const int r2 = r + 2, sw2 = (r2 >> 2) << 3;
+                a0 = *(const r2d_u32x4*)(&sD[kt_base + r2][wa ^ sw2]);
+                bv = *(const r2d_u32x4*)(&sW[r2][la ^ sw2]);
+                dot_half(a1, bv1, 4);
+            }
+            {
+                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[kt_base + 14][(wa ^ 24) + 4]);
+                dot_half(a0, bv, 0);
+                a0 = *(const r2d_u32x4*)(&sD[kt_base + 15][wa ^ 24]);
+                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[15][la ^ 24]);
+                dot_half(a1, bv, 4);
+                a1 = *(const r2d_u32x4*)(&sD[kt_base + 15][(wa ^ 24) + 4]);
+                dot_half(a0, bv1, 0);
+                dot_half(a1, bv1, 4);
             }
         }
 

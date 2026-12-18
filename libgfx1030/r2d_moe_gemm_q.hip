@@ -1597,26 +1597,42 @@ void moe_w4nl_pf_dot4_kernel(
             for (uint32_t r = 0; r < 4u; ++r)
 #pragma unroll
                 for (uint32_t cc = 0; cc < 8u; ++cc) acc[r][cc] = 0;
+            auto dot_half = [&](const v4u& av, const v4u& bw, uint32_t coff) {
+                const uint32_t au[4] = { av[0], av[1], av[2], av[3] };
+                const uint32_t bu[4] = { bw[0], bw[1], bw[2], bw[3] };
+#pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r)
+#pragma unroll
+                    for (uint32_t cc = 0u; cc < 4u; ++cc)
+                        acc[r][coff + cc] = r2d_sdot4((int)au[r], (int)bu[cc], acc[r][coff + cc]);
+            };
+            v4u av0 = *(const v4u*)&sA[buf][0][rbase];
+            v4u b0  = *(const v4u*)&sB[buf][0][c0];
 #pragma unroll 1
-            for (uint32_t kq = 0; kq < 4u; ++kq) {
-                const uint32_t xor_ab = kq << 3;
-                const uint32_t ia  = rbase ^ xor_ab;
-                const uint32_t ib0 = c0 ^ xor_ab;
-                const uint32_t ib1 = c1 ^ xor_ab;
-#pragma unroll 2
-                for (uint32_t ki = 0; ki < 4u; ++ki) {
-                    const uint32_t kp = kq * 4u + ki;
-                    const v4u av = *(const v4u*)&sA[buf][kp][ia];
-                    const v4u b0 = *(const v4u*)&sB[buf][kp][ib0];
-                    const v4u b1 = *(const v4u*)&sB[buf][kp][ib1];
-                    const uint32_t au[4] = { av[0], av[1], av[2], av[3] };
-                    const uint32_t bu[8] = { b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3] };
-#pragma unroll
-                    for (uint32_t r = 0; r < 4u; ++r)
-#pragma unroll
-                        for (uint32_t cc = 0; cc < 8u; ++cc)
-                            acc[r][cc] = r2d_sdot4((int)au[r], (int)bu[cc], acc[r][cc]);
-                }
+            for (uint32_t kp = 0u; kp < 14u; kp += 2u) {
+                const uint32_t xor0 = (kp >> 2) << 3;
+                v4u b1 = *(const v4u*)&sB[buf][kp][c1 ^ xor0];
+                dot_half(av0, b0, 0u);
+                const uint32_t kp1 = kp + 1u, xor1 = (kp1 >> 2) << 3;
+                const v4u av1 = *(const v4u*)&sA[buf][kp1][rbase ^ xor1];
+                b0 = *(const v4u*)&sB[buf][kp1][c0 ^ xor1];
+                dot_half(av0, b1, 4u);
+                b1 = *(const v4u*)&sB[buf][kp1][c1 ^ xor1];
+                dot_half(av1, b0, 0u);
+                const uint32_t kp2 = kp + 2u, xor2 = (kp2 >> 2) << 3;
+                av0 = *(const v4u*)&sA[buf][kp2][rbase ^ xor2];
+                b0  = *(const v4u*)&sB[buf][kp2][c0 ^ xor2];
+                dot_half(av1, b1, 4u);
+            }
+            {
+                v4u b1 = *(const v4u*)&sB[buf][14u][c1 ^ 24u];
+                dot_half(av0, b0, 0u);
+                const v4u av1 = *(const v4u*)&sA[buf][15u][rbase ^ 24u];
+                b0 = *(const v4u*)&sB[buf][15u][c0 ^ 24u];
+                dot_half(av0, b1, 4u);
+                b1 = *(const v4u*)&sB[buf][15u][c1 ^ 24u];
+                dot_half(av1, b0, 0u);
+                dot_half(av1, b1, 4u);
             }
             float asv[4], wsv[8];
 #pragma unroll
@@ -1800,26 +1816,42 @@ void moe_w4nl_pf_dot4_dn_g_kernel(
             for (uint32_t r = 0; r < 4u; ++r)
 #pragma unroll
                 for (uint32_t cc = 0; cc < 8u; ++cc) acc[r][cc] = 0;
+            auto dot_half = [&](const v4u& av, const v4u& bw, uint32_t coff) {
+                const uint32_t au[4] = { av[0], av[1], av[2], av[3] };
+                const uint32_t bu[4] = { bw[0], bw[1], bw[2], bw[3] };
+#pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r)
+#pragma unroll
+                    for (uint32_t cc = 0u; cc < 4u; ++cc)
+                        acc[r][coff + cc] = r2d_sdot4((int)au[r], (int)bu[cc], acc[r][coff + cc]);
+            };
+            v4u av0 = *(const v4u*)&sA[buf][0][rbase];
+            v4u b0  = *(const v4u*)&sB[buf][0][c0];
 #pragma unroll 1
-            for (uint32_t kq = 0; kq < 4u; ++kq) {
-                const uint32_t xor_ab = kq << 3;
-                const uint32_t ia  = rbase ^ xor_ab;
-                const uint32_t ib0 = c0 ^ xor_ab;
-                const uint32_t ib1 = c1 ^ xor_ab;
-#pragma unroll 2
-                for (uint32_t ki = 0; ki < 4u; ++ki) {
-                    const uint32_t kp = kq * 4u + ki;
-                    const v4u av = *(const v4u*)&sA[buf][kp][ia];
-                    const v4u b0 = *(const v4u*)&sB[buf][kp][ib0];
-                    const v4u b1 = *(const v4u*)&sB[buf][kp][ib1];
-                    const uint32_t au[4] = { av[0], av[1], av[2], av[3] };
-                    const uint32_t bu[8] = { b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3] };
-#pragma unroll
-                    for (uint32_t r = 0; r < 4u; ++r)
-#pragma unroll
-                        for (uint32_t cc = 0; cc < 8u; ++cc)
-                            acc[r][cc] = r2d_sdot4((int)au[r], (int)bu[cc], acc[r][cc]);
-                }
+            for (uint32_t kp = 0u; kp < 14u; kp += 2u) {
+                const uint32_t xor0 = (kp >> 2) << 3;
+                v4u b1 = *(const v4u*)&sB[buf][kp][c1 ^ xor0];
+                dot_half(av0, b0, 0u);
+                const uint32_t kp1 = kp + 1u, xor1 = (kp1 >> 2) << 3;
+                const v4u av1 = *(const v4u*)&sA[buf][kp1][rbase ^ xor1];
+                b0 = *(const v4u*)&sB[buf][kp1][c0 ^ xor1];
+                dot_half(av0, b1, 4u);
+                b1 = *(const v4u*)&sB[buf][kp1][c1 ^ xor1];
+                dot_half(av1, b0, 0u);
+                const uint32_t kp2 = kp + 2u, xor2 = (kp2 >> 2) << 3;
+                av0 = *(const v4u*)&sA[buf][kp2][rbase ^ xor2];
+                b0  = *(const v4u*)&sB[buf][kp2][c0 ^ xor2];
+                dot_half(av1, b1, 4u);
+            }
+            {
+                v4u b1 = *(const v4u*)&sB[buf][14u][c1 ^ 24u];
+                dot_half(av0, b0, 0u);
+                const v4u av1 = *(const v4u*)&sA[buf][15u][rbase ^ 24u];
+                b0 = *(const v4u*)&sB[buf][15u][c0 ^ 24u];
+                dot_half(av0, b1, 4u);
+                b1 = *(const v4u*)&sB[buf][15u][c1 ^ 24u];
+                dot_half(av1, b0, 0u);
+                dot_half(av1, b1, 4u);
             }
             float asv[4], wsv[8];
 #pragma unroll
