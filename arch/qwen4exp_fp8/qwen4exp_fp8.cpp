@@ -2165,6 +2165,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_eids));
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_ew));
         if (m.qsaw.qk) {
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_qg));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_k));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_v));
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_sp_k));
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.qsaw.k_all));
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.qsaw.sel_part));
@@ -2710,19 +2713,19 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     brow_slice(m.b_sp_s8, q, s, ng),  brow_slice(m.a_x.s8, r, nn, ng),
                     brow_slice(m.b_sp_ab, q, s, abd), brow_slice(m.b_ab,   r, nn, abd));
     };
-    auto issue_ag_qsa = [&](int64_t p) {
+    auto issue_ag_qsa = [&](int64_t p, bool ov = false) {
         const int64_t s = sr(p), q = sp0(p), r = r0(p), nn = rn_pad(p);
         const int64_t ne = g.n_embd, ng = ne / RAD_SCALE_GROUP, hd = m.qsacfg.head_dim;
         const int64_t tot_bf16 = (s * (ne * 1 + ng * 4 + hd * 2) + 1) / 2;
-        RAD_ISSUE_N(c, p == 0 ? m.op_ag_qsa : m.op_ag_qsa_fast, tot_bf16,
+        RAD_ISSUE_N(c, (p == 0 || ov) ? m.op_ag_qsa : m.op_ag_qsa_fast, tot_bf16,
                     brow_slice(m.b_sp_q8, q, s, ne), brow_slice(m.a_x.q8,    r, nn, ne),
                     brow_slice(m.b_sp_s8, q, s, ng), brow_slice(m.a_x.s8,    r, nn, ng),
                     brow_slice(m.b_sp_k,  q, s, hd), brow_slice(m.qsaw.k_all, r, nn, hd));
     };
-    auto issue_ag_qsa_sel = [&](int64_t p) {
+    auto issue_ag_qsa_sel = [&](int64_t p, bool ov = false) {
         const int64_t s = sr(p), r = r0(p), nn = rn_pad(p), tk = m.qsacfg.topk;
         const int64_t tot_bf16 = (s * ((tk + 1) * 4 + 4 + 4) + 1) / 2;
-        RAD_ISSUE_N(c, p == 0 ? m.op_ag_qsa_sel : m.op_ag_qsa_sel_fast, tot_bf16,
+        RAD_ISSUE_N(c, (p == 0 || ov) ? m.op_ag_qsa_sel : m.op_ag_qsa_sel_fast, tot_bf16,
                     brows(m.qsaw.sel_part, s),  brow_slice(m.qsaw.sel,  r, nn, tk + 1),
                     brows(m.qsaw.nsel_part, s), brow_slice(m.qsaw.nsel, r, nn, 1),
                     brows(m.qsaw.sequ_part, s), brow_slice(m.qsaw.sequ, r, nn, 1));
@@ -2764,7 +2767,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
      * its step (QsaIndexer::step, `first`). */
     bool qsa_first = true;
     bool pre_gdn = false;
-    bool pre_gdn_sp = false, pre_qsa_sp = false, pre_qsa_want_q = false;
+    bool pre_gdn_sp = false, pre_qsa_sp = false, pre_qsa_want_q = false, pre_qsa_ov = false;
     int64_t pre_qsa_rows = 0;
     for (int64_t li = 0; li < n; ++li) {
         const Layer& l = m.layers[(size_t)li];
@@ -2797,6 +2800,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 sp_in.x  = m.b_sp_x;
                 sp_in.q8 = m.b_sp_q8;
                 sp_in.s8 = m.b_sp_s8;
+                const bool nx_kv_only = (li + 2 == n && nx->full && kv_only_last_chunk(m, batch));
+                const bool nx_ov_qsa = !nx_kv_only && nx->attn.can_proj_piece(T) && rn(1) >= 2048;
                 nx->hc_mix.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
                 nx->qsa.proj_sp(c, sp_in, batch, sp0(0), rp(0), sr(0), m.b_sp_k, want_q);
                 wait1();
@@ -2804,9 +2809,10 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 nx->hc_mix.wread_sp(c, rp(1), sr(1), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(1));
                 nx->qsa.proj_sp(c, sp_in, batch, sp0(1), rp(1), sr(1), m.b_sp_k, want_q);
                 wait1();
-                on1(true, [&] { issue_ag_qsa(1); });
+                on1(true, [&] { issue_ag_qsa(1, nx_ov_qsa); });
                 pre_qsa_sp = true;
                 pre_qsa_want_q = want_q;
+                pre_qsa_ov = nx_ov_qsa;
             } else {
                 const bool defer_ag_h =
                     m.have_mtp && m.mtp.op_ag_hist && m.mtp.op_ag_hist_ov &&
@@ -2842,6 +2848,12 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 on1(true, [&] { issue_rs(1); });
             } else if (pre_qsa_sp) {
                 pre_qsa_sp = false;
+                const bool do_ov = pre_qsa_ov;
+                pre_qsa_ov = false;
+                if (do_ov) {
+                    /* Overlap Piece 0 Q/K/V projections with issue_ag_qsa(1) on Lane 1. */
+                    l.attn.proj_piece(c, T, r0(0), rn(0));
+                }
                 wait1();
                 if (li + 1 == n && l.full && kv_only_last_chunk(m, batch)) {
                     l.qsa.store_keys(c, batch, 0, l.qsa.w.k_all);
@@ -2849,6 +2861,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     return;
                 }
                 l.qsa.store_keys(c, batch, 0, l.qsa.w.k_all);
+                bool pending_sel1 = false;
                 if (pre_qsa_want_q && l.qsa.c.emit_sel) {
                     l.qsa.score_sp(c, batch, rp(0), sr(0), pcu + 7);
                     l.qsa.select_sp(c, batch, rp(0), sr(0), pcu + 7);
@@ -2856,14 +2869,25 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     l.qsa.score_sp(c, batch, rp(1), sr(1), pcu + 9);
                     wait1();
                     l.qsa.select_sp(c, batch, rp(1), sr(1), pcu + 9);
-                    on1(true, [&] { issue_ag_qsa_sel(1); });
-                    wait1();
+                    if (do_ov) {
+                        on1(true, [&] { issue_ag_qsa_sel(1, /*ov=*/true); });
+                        pending_sel1 = true;
+                    } else {
+                        on1(true, [&] { issue_ag_qsa_sel(1, /*ov=*/false); });
+                        wait1();
+                    }
                 }
                 if (l.qsa.on()) qsa_first = false;
+                if (do_ov) {
+                    /* Overlap Piece 1 Q/K/V projections + prologue + kv_store with issue_ag_qsa_sel(1). */
+                    l.attn.proj_piece(c, T, r0(1), rn(1));
+                }
                 MixRs mrs{c, &m, m.sp_cap};
                 ArPieces pc{};
                 pc.rows = R; pc.done = mix_rs_piece; pc.u = &mrs; pc.cu = gcu;
-                l.attn.step(c, batch, false, &pc);
+                void (*wait_sel1_fn)(void*) = [](void* u) { rad_lane_join((RadCtx*)u, 1, 0); };
+                l.attn.step(c, batch, false, &pc, nullptr, /*qkv_done=*/do_ov,
+                            pending_sel1 ? wait_sel1_fn : nullptr, pending_sel1 ? (void*)c : nullptr);
                 if (pc.handed == 0) on1(true, [&] { issue_rs(0); });
                 wait1();
                 on1(true, [&] { issue_rs(1); });
