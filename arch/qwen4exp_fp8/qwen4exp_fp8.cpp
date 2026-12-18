@@ -223,7 +223,7 @@ struct Model {
 
     /* the routed feed-forward's */
     rad_buf b_rlogits = 0, b_eids = 0, b_ew = 0, b_eids_part = 0, b_ew_part = 0, b_sorted = 0, b_eoff = 0, b_ecnt = 0;
-    rad_buf b_egu = 0, b_edn = 0, b_emoe = 0, b_sgu = 0, b_sout = 0, b_sgate = 0;
+    rad_buf b_egu = 0, b_edn = 0, b_edn_strip = 0, b_inv_strip = 0, b_emoe = 0, b_sgu = 0, b_sout = 0, b_sgate = 0;
     ActQ  a_eff{}, a_sff{};
     /* The rotated codes of the block input, for the routed arm only: `q` and `s` are used and `x`
      * stays zero, since the bf16 source is `a_x`, unrotated. Declared only when the container asks
@@ -1348,7 +1348,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.moecfg.expert_rot)
             RAD_ARCH_TRY(m.a_hr.declare_qs(b, nm, g, "moe_hr", g.n_embd));
     }
-    m.b_edn     = decl_b(b, nm.f("moe_edn"),    g.act_dtype, {ER, g.n_embd});
+    m.b_edn       = decl_b(b, nm.f("moe_edn"),       g.act_dtype, {ER, g.n_embd});
+    m.b_edn_strip = decl_b(b, nm.f("moe_edn_strip"), g.act_dtype, {ER, 512});
+    m.b_inv_strip = decl_b(b, nm.f("moe_inv_strip"), RAD_I32,     {ER});
     m.b_emoe    = decl_b(b, nm.f("moe_out"),    g.act_dtype, {T, g.n_embd});
     if (m.moecfg.n_ff_shared > 0) {
         m.b_sgu   = decl_b(b, nm.f("moe_sgu"),   g.act_dtype, {T, 2 * m.moecfg.n_ff_shared});
@@ -1485,7 +1487,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.ids_part = m.b_eids_part; mw.ew_part = m.b_ew_part;
     mw.sorted = m.b_sorted; mw.eoff = m.b_eoff; mw.ecnt = m.b_ecnt;
     mw.ecnt_pitch = m.moecfg.n_expert_all;
-    mw.egu = m.b_egu; mw.eff = m.a_eff; mw.edn = m.b_edn; mw.moe = m.b_emoe;
+    mw.egu = m.b_egu; mw.eff = m.a_eff; mw.edn = m.b_edn; mw.edn_strip = m.b_edn_strip; mw.inv_strip = m.b_inv_strip; mw.moe = m.b_emoe;
     mw.sgu = m.b_sgu; mw.sff = m.a_sff; mw.sout = m.b_sout; mw.sgate = m.b_sgate;
 
     HyperConn::Wire hw{};

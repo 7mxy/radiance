@@ -2212,7 +2212,9 @@ static int moe_gemm_q_classes(const RadParam* p, int n_p, int operand, const cha
     cls(0);
     o.idx_u({ M * k }, M * k).t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);
     for (int q = 1; q < ncls; ++q) cls(q);
-    return o.t(D, { M * k, N }).skip().finish(op, operand, out);
+    const int64_t col_n = GD("col_n", 0);
+    const int64_t N_out = col_n > 0 ? col_n : N;
+    return o.t(D, { M * k, N_out }).skip().finish(op, operand, out);
 }
 
 SHAPE_FN(moe_gemm_q) {
@@ -2293,9 +2295,11 @@ SHAPE_FN(moe_gemm_w4a4) { return moe_gemm_w4_shape(p, n_p, operand, (uint32_t)RA
 SHAPE_FN(moe_gather) {
     const int64_t M = G("M"), n = G("n"), k = G("top_k");
     if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t col_n = GD("col_n", 0);
+    const int64_t ye_n = col_n > 0 ? col_n : n;
     const uint32_t D = act_dt(p, n_p);
     Opd o;
-    o.t(D, { M * k, n }).t(D, { M, k });
+    o.t(D, { M * k, ye_n }).t(D, { M, k });
     /* Distinct although read-side: gather rebuilds the inverse permutation, so a repeat would let
      * two rows claim one (token, slot) with an implementation-defined winner. A full permutation of
      * [0, M*top_k), as moe_scatter produces. */

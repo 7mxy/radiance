@@ -824,21 +824,26 @@ int ref_moe_gather(const RadArgs* a, RadStream) {
     if (sh && act && std::strcmp(act, "sigmoid") && std::strcmp(act, "none")) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
     const int64_t top_k = p_int(a, "top_k", 1);
-    if (n <= 0 || top_k <= 0) return RAD_E_SHAPE;
+    const int64_t col_off = p_int(a, "col_off", 0);
+    const int64_t col_n = p_int(a, "col_n", 0);
+    if (n <= 0 || top_k <= 0 || col_off < 0 || col_n < 0) return RAD_E_SHAPE;
+    if (col_n > 0 && col_off + col_n > n) return RAD_E_SHAPE;
+    if (col_n == 0 && col_off != 0) return RAD_E_SHAPE;
+    const int64_t eff_n = col_n > 0 ? col_n : n;
     const int64_t M = numel(Y) / n;
     const int64_t T = M * top_k;
-    if (M <= 0 || numel(sorted) < T || numel(ew) < T || numel(ye) < T * n) return RAD_E_SHAPE;
+    if (M <= 0 || numel(sorted) < T || numel(ew) < T || numel(ye) < T * eff_n) return RAD_E_SHAPE;
 
     enum { INV_MAX = 4096 };
     const int64_t tb = INV_MAX / top_k > 0 ? INV_MAX / top_k : 1;
     const int64_t nblk = (M + tb - 1) / tb;
 
-    const int64_t ye_rs = ye->rank >= 2 ? ye->stride[ye->rank - 2] : n;
+    const int64_t ye_rs = ye->rank >= 2 ? ye->stride[ye->rank - 2] : eff_n;
     const int64_t ye_cs = ye->rank >= 2 ? ye->stride[ye->rank - 1] : 1;
     const int64_t y_rs  = Y->rank >= 2 ? Y->stride[Y->rank - 2] : n;
     const int64_t y_cs  = Y->rank >= 2 ? Y->stride[Y->rank - 1] : 1;
 
-    REF_PAR_FOR(T * n)
+    REF_PAR_FOR(T * eff_n)
     for (int64_t b = 0; b < nblk; ++b) {
         int32_t inv[INV_MAX];
         const int64_t t0 = b * tb, t1 = (t0 + tb < M) ? t0 + tb : M;
@@ -855,7 +860,7 @@ int ref_moe_gather(const RadArgs* a, RadStream) {
                 const float v0 = ldt(sg, rowoff(sg, t, 1));
                 gate = sig ? act_sigmoid(v0) : v0;
             }
-            for (int64_t c = 0; c < n; ++c) {
+            for (int64_t c = 0; c < eff_n; ++c) {
                 float acc = 0.0f;
                 for (int64_t j = 0; j < top_k; ++j) {
                     const int32_t i = inv[(t - t0) * top_k + j];
@@ -863,13 +868,13 @@ int ref_moe_gather(const RadArgs* a, RadStream) {
                     acc += ldt(ew, rowoff(ew, t, top_k) + j * laststride(ew)) *
                            ldt(ye, (int64_t)i * ye_rs + c * ye_cs);
                 }
-                const int64_t yo = t * y_rs + c * y_cs;
+                const int64_t yo = t * y_rs + (col_off + c) * y_cs;
                 /* The stores round as the unfused pair does: the gather's result and scale_rows'
                  * product are each rounded, then their sum. */
                 stt(Y, yo, acc);
                 if (!sh) continue;
                 const float g = ldt(Y, yo);
-                stt(Y, yo, ldt(sh, rowoff(sh, t, n) + c * laststride(sh)) * gate);
+                stt(Y, yo, ldt(sh, rowoff(sh, t, n) + (col_off + c) * laststride(sh)) * gate);
                 stt(Y, yo, ldt(Y, yo) + g);
             }
         }

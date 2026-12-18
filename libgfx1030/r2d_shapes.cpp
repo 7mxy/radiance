@@ -1380,6 +1380,8 @@ static int moe_gemm_q_mod4_shape(const RadParam* p, int n_p, int operand, RadOpd
         return opd((uint32_t)RAD_BF16, nq[q], i8 ? Nc[q] : (Nc[q] + g - 1) / g,
                    (Kc[q] + g - 1) / g);
     };
+    const int64_t col_n = pi(p, n_p, "col_n", 0);
+    const int64_t N_out = col_n > 0 ? col_n : N;
     const RadOpdDesc l[] = {
         opd(C, AR, K),                                    /* a -- see `a_order` */
         opd((uint32_t)RAD_F32, AR, (K + ag - 1) / ag),    /* a_scale */
@@ -1387,7 +1389,7 @@ static int moe_gemm_q_mod4_shape(const RadParam* p, int n_p, int operand, RadOpd
         opd_idx(M * k, 0, M * k, -1),                     /* sorted_tok */
         opd_idx(ne + 1, 0, M * k + 1, -1),                /* expert_offset */
         wq(1), sq(1), wq(2), sq(2), wq(3), sq(3),         /* classes 1, 2, 3 */
-        opd(D, M * k, N),                                 /* y -- in SORTED order */
+        opd(D, M * k, N_out),                             /* y -- in SORTED order */
         opd_none(),                                       /* split -- optional, none here */
     };
     R2D_PICK(l);
@@ -1405,9 +1407,11 @@ extern "C" int r2d_shape_moe_gather(const RadParam* p, int n_p, int operand, Rad
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
     const int64_t k = pi(p, n_p, "top_k");
     if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t col_n = pi(p, n_p, "col_n", 0);
+    const int64_t ye_n = col_n > 0 ? col_n : n;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = {
-        opd(D, M * k, n),
+        opd(D, M * k, ye_n),
         opd(D, M, k),
         /* Distinct: gather rebuilds the inverse permutation of sorted_tok, and a repeated entry
          * would let two sorted rows race for one (token, slot). */
