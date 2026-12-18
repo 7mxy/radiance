@@ -7267,6 +7267,7 @@ extern "C" int rad_kernel_chain(int i) {
          * every cache layout (the forms with a gate folded into the merge stay plain) */
         "attn_decode_h256_gqa12_bf16kv", "attn_decode_h256_gqa12_i8",
         "attn_decode_h256_gqa6_bs4_bf16kv", "attn_decode_h256_gqa6_bs4_i8",
+        "attn_decode_ghq_h256_gqa6_bs4_i8",
         "attn_decode_h256_gqa12_i4r", "attn_decode_h256_gqa6_bs4_i4r",
         "attn_decode_h256_gqa12_i6r", "attn_decode_h256_gqa6_bs4_i6r",
         /* Qwen4-35B-A3B's rotated 4-token-page decode rows (gqa4_bs4 / gqa8_bs4); existing
@@ -7282,7 +7283,7 @@ extern "C" int rad_kernel_chain(int i) {
         "moe_gemm_bf16", "silu_mul_bf16",
         /* the pass's single launches at decode heights: the connection's entry, the rotary table,
          * the n-gram block's gate and sum */
-        "hc_enter_bf16", "rope_table_f32", "ngram_ids_i32",
+        "hc_enter_bf16", "rope_table_f32", "ngram_ids_i32", "logits_gemm_i8",
         "add_bf16", "mul_bf16",
         /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, and its decode
          * attention and merge at two query heads a KV head */
@@ -7329,6 +7330,7 @@ extern "C" int rad_kernel_chain(int i) {
         if (std::strcmp(k->name, p) == 0) return 2;
     static const char* const kChainedHostTwins[] = {
         "ar_mhc_post_3rank_host", "ar_hc_write_host", "ar_gather_hc_write_host",
+        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host",
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;

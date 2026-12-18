@@ -37,7 +37,7 @@ __device__ __forceinline__ void r2d_gemm_bf16_nt_m16_kernel_body(
         const __hip_bfloat16* __restrict__ A, const __hip_bfloat16* __restrict__ W,
         __hip_bfloat16* __restrict__ C, int K, int N, int WV, int SK, int LDA, int LDC) {
     extern __shared__ float red[];                      // WV*SK*MT split-K scratch
-    const int tid = threadIdx.x, wave = tid / WAVE, lane = tid % WAVE;
+    const int tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid / WAVE), lane = tid % WAVE;
     const int col_local = wave / SK, ksplit = wave % SK;
     const int j = blockIdx.x * WV + col_local;
     const int Ks = K / SK, kbase = ksplit * Ks;
@@ -138,7 +138,7 @@ __device__ __forceinline__ void r2d_gemv_bf16_body(
         const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
         __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int G, int LDA, int LDC) {
     __shared__ float red[512];                          /* G * SK * MT * CPW <= 512 */
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
     const int g = wave / SK, s = wave % SK;
     const int j0 = (blockIdx.x * G + g) * CPW;
     const int Ks = K / SK, kb = s * Ks;
