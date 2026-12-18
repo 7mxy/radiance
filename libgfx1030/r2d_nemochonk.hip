@@ -242,12 +242,10 @@ struct GdpRecMeta {
 };
 
 /* Register-resident wave32 GDP recurrence split across dv (4 waves = 4 rows of S per block):
- * Each wave owns 1 row of S (vi = blockIdx.z * 4 + wave) and each lane owns dk/32 cols of S
- * (ki = lane + 32*c). For Nano/Flash (dv=64, dk=128), each lane holds only 4 floats of S ->
- * ~28 VGPRs, 0 spills, 16 waves/SIMD, and 16 blocks/head (96-160 blocks on TP4) saturating all
- * 72 CUs even at seqs=1 prefill. */
+ * Used when H * n_seqs is small (decode or single-seq prefill on TP4), creating 16 blocks/head
+ * to saturate all 72 CUs with only 4 floats/lane of S (~28 VGPRs). */
 template <int MAX_KC>
-__global__ __launch_bounds__(128) void gdp_recurrence_kernel(
+__global__ __launch_bounds__(128) void gdp_recurrence_split_kernel(
     const void* __restrict__ q, const void* __restrict__ k, const void* __restrict__ v,
     const void* __restrict__ adec, const void* __restrict__ b,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
@@ -350,6 +348,141 @@ __global__ __launch_bounds__(128) void gdp_recurrence_kernel(
     for (int c = 0; c < MAX_KC; ++c) {
         const int ki = lane + 32 * c;
         if (ki < m.dk) state[st_base + (long)ki * m.st3] = S[c];
+    }
+}
+
+/* Full-head wave32 GDP recurrence (8 waves = full dv per block):
+ * Used for large multi-sequence prefill where H * n_seqs already saturates the CUs, reading
+ * k/q once per head instead of 16x. */
+template <int MAX_VR, int MAX_KC>
+__global__ __launch_bounds__(256) void gdp_recurrence_full_kernel(
+    const void* __restrict__ q, const void* __restrict__ k, const void* __restrict__ v,
+    const void* __restrict__ adec, const void* __restrict__ b,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    float* __restrict__ state, const int32_t* __restrict__ cu,
+    const int32_t* __restrict__ slots, const int32_t* __restrict__ pos,
+    void* __restrict__ o, GdpRecMeta m) {
+    const int lane = (int)threadIdx.x;
+    const int wave = (int)threadIdx.y;
+    const int h    = (int)blockIdx.x;
+    const int s    = (int)blockIdx.y;
+
+    const int t0 = cu[(long)s * m.cu_s];
+    const int t1 = cu[(long)(s + 1) * m.cu_s];
+    if (t1 <= t0) return;
+    const int slot = slots[(long)s * m.sl_s];
+    if (slot < 0 || slot >= m.n_slots) return;
+
+    const float a_exp = expf(A_log[(long)h * m.al_s]);
+    const float dt_b  = dt_bias[(long)h * m.dt_s];
+    constexpr float kL2Eps = 1e-6f;
+
+    float S[MAX_VR][MAX_KC];
+#pragma unroll
+    for (int r = 0; r < MAX_VR; ++r) {
+        const int vi = wave + 8 * r;
+#pragma unroll
+        for (int c = 0; c < MAX_KC; ++c) {
+            const int ki = lane + 32 * c;
+            S[r][c] = (vi < m.dv && ki < m.dk)
+                ? state[(long)slot * m.st0 + (long)h * m.st1 + (long)vi * m.st2 + (long)ki * m.st3]
+                : 0.0f;
+        }
+    }
+
+    for (int t = t0; t < t1; ++t) {
+        if (pos[(long)t * m.pos_s] == 0) {
+#pragma unroll
+            for (int r = 0; r < MAX_VR; ++r)
+#pragma unroll
+                for (int c = 0; c < MAX_KC; ++c) S[r][c] = 0.0f;
+        }
+
+        const float av = nc_ld(adec, (long)t * m.ar + (long)h * m.ac, m.a_bf16 != 0);
+        const float x_sp = av + dt_b;
+        float g = -a_exp * (x_sp > 20.0f ? x_sp : log1pf(expf(x_sp)));
+        if (m.has_lb && g < m.lb) g = m.lb;
+        const float decay = expf(g);
+#pragma unroll
+        for (int r = 0; r < MAX_VR; ++r)
+#pragma unroll
+            for (int c = 0; c < MAX_KC; ++c) S[r][c] *= decay;
+
+        for (int j = 0; j < m.nh; ++j) {
+            float kr[MAX_KC];
+            float kn2 = 0.0f;
+            const long kb = (long)t * m.kr + (long)((h * m.nh + j) * m.dk) * m.kc;
+#pragma unroll
+            for (int c = 0; c < MAX_KC; ++c) {
+                const int ki = lane + 32 * c;
+                const float kv = (ki < m.dk) ? nc_ld(k, kb + (long)ki * m.kc, m.k_bf16 != 0) : 0.0f;
+                kr[c] = kv;
+                kn2 += kv * kv;
+            }
+            kn2 = r2d_wave_sum(kn2);
+            const float kinv = rsqrtf(kn2 + kL2Eps);
+#pragma unroll
+            for (int c = 0; c < MAX_KC; ++c) kr[c] *= kinv;
+
+            const float bv = nc_ld(b, (long)t * m.br + (long)(h * m.nh + j) * m.bc, m.b_bf16 != 0);
+            const float beta = nc_sigmoid(bv);
+            const long vb = (long)t * m.vr + (long)((h * m.nh + j) * m.dv) * m.vc;
+
+#pragma unroll
+            for (int r = 0; r < MAX_VR; ++r) {
+                const int vi = wave + 8 * r;
+                if (vi < m.dv) {
+                    float sk = 0.0f;
+#pragma unroll
+                    for (int c = 0; c < MAX_KC; ++c) sk += S[r][c] * kr[c];
+                    sk = r2d_wave_sum(sk);
+                    const float vv = nc_ld(v, vb + (long)vi * m.vc, m.v_bf16 != 0);
+                    const float delta = beta * (vv - sk);
+#pragma unroll
+                    for (int c = 0; c < MAX_KC; ++c) S[r][c] = fmaf(delta, kr[c], S[r][c]);
+                }
+            }
+        }
+
+        float qr[MAX_KC];
+        float qn2 = 0.0f;
+        const long qb = (long)t * m.qr + (long)(h * m.dk) * m.qc;
+#pragma unroll
+        for (int c = 0; c < MAX_KC; ++c) {
+            const int ki = lane + 32 * c;
+            const float qv = (ki < m.dk) ? nc_ld(q, qb + (long)ki * m.qc, m.q_bf16 != 0) : 0.0f;
+            qr[c] = qv;
+            qn2 += qv * qv;
+        }
+        qn2 = r2d_wave_sum(qn2);
+        const float qinv = m.q_scale * rsqrtf(qn2 + kL2Eps);
+#pragma unroll
+        for (int c = 0; c < MAX_KC; ++c) qr[c] *= qinv;
+
+        const long ob = (long)t * m.or_ + (long)(h * m.dv) * m.oc;
+#pragma unroll
+        for (int r = 0; r < MAX_VR; ++r) {
+            const int vi = wave + 8 * r;
+            if (vi < m.dv) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int c = 0; c < MAX_KC; ++c) acc = fmaf(S[r][c], qr[c], acc);
+                acc = r2d_wave_sum(acc);
+                if (lane == 0) nc_st(o, ob + (long)vi * m.oc, acc, m.o_bf16 != 0);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < MAX_VR; ++r) {
+        const int vi = wave + 8 * r;
+#pragma unroll
+        for (int c = 0; c < MAX_KC; ++c) {
+            const int ki = lane + 32 * c;
+            if (vi < m.dv && ki < m.dk)
+                state[(long)slot * m.st0 + (long)h * m.st1 + (long)vi * m.st2 + (long)ki * m.st3] =
+                    S[r][c];
+        }
     }
 }
 
@@ -474,6 +607,7 @@ __global__ __launch_bounds__(128) void dsa_token_score_kernel(
     constexpr int kKeysPerWave = 8;
     constexpr int kBlockKeys   = 4 * kKeysPerWave;
     __shared__ float coeffs[64];
+    __shared__ float sh_e4m3[256];
     __shared__ int   sh_seq, sh_rem;
     extern __shared__ uint8_t qa[]; /* m.heads * m.n bytes */
 
@@ -483,6 +617,9 @@ __global__ __launch_bounds__(128) void dsa_token_score_kernel(
     const int o_r  = (int)blockIdx.y;
     const int r    = m.row0 + o_r;
     const int tb   = (int)blockIdx.x * kBlockKeys;
+
+    sh_e4m3[tid]       = r2d_fp8::e4m3((uint32_t)tid);
+    sh_e4m3[tid + 128] = r2d_fp8::e4m3((uint32_t)(tid + 128));
 
     if (tid == 0) {
         int s = -1;
@@ -537,20 +674,20 @@ __global__ __launch_bounds__(128) void dsa_token_score_kernel(
         if (m.n <= 128) {
             const int d = lane << 2;
             const uint32_t kw = (d < m.n) ? nc_bytes4(kp + d) : 0u;
-            const float k0 = (d < m.n) ? r2d_fp8::e4m3(kw & 0xffu) : 0.0f;
-            const float k1 = (d < m.n) ? r2d_fp8::e4m3((kw >> 8) & 0xffu) : 0.0f;
-            const float k2 = (d < m.n) ? r2d_fp8::e4m3((kw >> 16) & 0xffu) : 0.0f;
-            const float k3 = (d < m.n) ? r2d_fp8::e4m3((kw >> 24) & 0xffu) : 0.0f;
+            const float k0 = (d < m.n) ? sh_e4m3[kw & 0xffu] : 0.0f;
+            const float k1 = (d < m.n) ? sh_e4m3[(kw >> 8) & 0xffu] : 0.0f;
+            const float k2 = (d < m.n) ? sh_e4m3[(kw >> 16) & 0xffu] : 0.0f;
+            const float k3 = (d < m.n) ? sh_e4m3[(kw >> 24) & 0xffu] : 0.0f;
 
             float sum = 0.0f;
             for (int h = 0; h < m.heads; ++h) {
                 const uint32_t qw = (d < m.n) ? *(const uint32_t*)(qa + h * m.n + d) : 0u;
                 float dot = 0.0f;
                 if (d < m.n) {
-                    dot = k0 * r2d_fp8::e4m3(qw & 0xffu)
-                        + k1 * r2d_fp8::e4m3((qw >> 8) & 0xffu)
-                        + k2 * r2d_fp8::e4m3((qw >> 16) & 0xffu)
-                        + k3 * r2d_fp8::e4m3((qw >> 24) & 0xffu);
+                    dot = fmaf(k0, sh_e4m3[qw & 0xffu],
+                          fmaf(k1, sh_e4m3[(qw >> 8) & 0xffu],
+                          fmaf(k2, sh_e4m3[(qw >> 16) & 0xffu],
+                               k3 * sh_e4m3[(qw >> 24) & 0xffu])));
                 }
                 dot = r2d_wave_sum(dot);
                 sum += fmaxf(dot, 0.0f) * coeffs[h];
@@ -563,10 +700,10 @@ __global__ __launch_bounds__(128) void dsa_token_score_kernel(
                 for (int d = lane << 2; d < m.n; d += 128) {
                     const uint32_t kw = nc_bytes4(kp + d);
                     const uint32_t qw = *(const uint32_t*)(qa + h * m.n + d);
-                    dot += r2d_fp8::e4m3(kw & 0xffu) * r2d_fp8::e4m3(qw & 0xffu)
-                         + r2d_fp8::e4m3((kw >> 8) & 0xffu) * r2d_fp8::e4m3((qw >> 8) & 0xffu)
-                         + r2d_fp8::e4m3((kw >> 16) & 0xffu) * r2d_fp8::e4m3((qw >> 16) & 0xffu)
-                         + r2d_fp8::e4m3((kw >> 24) & 0xffu) * r2d_fp8::e4m3((qw >> 24) & 0xffu);
+                    dot += sh_e4m3[kw & 0xffu] * sh_e4m3[qw & 0xffu]
+                         + sh_e4m3[(kw >> 8) & 0xffu] * sh_e4m3[(qw >> 8) & 0xffu]
+                         + sh_e4m3[(kw >> 16) & 0xffu] * sh_e4m3[(qw >> 16) & 0xffu]
+                         + sh_e4m3[(kw >> 24) & 0xffu] * sh_e4m3[(qw >> 24) & 0xffu];
                 }
                 dot = r2d_wave_sum(dot);
                 sum += fmaxf(dot, 0.0f) * coeffs[h];
@@ -1307,21 +1444,43 @@ extern "C" int r2d_rad_gdp_recurrence(const RadArgs* a, RadStream stream) {
     meta.o_bf16 = o.dtype == RAD_BF16 ? 1 : 0;
 
     const long n_seqs = cu.shape[0] - 1;
+    const bool use_full = (H * n_seqs >= 32) && (q.shape[0] > n_seqs * 8);
+    if (use_full) {
+        const dim3 grid((unsigned)H, (unsigned)n_seqs);
+        const dim3 blk(32, 8);
+        if (dv <= 16 && dk <= 32)
+            return R2D_EMIT(stream, (gdp_recurrence_full_kernel<2, 1>), grid, blk, 0,
+                            q.data, k.data, v.data, adec.data, b.data,
+                            (const float*)A_log.data, (const float*)dt_bias.data,
+                            (float*)state.data, (const int32_t*)cu.data,
+                            (const int32_t*)slots.data, (const int32_t*)pos.data, o.data, meta);
+        if (dv <= 64 && dk <= 128)
+            return R2D_EMIT(stream, (gdp_recurrence_full_kernel<8, 4>), grid, blk, 0,
+                            q.data, k.data, v.data, adec.data, b.data,
+                            (const float*)A_log.data, (const float*)dt_bias.data,
+                            (float*)state.data, (const int32_t*)cu.data,
+                            (const int32_t*)slots.data, (const int32_t*)pos.data, o.data, meta);
+        return R2D_EMIT(stream, (gdp_recurrence_full_kernel<16, 4>), grid, blk, 0,
+                        q.data, k.data, v.data, adec.data, b.data,
+                        (const float*)A_log.data, (const float*)dt_bias.data,
+                        (float*)state.data, (const int32_t*)cu.data,
+                        (const int32_t*)slots.data, (const int32_t*)pos.data, o.data, meta);
+    }
     const dim3 grid((unsigned)H, (unsigned)n_seqs, (unsigned)((dv + 3) / 4));
     const dim3 blk(32, 4);
     if (dk <= 32)
-        return R2D_EMIT(stream, (gdp_recurrence_kernel<1>), grid, blk, 0,
+        return R2D_EMIT(stream, (gdp_recurrence_split_kernel<1>), grid, blk, 0,
                         q.data, k.data, v.data, adec.data, b.data,
                         (const float*)A_log.data, (const float*)dt_bias.data,
                         (float*)state.data, (const int32_t*)cu.data,
                         (const int32_t*)slots.data, (const int32_t*)pos.data, o.data, meta);
     if (dk <= 64)
-        return R2D_EMIT(stream, (gdp_recurrence_kernel<2>), grid, blk, 0,
+        return R2D_EMIT(stream, (gdp_recurrence_split_kernel<2>), grid, blk, 0,
                         q.data, k.data, v.data, adec.data, b.data,
                         (const float*)A_log.data, (const float*)dt_bias.data,
                         (float*)state.data, (const int32_t*)cu.data,
                         (const int32_t*)slots.data, (const int32_t*)pos.data, o.data, meta);
-    return R2D_EMIT(stream, (gdp_recurrence_kernel<4>), grid, blk, 0,
+    return R2D_EMIT(stream, (gdp_recurrence_split_kernel<4>), grid, blk, 0,
                     q.data, k.data, v.data, adec.data, b.data,
                     (const float*)A_log.data, (const float*)dt_bias.data,
                     (float*)state.data, (const int32_t*)cu.data,
