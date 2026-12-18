@@ -284,6 +284,35 @@ static int meta_from_params_json(const std::string& path, MetaOwn* out) {
     m.rope_theta      = (float)gf("rope_theta", 10000.0);
     m.rope_scale      = 1.0f;
 
+    /* Expose NemoChonk's Pixtral vision_encoder block under the standard vision_config.* /
+     * processor.* keys so core/mm/processor.cpp and rad-convert --add-vision recognise it. */
+    if (out->arch == "nemochonk" && gi("vision_encoder.hidden_size", 0) > 0) {
+        auto alias = [&](const char* dst, const char* src, const char* fallback = nullptr) {
+            if (out->get(dst)) return;
+            if (const char* v = src ? gs(src) : nullptr; v && *v) out->kv(dst, v);
+            else if (fallback) out->kv(dst, fallback);
+        };
+        alias("vision_config.model_type", nullptr, "pixtral");
+        alias("vision_config.hidden_act", nullptr, "silu");
+        alias("vision_config.hidden_size", "vision_encoder.hidden_size");
+        alias("vision_config.intermediate_size", "vision_encoder.intermediate_size");
+        alias("vision_config.num_hidden_layers", "vision_encoder.num_hidden_layers");
+        alias("vision_config.num_attention_heads", "vision_encoder.num_attention_heads");
+        alias("vision_config.patch_size", "vision_encoder.patch_size");
+        alias("vision_config.num_channels", "vision_encoder.num_channels", "3");
+        alias("vision_config.image_size", "vision_encoder.image_size");
+        alias("vision_config.rope_theta", "vision_encoder.rope_theta", "10000.0");
+        alias("spatial_merge_size", "vision_encoder.spatial_merge_size", "2");
+        alias("image_token_index", "vision_encoder.image_token_id", "10");
+        alias("processor.image_token", nullptr, "[IMG]");
+        alias("processor.image_break_token", nullptr, "[IMG_BREAK]");
+        alias("processor.image_end_token", nullptr, "[IMG_END]");
+        const char* max_img = gs("vision_encoder.max_image_size");
+        if (!max_img || !*max_img) max_img = gs("vision_encoder.image_size");
+        if (max_img && *max_img && !out->get("processor.image_processor.size.longest_edge"))
+            out->kv("processor.image_processor.size.longest_edge", max_img);
+    }
+
     out->quant = quant_descriptor(*out);
     out->finish();
     return RAD_OK;

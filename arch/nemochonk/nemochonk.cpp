@@ -30,6 +30,8 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_expert_split.h>
 
+#include "pixtral.h"
+
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -253,6 +255,11 @@ struct Model {
     rad_op op_embed = 0, op_embed_ar = 0, op_wr_init = 0;
     rad_op op_final_read = 0, op_gather = 0, op_logits = 0;
 
+    /* Vision media injection (Pixtral tower -> x_emb before wide_res_init) */
+    rad_buf mm_rows = 0;
+    rad_op  op_mm_copy = 0, op_mm_reduce = 0, op_mm_scatter = 0;
+    PixtralVision vision{};
+
     std::vector<Block> blocks;
 
     /* Native sequential MTP drafter (declared when container carries mtp_* and speculation is on) */
@@ -464,6 +471,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (has_backing && !weight_enc(b, eh_nm, &eh_enc)) {
             want_mtp = false;
             rad_note(b, "nemochonk: container has no MTP weights; native MTP disabled");
+        }
+    }
+
+    bool want_vision = (ctx->max_enc_patches > 0) && PixtralVision::present(meta);
+    if (want_vision) {
+        const int vrc = PixtralVision::probe_backing(b, nm, has_backing);
+        if (vrc < 0) return vrc;
+        if (vrc == 0) {
+            want_vision = false;
+            rad_note(b, "nemochonk: container has no vision weights; Pixtral vision disabled");
         }
     }
 
@@ -681,6 +698,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                        RAD_WEIGHTS(m.w_emb)),
                     {}, { m.x_emb });
     if (g.world > 1) m.op_embed_ar = decl_all_reduce_exact(b, g, m.x_emb);
+
+    if (want_vision) {
+        m.mm_rows = decl_b(b, nm.f("mm_rows"), RAD_BF16, { T, D });
+        if (!m.mm_rows) return RAD_E_INVAL;
+        m.op_mm_copy = rw(b, RAD_OP(b, "cast",
+                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
+                                        RAD_STR("from", "bf16"), RAD_STR("to", "bf16")),
+                             RAD_NOWEIGHTS),
+                          {}, { m.mm_rows });
+        if (g.world > 1) m.op_mm_reduce = decl_all_reduce_exact(b, g, m.mm_rows);
+        m.op_mm_scatter = rw(b, RAD_OP(b, "scatter_rows",
+                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
+                                           RAD_STR("dtype", "bf16")),
+                                RAD_NOWEIGHTS),
+                             { m.mm_rows, m.x_emb }, { m.x_emb });
+        if (!m.op_mm_copy || !m.op_mm_scatter) return RAD_E_INVAL;
+    }
 
     m.op_wr_init = rw(b, RAD_OP(b, "wide_res_init",
                          RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
@@ -1551,7 +1585,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.have_mtp = true;
     }
 
-    g_models[rad_build_slot(ctx)] = std::move(owned);
+    /* ---- Optional Pixtral vision encoder + PatchMerger + VL adapter ---- */
+    if (want_vision) {
+        const int first_vision_group =
+            (int)std::max<int64_t>(meta->n_layers, (int64_t)c.blocks.size()) + 1;
+        RAD_ARCH_TRY(m.vision.declare(b, meta, ctx, nm, D, first_vision_group,
+                                      /*patch_mapped=*/true));
+    }
+
+    if (!ctx->shape_probe) g_models[rad_build_slot(ctx)] = std::move(owned);
     return RAD_OK;
 }
 
@@ -1718,10 +1760,15 @@ static void draft_pass(RadCtx* ctx, const Model& m, const RadBatch* batch) {
 }
 
 static void step(RadCtx* ctx, const RadBatch* batch) {
-    if (!ctx || !batch || batch->n_tok < 1) return;
+    if (!ctx || !batch) return;
     Model* mp = g_models[rad_slot(ctx)].get();
     if (!mp) return;
     const Model& m = *mp;
+    if (batch->enc != 0) {
+        m.vision.step(ctx, batch);
+        return;
+    }
+    if (batch->n_tok < 1) return;
     if (batch->draft_pass != 0) {
         draft_pass(ctx, m, batch);
         return;
@@ -1733,6 +1780,19 @@ static void step(RadCtx* ctx, const RadBatch* batch) {
     RAD_ISSUE_N(ctx, m.op_embed, T, praw(batch->token_ids, RAD_I32, T),
                 RAD_W(m.w_emb), brows(m.x_emb, T));
     if (m.op_embed_ar) RAD_ISSUE_N(ctx, m.op_embed_ar, T * c.n_embd, brows(m.x_emb, T), RAD_NONE);
+    if (batch->n_mm_rows > 0) {
+        const int64_t nmm = batch->n_mm_rows;
+        if (!m.op_mm_scatter || nmm > T || !batch->mm_embd || !batch->mm_rows) {
+            rad_step_fail(ctx, "nemochonk: media rows supplied without active vision encoder");
+            return;
+        }
+        RAD_ISSUE_N(ctx, m.op_mm_copy, nmm, praw2(batch->mm_embd, RAD_BF16, nmm, c.n_embd),
+                    brows(m.mm_rows, nmm));
+        if (m.op_mm_reduce)
+            RAD_ISSUE_N(ctx, m.op_mm_reduce, nmm * c.n_embd, brows(m.mm_rows, nmm), RAD_NONE);
+        RAD_ISSUE_N(ctx, m.op_mm_scatter, nmm, brows(m.mm_rows, nmm),
+                    praw(batch->mm_rows, RAD_I32, nmm), brows(m.x_emb, T));
+    }
     RAD_ISSUE_N(ctx, m.op_wr_init, T, brows(m.x_emb, T), brows(m.r_buf, T));
 
     for (int bi = 0; bi < (int)m.blocks.size(); ++bi) {
@@ -1903,6 +1963,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         const int64_t depth = meta_text_geti(meta, "mtp.depth", 3);
         out->draft_depth = (int)(depth > 0 ? depth : 3);
     }
+    const int64_t enc_merge = PixtralVision::merge_factor(meta);
+    if (enc_merge > 0) out->enc_merge = (int)enc_merge;
     out->shape_probe_ok = 1;
     out->kv_fp8_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;

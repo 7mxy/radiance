@@ -21,7 +21,7 @@
       {{- message["content"] -}}
     {%- elif message["content"] is iterable -%}
       {%- for part in message["content"] -%}
-        {%- if part["type"] == "text" -%}{{- part["text"] -}}{%- endif -%}
+        {%- if part["type"] == "text" or part["type"] == "media_marker" -%}{{- part["text"] -}}{%- endif -%}
       {%- endfor -%}
     {%- endif -%}
     {{- "[/INST]" -}}

@@ -1,9 +1,9 @@
 # Mistral 5 / NemoChonk on `gfx1030` — Architecture, Validation & Tuning Report
 
-This document covers full language-only support, native 3-token MTP speculative decoding, Tekken v15 reasoning & tool-calling, direct OCP MXFP4 weight preservation (`0` re-quantized weights), and verified `gfx1030` (4× Radeon PRO V620, 128 GiB VRAM, 180W power cap, `p2p: "off"`) benchmarks for:
+This document covers full multimodal support (language + Pixtral vision), native 3-token MTP speculative decoding, Tekken v15 reasoning & tool-calling, direct OCP MXFP4 weight preservation (`0` re-quantized weights), and verified `gfx1030` (4× Radeon PRO V620, 128 GiB VRAM, 180W power cap, `p2p: "off"`) benchmarks for:
 
-- **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (`55.68 GiB` `.rad` with native MTP, 100% VRAM-resident on 4× V620)
-- **`mistralai/NemoChonk-Flash-422B-A24B-Preview`** (`237.36 GiB` `.rad` with native MTP, `expert_tiered` VRAM + pinned host RAM with LFU heat engine & prefill stager on 4× V620 + 256 GiB RAM)
+- **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (`58.80 GiB` `.rad` with native MTP + 30-layer BF16 Pixtral vision, 100% VRAM-resident on 4× V620)
+- **`mistralai/NemoChonk-Flash-422B-A24B-Preview`** (`240.54 GiB` `.rad` with native MTP + 30-layer BF16 Pixtral vision, `expert_tiered` VRAM + pinned host RAM with `vision-tower-placement: ram`, LFU heat engine & prefill stager on 4× V620 + 256 GiB RAM)
 
 ---
 
@@ -27,12 +27,16 @@ This document covers full language-only support, native 3-token MTP speculative 
      - **Prefill / Large batch (`T > 4 * experts`)**: 32×64 LDS-tiled `v_dot2_f32_f16` (`mx_moe_prefill_fdot2_kernel`, `8.4 KiB` LDS, `kb += 128`) with 100% coalesced 64B cache-line `uint4` weight loads and 32B `uint2` activation loads, reaching `~27 TFLOP/s` on 180W `gfx1030`.
 6. **Native Sequential MTP Speculative Drafter (`MtpHead`)**:
    - Supports both Nano (`mtp.shortcut_moe = true`) and Flash (`mtp.shortcut_moe = false`), sharing the trunk output embedding and running serial draft passes with adaptive/fixed depth and hybrid prompt lookup.
+7. **Pixtral Multimodal Vision Encoder (`arch/nemochonk/pixtral.h`, `core/mm/processor.cpp`, `tools/rad_add_vision.cpp`)**:
+   - Full 30-layer BF16 Pixtral ViT (`width=2048`, `heads=16`, `head_dim=128`, `ff=6144`, `patch=14`, `max_image_size=1540`, `spatial_merge_size=2`) + `pre_mm_projector_norm` + `PatchMerger` (`pixtral_merge`) + 2-layer `gelu_tanh` vision-language adapter (`3.11 GiB` Nano / `3.16 GiB` Flash).
+   - Native Mistral `wq`/`wk` complex RoPE pairs permuted to half-split layout at conversion/load via `RAD_MAP_ROWS` so Radiance's `pixtral_rope` and tiled `attn_dense_h128_bf16` FlashAttention execute directly (`10.1×` faster than un-tiled `embed_attn` on `1400×1400` images).
+   - TP4 media injection (`cast` -> `all_reduce_exact` -> `scatter_rows` into `x_emb` before `wide_res_init`), graceful fallback for text-only `.rad` containers, and `rad-convert --add-vision` fast attachment onto existing `.rad` trunks.
 
 ---
 
 ## 2. Verification Results (`fogbox`, 4× Radeon PRO V620 `gfx1030`)
 
-- **Host CTest Suite**: `208/208` PASS (`nemochonk_test`: `338,713` checks including GDP rollback & MTP; `avx_check`: `365/365` PASS; `shipped_plugins_test`: Tekken v15 `chat_format` PASS; `gpu_kernel_audit`: PASS).
+- **Host CTest Suite**: `216/216` PASS (`nemochonk_test` including GDP rollback, MTP, and Pixtral vision + RoPE row-permutation verification; `avx_check`: `365/365` PASS; `shipped_plugins_test`: Tekken v15 `chat_format` PASS; `convert_test` & `gpu_kernel_audit`: PASS).
 - **GPU Kernel Self-Tests**:
   - `r2d_selftest libgfx1030.so --case moe_gemm_mxfp4a8`: **100% PASS** (M up to 4096, `parts=1/2`, `pooled=0/1`, exceptional E8M0 `0`/`255`, holes, red zones).
   - `rad-kbench` on Nano + MTP `.rad`: **160/160 PASS**, `0` failed, `0` OOB, worst `rel_l2 = 1.137e-4`; vectorized `gdp_recurrence`: **80/80 PASS**, worst `rel_l2 = 7.930e-5`.
@@ -58,6 +62,8 @@ This document covers full language-only support, native 3-token MTP speculative 
 | 4-stream concurrent decode (`4 × 200` tok) | 83 tok/s agg | **`214.8 tok/s` agg** (`56.6–63.2 tok/s/stream`) | **2.6×** |
 | 8-stream concurrent decode (`8 × 200` tok) | — | **`284.9 tok/s` agg** (`37.6–41.7 tok/s/stream`) | verified |
 | Determinism (`temp=0`) & French/Japanese UTF-8 | — | **exact match** & clean UTF-8 | verified |
+| Vision (`448×448` shapes/count, `560×196` OCR, 2-image) | — | **`1.19–2.25 s` E2E** (exact spatial RoPE, `RADIANCE-4096` verbatim OCR, 2-image) | verified |
+| Vision high-res (`1400×1400`, 10K patches / 2.5K tok) | `80.90 s` (`embed_attn`) | **`8.02 s` E2E** (`attn_dense_h128_bf16`, `VmSwap = 0`) | **10.1×** |
 
 ### 3.2 `NemoChonk-Flash-422B-A24B-Preview` (`237.36 GiB` `.rad`, `expert_tiered` + LFU heat engine)
 
@@ -79,13 +85,21 @@ This document covers full language-only support, native 3-token MTP speculative 
 
 ## 4. Conversion & Serving Commands
 
-### Convert HF Safetensors to Direct OCP MXFP4 `.rad` (with Native MTP, Language-Only)
+### Convert HF Safetensors to Direct OCP MXFP4 `.rad` (Full Multimodal + Native MTP)
 
 ```bash
 rad-convert \
-  --language-model-only \
   --max-tok 4096 \
   --max-ctx 262144 \
+  /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  -o /path/to/nemochonk-nano-95b-mxfp4.rad
+```
+
+Or attach the BF16 Pixtral vision tower onto an existing text-only `.rad` without re-converting the trunk:
+
+```bash
+rad-convert \
+  --add-vision /path/to/nemochonk-nano-95b-mxfp4-text.rad \
   /path/to/NemoChonk-Nano-95B-A7B-Preview \
   -o /path/to/nemochonk-nano-95b-mxfp4.rad
 ```
@@ -131,6 +145,7 @@ models:
     expert-split: "142,86,142,142"
     placement: expert_tiered
     embedding-placement: ram
+    vision-tower-placement: ram
     host-pool-mib: 159744
     copyless-residents: false
     weights-disk-tier: false

@@ -336,6 +336,100 @@ TEST(nemochonk_declare_mtp_and_probe_nano_vs_flash) {
     }
 }
 
+TEST(nemochonk_declare_vision_pixtral_and_probe) {
+    for (bool flash : { false, true }) {
+        NcMeta m(flash);
+        auto add_kv = [&](const char* key, const char* val) {
+            m.k.push_back(key);
+            m.v.push_back(val);
+        };
+        add_kv("vision_encoder.hidden_size", "2048");
+        add_kv("vision_encoder.intermediate_size", "6144");
+        add_kv("vision_encoder.num_hidden_layers", "30");
+        add_kv("vision_encoder.num_attention_heads", "16");
+        add_kv("vision_encoder.patch_size", "14");
+        add_kv("vision_encoder.num_channels", "3");
+        add_kv("vision_encoder.image_size", "1540");
+        add_kv("vision_encoder.max_image_size", "1540");
+        add_kv("vision_encoder.rope_theta", "10000.0");
+        add_kv("vision_encoder.spatial_merge_size", "2");
+        add_kv("vision_encoder.image_token_id", "10");
+        add_kv("vision_encoder.mm_projector_id", "patch_merge");
+        add_kv("vision_encoder.add_pre_mm_projector_layer_norm", "true");
+        add_kv("vision_encoder.adapter_bias", "false");
+        add_kv("vision_encoder.projector_gelu_tanh_approximate", "true");
+        add_kv("vision_config.model_type", "pixtral");
+        m.kp.clear();
+        m.vp.clear();
+        for (size_t i = 0; i < m.k.size(); ++i) {
+            m.kp.push_back(m.k[i].c_str());
+            m.vp.push_back(m.v[i].c_str());
+        }
+        m.meta.n_kv   = (int)m.kp.size();
+        m.meta.kv_key = m.kp.data();
+        m.meta.kv_val = m.vp.data();
+
+        RadArchProbe pr{};
+        CHECK_EQ(nemochonk::probe(&m.meta, &pr), RAD_OK);
+        CHECK_EQ(pr.enc_merge, 4);
+
+        for (int world : { 1, 4 }) {
+            RadBuilder b{};
+            RadBuildCtx ctx = nc_ctx(0, world);
+            ctx.max_spec = 3;
+            ctx.max_enc_patches = 16384;
+            const int rc = nemochonk::declare(&b, &m.meta, &ctx);
+            CHECK_EQ(rc, RAD_OK);
+
+            const auto* mdl = nemochonk::g_models[0].get();
+            CHECK(mdl != nullptr);
+            CHECK(mdl->vision.on);
+            CHECK_EQ(b.encoder_name, std::string("vision"));
+            CHECK_EQ((int)b.encoder.modalities, (int)RAD_MM_IMAGE);
+            CHECK_EQ(b.encoder.patch_dim, 588);
+            CHECK_EQ(b.encoder.merge, 4);
+            CHECK_EQ(b.encoder.n_embd, flash ? 5632 : 3072);
+            CHECK_EQ(b.encoder.max_patches, 16384);
+
+            int n_rope = 0, n_eattn = 0, n_merge = 0, n_gelu_tanh = 0, n_scatter = 0;
+            for (const auto& op : b.ops) {
+                if (op.op == "pixtral_rope") ++n_rope;
+                else if (op.op == "attn_dense") ++n_eattn;
+                else if (op.op == "pixtral_merge") ++n_merge;
+                else if (op.op == "gelu_tanh") ++n_gelu_tanh;
+                else if (op.op == "scatter_rows") ++n_scatter;
+            }
+            CHECK_EQ(n_rope, 30);
+            CHECK_EQ(n_eattn, 30);
+            CHECK_EQ(n_merge, 1);
+            CHECK_EQ(n_gelu_tanh, 1);
+            CHECK_EQ(n_scatter, 1);
+
+            /* Verify native Mistral wq/wk RoPE row permutation (head_dim=128, half=64):
+             * dest row 0 -> src 0, dest row 1 -> src 2, dest row 64 -> src 1, dest row 65 -> src 3. */
+            std::vector<int> q_rows;
+            for (const auto& mp : b.maps) {
+                if (mp.declared != "v.blk.0.qkv.weight") continue;
+                for (size_t j = 0; j < mp.src.size(); ++j) {
+                    if (mp.src[j].find("attention.wq.weight") != std::string::npos)
+                        q_rows.push_back(mp.src_index[j]);
+                }
+            }
+            CHECK_EQ((int)q_rows.size(), 2048);
+            CHECK_EQ(q_rows[0], 0);
+            CHECK_EQ(q_rows[1], 2);
+            CHECK_EQ(q_rows[63], 126);
+            CHECK_EQ(q_rows[64], 1);
+            CHECK_EQ(q_rows[65], 3);
+            CHECK_EQ(q_rows[127], 127);
+            CHECK_EQ(q_rows[128], 128);
+            CHECK_EQ(q_rows[192], 129);
+
+            nemochonk::g_models[0].reset();
+        }
+    }
+}
+
 TEST(nemochonk_ref_gdp_recurrence_speculative_verify_rollback) {
     /* Verify 2D slots[1, 4] + accepted rollback matches clean 1-token-at-a-time recurrence
      * when speculative draft tokens 2 and 3 are rejected (only 2 of 4 accepted)! */
