@@ -1910,6 +1910,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 }
 
 static const RadChatFormat* chat_format(const RadModelMeta*) {
+    static const char* const kToolTriggers[] = { "[TOOL_CALLS]" };
     static const RadChatFormat f = [] {
         RadChatFormat x{};
         x.struct_size = sizeof(x);
@@ -1917,6 +1918,13 @@ static const RadChatFormat* chat_format(const RadModelMeta*) {
         x.reasoning_open = "[THINK]";
         x.reasoning_close = "[/THINK]";
         x.reasoning_in_prompt = RAD_CHAT_THINK_FROM_PROMPT;
+        x.reasoning_breaks = kToolTriggers;
+        x.n_reasoning_breaks = 1;
+        x.args_form = RAD_CHAT_ARGS_OBJECT;
+        x.name_prefix = "[TOOL_CALLS]";
+        x.name_suffix = "[ARGS]";
+        x.triggers = kToolTriggers;
+        x.n_triggers = 1;
         return x;
     }();
     return &f;

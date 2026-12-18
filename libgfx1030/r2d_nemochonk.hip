@@ -402,6 +402,112 @@ __global__ __launch_bounds__(128) void gdp_recurrence_split_kernel(
     }
 }
 
+/* Vectorized BF16 dk==128 split GDP recurrence: 128-bit float4 state loads/stores and
+ * 64-bit uint2 (4x BF16) contiguous q/k loads per lane (d = lane*4 + 0..3) with zero
+ * inner-loop dtype branches. Used on all Nano-95B and Flash-422B single-seq prefills and decode. */
+__global__ __launch_bounds__(128) void gdp_recurrence_split_bf16_dk128_kernel(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const uint16_t* __restrict__ adec, const uint16_t* __restrict__ b,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    float* __restrict__ state, const int32_t* __restrict__ cu,
+    const int32_t* __restrict__ slots, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ accepted, uint16_t* __restrict__ o, GdpRecMeta m) {
+    const int lane = (int)threadIdx.x;
+    const int wave = (int)threadIdx.y;
+    const int h    = (int)blockIdx.x;
+    const int s    = (int)blockIdx.y;
+    const int vi   = (int)blockIdx.z * 4 + wave;
+    if (vi >= m.dv) return;
+
+    const int t0 = cu[(long)s * m.cu_s];
+    const int t1 = cu[(long)(s + 1) * m.cu_s];
+    if (t1 <= t0) return;
+    int na = (m.verify && accepted) ? accepted[(long)s * m.acc_s] : 1;
+    if (na < 1) na = 1;
+    if (na > m.pitch) na = m.pitch;
+    const int slot = slots[(long)s * m.sl_s + (m.verify ? (long)(na - 1) * m.sl_c : 0L)];
+    if (slot < 0 || slot >= m.n_slots) return;
+
+    const float a_exp = expf(A_log[(long)h * m.al_s]);
+    const float dt_b  = dt_bias[(long)h * m.dt_s];
+    constexpr float kL2Eps = 1e-6f;
+    const int ki0 = lane * 4;
+
+    const long st_base = (long)slot * m.st0 + (long)h * m.st1 + (long)vi * m.st2 + ki0;
+    float4 sv;
+    __builtin_memcpy(&sv, state + st_base, 16);
+    float S0 = sv.x, S1 = sv.y, S2 = sv.z, S3 = sv.w;
+
+    for (int t = t0; t < t1; ++t) {
+        if (pos[(long)t * m.pos_s] == 0) {
+            S0 = 0.0f; S1 = 0.0f; S2 = 0.0f; S3 = 0.0f;
+        }
+
+        const float av = bf16_to_f32(adec[(long)t * m.ar + h]);
+        const float x_sp = av + dt_b;
+        float g = -a_exp * (x_sp > 20.0f ? x_sp : log1pf(expf(x_sp)));
+        if (m.has_lb && g < m.lb) g = m.lb;
+        const float decay = expf(g);
+        S0 *= decay; S1 *= decay; S2 *= decay; S3 *= decay;
+
+        for (int j = 0; j < m.nh; ++j) {
+            const long kb = (long)t * m.kr + (long)(h * m.nh + j) * 128L + ki0;
+            uint2 kw;
+            __builtin_memcpy(&kw, k + kb, 8);
+            float k0 = bf16_to_f32((uint16_t)(kw.x & 0xFFFFu));
+            float k1 = bf16_to_f32((uint16_t)(kw.x >> 16));
+            float k2 = bf16_to_f32((uint16_t)(kw.y & 0xFFFFu));
+            float k3 = bf16_to_f32((uint16_t)(kw.y >> 16));
+            float kn2 = fmaf(k0, k0, fmaf(k1, k1, fmaf(k2, k2, k3 * k3)));
+            kn2 = r2d_wave_sum(kn2);
+            const float kinv = rsqrtf(kn2 + kL2Eps);
+            k0 *= kinv; k1 *= kinv; k2 *= kinv; k3 *= kinv;
+
+            const float beta = nc_sigmoid(bf16_to_f32(b[(long)t * m.br + (h * m.nh + j)]));
+            const float vv   = bf16_to_f32(v[(long)t * m.vr + (long)(h * m.nh + j) * m.dv + vi]);
+            float sk = fmaf(S0, k0, fmaf(S1, k1, fmaf(S2, k2, S3 * k3)));
+            sk = r2d_wave_sum(sk);
+            const float delta = beta * (vv - sk);
+            S0 = fmaf(delta, k0, S0);
+            S1 = fmaf(delta, k1, S1);
+            S2 = fmaf(delta, k2, S2);
+            S3 = fmaf(delta, k3, S3);
+        }
+
+        const long qb = (long)t * m.qr + (long)h * 128L + ki0;
+        uint2 qw;
+        __builtin_memcpy(&qw, q + qb, 8);
+        const float q0 = bf16_to_f32((uint16_t)(qw.x & 0xFFFFu));
+        const float q1 = bf16_to_f32((uint16_t)(qw.x >> 16));
+        const float q2 = bf16_to_f32((uint16_t)(qw.y & 0xFFFFu));
+        const float q3 = bf16_to_f32((uint16_t)(qw.y >> 16));
+        float qn2 = fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, q3 * q3)));
+        qn2 = r2d_wave_sum(qn2);
+        const float qinv = m.q_scale * rsqrtf(qn2 + kL2Eps);
+
+        float acc = fmaf(S0, q0 * qinv, fmaf(S1, q1 * qinv, fmaf(S2, q2 * qinv, S3 * (q3 * qinv))));
+        acc = r2d_wave_sum(acc);
+        if (lane == 0) o[(long)t * m.or_ + (long)h * m.dv + vi] = f32_to_bf16(acc);
+
+        if (m.verify) {
+            const int step_i = t - t0;
+            if (step_i < m.pitch) {
+                const int w_slot = slots[(long)s * m.sl_s + (long)step_i * m.sl_c];
+                if (w_slot >= 0 && w_slot < m.n_slots) {
+                    const long wb = (long)w_slot * m.st0 + (long)h * m.st1 + (long)vi * m.st2 + ki0;
+                    const float4 out_v = make_float4(S0, S1, S2, S3);
+                    __builtin_memcpy(state + wb, &out_v, 16);
+                }
+            }
+        }
+    }
+
+    if (!m.verify) {
+        const float4 out_v = make_float4(S0, S1, S2, S3);
+        __builtin_memcpy(state + st_base, &out_v, 16);
+    }
+}
+
 /* Full-head wave32 GDP recurrence (8 waves = full dv per block):
  * Used for large multi-sequence prefill where H * n_seqs already saturates the CUs, reading
  * k/q once per head instead of 16x. */
@@ -1553,6 +1659,16 @@ extern "C" int r2d_rad_gdp_recurrence(const RadArgs* a, RadStream stream) {
     }
     const dim3 grid((unsigned)H, (unsigned)n_seqs, (unsigned)((dv + 3) / 4));
     const dim3 blk(32, 4);
+    if (dk == 128 && meta.q_bf16 && meta.k_bf16 && meta.v_bf16 && meta.a_bf16 && meta.b_bf16 &&
+        meta.o_bf16 && meta.qc == 1 && meta.kc == 1 && meta.vc == 1 && meta.ac == 1 &&
+        meta.bc == 1 && meta.oc == 1 && meta.st3 == 1)
+        return R2D_EMIT(stream, gdp_recurrence_split_bf16_dk128_kernel, grid, blk, 0,
+                        (const uint16_t*)q.data, (const uint16_t*)k.data, (const uint16_t*)v.data,
+                        (const uint16_t*)adec.data, (const uint16_t*)b.data,
+                        (const float*)A_log.data, (const float*)dt_bias.data,
+                        (float*)state.data, (const int32_t*)cu.data,
+                        (const int32_t*)slots.data, (const int32_t*)pos.data, acc_ptr,
+                        (uint16_t*)o.data, meta);
     if (dk <= 32)
         return R2D_EMIT(stream, (gdp_recurrence_split_kernel<1>), grid, blk, 0,
                         q.data, k.data, v.data, adec.data, b.data,
