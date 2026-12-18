@@ -31,7 +31,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 
 namespace {
 
@@ -1101,29 +1104,116 @@ static inline bool hcf_pf_i8_on() {
     return !(e && e[0] == '0');
 }
 
-/* Fused Stage 4A: Decode E4M3 W_up + W_down in one launch (blocks < nup_blk run up, >= nup_blk run dn). */
+static inline bool hc_wcache_enabled() {
+    const char* e = std::getenv("RADIANCE_HC_W_CACHE");
+    return !(e && e[0] == '0');
+}
+
+struct HcWCacheKey {
+    const void* up;
+    const void* down;
+    int HN, lr;
+    bool operator==(const HcWCacheKey& o) const {
+        return up == o.up && down == o.down && HN == o.HN && lr == o.lr;
+    }
+};
+
+struct HcWCacheHash {
+    size_t operator()(const HcWCacheKey& k) const {
+        size_t h = std::hash<const void*>{}(k.up);
+        h ^= std::hash<const void*>{}(k.down) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= ((size_t)k.HN << 16) ^ (size_t)k.lr;
+        return h;
+    }
+};
+
+struct HcWCacheEntry {
+    int dev;
+    uint8_t* base;
+    int8_t* wup_q;
+    float* wup_s;
+    int8_t* wdn_q;
+    float* wdn_s;
+    uint32_t* done_flag;
+    size_t bytes;
+};
+
+struct HcWCacheInst {
+    std::mutex mu;
+    int rank = -1;
+    std::unordered_map<HcWCacheKey, HcWCacheEntry, HcWCacheHash> map;
+};
+
+/* Fused Stage 4A: Decode E4M3 W_up + W_down in one launch into pre-tiled int8 planes.
+ * Wup_q layout: [n/128, 4, lr/64, 128, 64] (8 KiB tiles).
+ * Wdn_q layout: [lr/64, HN/64, 64, 64]    (4 KiB tiles). */
 __global__ __launch_bounds__(256) void hcf_plane_pair_i8_kernel(
     const uint8_t* __restrict__ upp, long uld, int8_t* __restrict__ pf_Wup_q, float* __restrict__ pf_Wup_s, int Gu,
     const uint8_t* __restrict__ dnp, long dld, int8_t* __restrict__ pf_Wdn_q, float* __restrict__ pf_Wdn_s, int Gd,
-    int HN, int lr, long pd, int nup_blk) {
+    int HN, int lr, long pd, int nup_blk, uint32_t* __restrict__ done_flag = nullptr) {
+    if (done_flag && __builtin_amdgcn_readfirstlane(*(const volatile uint32_t*)done_flag) != 0u) return;
     const int b = (int)blockIdx.x;
     const int tid = threadIdx.x;
     if (b < nup_blk) {
         const int wave = tid >> 5, lane = tid & 31;
         const int r = b * 8 + wave;
-        if (r >= HN) return;
-        const int chunks = lr >> 4;
-        float vf[16];
-        float am = 0.0f;
-        if (lane < chunks) {
-            const int k0 = lane * 16;
-            const uint8_t* row = upp + (long)r * uld;
-            const float s = ((const float*)(row + lr))[k0 / Gu] * 256.0f;
+        if (r < HN) {
+            const int chunks = lr >> 4;
+            float vf[16];
+            float am = 0.0f;
+            if (lane < chunks) {
+                const int k0 = lane * 16;
+                const uint8_t* row = upp + (long)r * uld;
+                const float s = ((const float*)(row + lr))[k0 / Gu] * 256.0f;
+                typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+                const _Float16 sh = (_Float16)s;
+                const h2 ws2 = { sh, sh };
+                uint32_t d[8];
+                r2d_hcf::codes16(*(const uint4*)(row + k0), d);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const h2 v = __builtin_bit_cast(h2, d[i]) * ws2;
+                    vf[2 * i + 0] = (float)v[0];
+                    vf[2 * i + 1] = (float)v[1];
+                    am = fmaxf(am, fmaxf(fabsf(vf[2 * i + 0]), fabsf(vf[2 * i + 1])));
+                }
+            }
+            am = r2d_wave_max(am);
+            const float sw = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+            if (lane == 0) pf_Wup_s[r] = sw;
+            if (lane < chunks) {
+                const float inv = 1.0f / sw;
+                uint32_t q[4] = { 0u, 0u, 0u, 0u };
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        q[i] |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(vf[4 * i + e] * inv, -127.0f), 127.0f))
+                                << (8 * e);
+                    }
+                }
+                const int n_ch = HN >> 2;
+                const int c_idx = r / n_ch, col = r - c_idx * n_ch, g_idx = col >> 7, rl = col & 127;
+                const int k0 = lane * 16, kt = k0 >> 6, kl = k0 & 63;
+                const long tile = ((long)(g_idx * 4 + c_idx) * (lr >> 6) + kt) << 13;
+                *(uint4*)(pf_Wup_q + tile + rl * 64 + kl) = make_uint4(q[0], q[1], q[2], q[3]);
+            }
+        }
+    } else {
+        const long idx = (long)(b - nup_blk) * 256 + tid;
+        if (idx < pd) {
+            const long k16 = HN / 16;
+            const long r = idx / k16;
+            const int k0 = (int)(idx - r * k16) * 16;
+            const uint8_t* row = dnp + r * dld;
+            const float s = ((const float*)(row + HN))[k0 / Gd] * 256.0f;
             typedef _Float16 h2 __attribute__((ext_vector_type(2)));
             const _Float16 sh = (_Float16)s;
             const h2 ws2 = { sh, sh };
             uint32_t d[8];
             r2d_hcf::codes16(*(const uint4*)(row + k0), d);
+            float vf[16];
+            float am = 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const h2 v = __builtin_bit_cast(h2, d[i]) * ws2;
@@ -1131,11 +1221,13 @@ __global__ __launch_bounds__(256) void hcf_plane_pair_i8_kernel(
                 vf[2 * i + 1] = (float)v[1];
                 am = fmaxf(am, fmaxf(fabsf(vf[2 * i + 0]), fabsf(vf[2 * i + 1])));
             }
-        }
-        am = r2d_wave_max(am);
-        const float sw = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
-        if (lane == 0) pf_Wup_s[r] = sw;
-        if (lane < chunks) {
+            am = fmaxf(am, __shfl_xor(am, 1));
+            am = fmaxf(am, __shfl_xor(am, 2));
+            am = fmaxf(am, __shfl_xor(am, 4));
+            const float sw = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+            const int grp = k0 >> 7;
+            const int sub = (k0 >> 4) & 7;
+            if (sub == 0) pf_Wdn_s[(long)grp * lr + r] = sw;
             const float inv = 1.0f / sw;
             uint32_t q[4] = { 0u, 0u, 0u, 0u };
 #pragma unroll
@@ -1146,48 +1238,19 @@ __global__ __launch_bounds__(256) void hcf_plane_pair_i8_kernel(
                             << (8 * e);
                 }
             }
-            *(uint4*)(pf_Wup_q + (long)r * lr + lane * 16) = make_uint4(q[0], q[1], q[2], q[3]);
+            const long nb = r >> 6, rl = r & 63, kt = k0 >> 6, kl = k0 & 63;
+            *(uint4*)(pf_Wdn_q + ((nb * (HN >> 6) + kt) << 12) + rl * 64 + kl) = make_uint4(q[0], q[1], q[2], q[3]);
         }
-    } else {
-        const long idx = (long)(b - nup_blk) * 256 + tid;
-        if (idx >= pd) return;
-        const long k16 = HN / 16;
-        const long r = idx / k16;
-        const int k0 = (int)(idx - r * k16) * 16;
-        const uint8_t* row = dnp + r * dld;
-        const float s = ((const float*)(row + HN))[k0 / Gd] * 256.0f;
-        typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-        const _Float16 sh = (_Float16)s;
-        const h2 ws2 = { sh, sh };
-        uint32_t d[8];
-        r2d_hcf::codes16(*(const uint4*)(row + k0), d);
-        float vf[16];
-        float am = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const h2 v = __builtin_bit_cast(h2, d[i]) * ws2;
-            vf[2 * i + 0] = (float)v[0];
-            vf[2 * i + 1] = (float)v[1];
-            am = fmaxf(am, fmaxf(fabsf(vf[2 * i + 0]), fabsf(vf[2 * i + 1])));
-        }
-        am = fmaxf(am, __shfl_xor(am, 1));
-        am = fmaxf(am, __shfl_xor(am, 2));
-        am = fmaxf(am, __shfl_xor(am, 4));
-        const float sw = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
-        const int grp = k0 >> 7;
-        const int sub = (k0 >> 4) & 7;
-        if (sub == 0) pf_Wdn_s[(long)grp * lr + r] = sw;
-        const float inv = 1.0f / sw;
-        uint32_t q[4] = { 0u, 0u, 0u, 0u };
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                q[i] |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(vf[4 * i + e] * inv, -127.0f), 127.0f))
-                        << (8 * e);
+    }
+    if (done_flag) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence();
+            if (atomicAdd(done_flag + 1, 1u) + 1u == gridDim.x) {
+                __threadfence();
+                *(volatile uint32_t*)done_flag = 1u;
             }
         }
-        *(uint4*)(pf_Wdn_q + r * HN + k0) = make_uint4(q[0], q[1], q[2], q[3]);
     }
 }
 
@@ -1573,8 +1636,8 @@ void hcf_down_i8_64_kernel(
     const long kc = (long)s * K_slice + lk * 16;
     const int8_t* ap0 = Nf_q  + (long)min(m0 + lr0, rows - 1) * HN + kc;
     const long a_step32 = (long)(min(m0 + lr1, rows - 1) - min(m0 + lr0, rows - 1)) * HN;
-    const int8_t* bp0 = Wdn_q + (long)(n0 + lr0) * HN + kc;
-    const long b_step32 = 32L * HN;
+    const int kt0 = (s * K_slice) >> 6;
+    const int8_t* bp0 = Wdn_q + (((long)blockIdx.x * (HN >> 6) + kt0) << 12) + tid * 16;
 
     float acc[4][8];
     int tmp[4][8];
@@ -1592,7 +1655,7 @@ void hcf_down_i8_64_kernel(
         const uint4 ra0 = *(const uint4*)ap0;
         const uint4 ra1 = *(const uint4*)(ap0 + a_step32);
         const uint4 rb0 = *(const uint4*)bp0;
-        const uint4 rb1 = *(const uint4*)(bp0 + b_step32);
+        const uint4 rb1 = *(const uint4*)(bp0 + 2048);
         sA[0][kba + 0][xa0] = ra0.x; sA[0][kba + 1][xa0] = ra0.y;
         sA[0][kba + 2][xa0] = ra0.z; sA[0][kba + 3][xa0] = ra0.w;
         sA[0][kba + 0][xa1] = ra1.x; sA[0][kba + 1][xa1] = ra1.y;
@@ -1610,11 +1673,11 @@ void hcf_down_i8_64_kernel(
     uint4 ra0_n{}, ra1_n{}, rb0_n{}, rb1_n{};
     float rs_n = 0.0f;
     if (nk > 1) {
-        ap0 += 64; bp0 += 64;
+        ap0 += 64; bp0 += 4096;
         ra0_n = *(const uint4*)ap0;
         ra1_n = *(const uint4*)(ap0 + a_step32);
         rb0_n = *(const uint4*)bp0;
-        rb1_n = *(const uint4*)(bp0 + b_step32);
+        rb1_n = *(const uint4*)(bp0 + 2048);
     }
 
     for (int kt = 0; kt < nk; ++kt) {
@@ -1672,11 +1735,11 @@ void hcf_down_i8_64_kernel(
             }
             lds_barrier();
             if (kt + 2 < nk) {
-                ap0 += 64; bp0 += 64;
+                ap0 += 64; bp0 += 4096;
                 ra0_n = *(const uint4*)ap0;
                 ra1_n = *(const uint4*)(ap0 + a_step32);
                 rb0_n = *(const uint4*)bp0;
-                rb1_n = *(const uint4*)(bp0 + b_step32);
+                rb1_n = *(const uint4*)(bp0 + 2048);
                 if (((kt + 2) & 1) == 0) {
                     const int g_k = (s * K_slice >> 7) + ((kt + 2) >> 1);
                     rs_n = (tid < 64) ? Nf_s[(long)min(m0 + tid, rows - 1) * (HN >> 7) + g_k]
@@ -1887,7 +1950,7 @@ __global__ __launch_bounds__(256) void hcf_dsum_i8_kernel(
 }
 
 /* Up product via native full-rate int8 v_dot4c_i32_i8: BM=64, BN=128, BK=64, 256 threads (8 waves, 8x4 tile),
- * D_q staged once into LDS (20 KiB), c-outer streaming Wup_q (8 KiB) -> 28.25 KiB LDS (4 blocks/WGP = 8 waves/SIMD). */
+ * double-buffered sD (8 KiB) + pre-tiled sW (16 KiB) -> 25.25 KiB LDS (4 blocks/WGP = 8 waves/SIMD), 20 barriers. */
 template <int LR, bool HAS_Q = true, bool HAS_RQ = true>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void hcf_upmix_i8_kernel(
@@ -1898,8 +1961,8 @@ void hcf_upmix_i8_kernel(
     uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
     uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
     int rows, int n, int i8) {
-    __shared__ __attribute__((aligned(16))) uint32_t sD[LR / 4][64];
-    __shared__ __attribute__((aligned(16))) uint32_t sW[16][128];
+    __shared__ __attribute__((aligned(16))) uint32_t sD[2][16][64];
+    __shared__ __attribute__((aligned(16))) uint32_t sW[2][16][128];
     __shared__ __attribute__((aligned(16))) float sSD[64];
     __shared__ float sSM[64][4];
 
@@ -1917,57 +1980,47 @@ void hcf_upmix_i8_kernel(
     if (tid < 64) sSD[tid] = D_s[min(m0 + tid, rows - 1)];
     sSM[tid >> 2][tid & 3] = pf_sm[(long)min(m0 + (tid >> 2), rows - 1) * 4 + (tid & 3)];
 
-    const int8_t* d_ptr = D_q + (long)min(m0 + d_row, rows - 1) * LR + d_q * 16;
-#pragma unroll
-    for (int kt = 0; kt < LR / 64; ++kt) {
-        const uint4 rd = *(const uint4*)(d_ptr + kt * 64);
-        const int kb = kt * 16 + d_q * 4;
-        sD[kb + 0][xd] = rd.x;
-        sD[kb + 1][xd] = rd.y;
-        sD[kb + 2][xd] = rd.z;
-        sD[kb + 3][xd] = rd.w;
-    }
-
     float ax[8][4];
 #pragma unroll
     for (int r = 0; r < 8; ++r)
 #pragma unroll
         for (int e = 0; e < 4; ++e) ax[r][e] = 0.0f;
 
-    const int8_t* w_base = Wup_q + (long)g * 128 * LR + w_q * 16;
-    uint4 rw0 = *(const uint4*)(w_base + (long)w_row0 * LR);
-    uint4 rw1 = *(const uint4*)(w_base + (long)w_row1 * LR);
+    constexpr int nkt = LR >> 6;
+    constexpr int total_steps = 4 * nkt;
+    const int8_t* dp = D_q + (long)min(m0 + d_row, rows - 1) * LR + d_q * 16;
+    const int8_t* wp = Wup_q + (((long)g * 4 * nkt) << 13) + tid * 16;
+
+    uint4 rd  = *(const uint4*)dp;
+    uint4 rw0 = *(const uint4*)wp;
+    uint4 rw1 = *(const uint4*)(wp + 4096);
+    {
+        sD[0][d_q * 4 + 0][xd] = rd.x;  sD[0][d_q * 4 + 1][xd] = rd.y;
+        sD[0][d_q * 4 + 2][xd] = rd.z;  sD[0][d_q * 4 + 3][xd] = rd.w;
+        sW[0][w_q * 4 + 0][xw0] = rw0.x; sW[0][w_q * 4 + 1][xw0] = rw0.y;
+        sW[0][w_q * 4 + 2][xw0] = rw0.z; sW[0][w_q * 4 + 3][xw0] = rw0.w;
+        sW[0][w_q * 4 + 0][xw1] = rw1.x; sW[0][w_q * 4 + 1][xw1] = rw1.y;
+        sW[0][w_q * 4 + 2][xw1] = rw1.z; sW[0][w_q * 4 + 3][xw1] = rw1.w;
+    }
+    lds_barrier();
+
+    if (total_steps > 1) {
+        wp += 8192;
+        rd  = *(const uint4*)(dp + 64);
+        rw0 = *(const uint4*)wp;
+        rw1 = *(const uint4*)(wp + 4096);
+    }
 
     for (int c = 0; c < 4; ++c) {
-        const int8_t* wc = w_base + (long)c * n * LR;
-
         int acc[8][4];
 #pragma unroll
         for (int r = 0; r < 8; ++r)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[r][e] = 0;
 
-        for (int kt = 0; kt < LR / 64; ++kt) {
-            lds_barrier();
-            sW[w_q * 4 + 0][xw0] = rw0.x;
-            sW[w_q * 4 + 1][xw0] = rw0.y;
-            sW[w_q * 4 + 2][xw0] = rw0.z;
-            sW[w_q * 4 + 3][xw0] = rw0.w;
-            sW[w_q * 4 + 0][xw1] = rw1.x;
-            sW[w_q * 4 + 1][xw1] = rw1.y;
-            sW[w_q * 4 + 2][xw1] = rw1.z;
-            sW[w_q * 4 + 3][xw1] = rw1.w;
-            lds_barrier();
-
-            if (kt + 1 < LR / 64) {
-                const int koff = (kt + 1) * 64;
-                rw0 = *(const uint4*)(wc + (long)w_row0 * LR + koff);
-                rw1 = *(const uint4*)(wc + (long)w_row1 * LR + koff);
-            } else if (c + 1 < 4) {
-                const int8_t* wnext = w_base + (long)(c + 1) * n * LR;
-                rw0 = *(const uint4*)(wnext + (long)w_row0 * LR);
-                rw1 = *(const uint4*)(wnext + (long)w_row1 * LR);
-            }
+        for (int kt = 0; kt < nkt; ++kt) {
+            const int step = c * nkt + kt;
+            const int buf = step & 1, nxt = buf ^ 1;
 
             auto dot_half = [&](const r2d_u32x4& a, const r2d_u32x4& bv, int roff) {
                 const uint32_t au[4] = { a.x, a.y, a.z, a.w };
@@ -1978,35 +2031,52 @@ void hcf_upmix_i8_kernel(
                     for (int e = 0; e < 4; ++e)
                         acc[roff + r][e] = r2d_sdot4((int)au[r], (int)bu[e], acc[roff + r][e]);
             };
-            const int kt_base = kt * 16;
             const int wa = wave * 8, la = lane * 4;
-            r2d_u32x4 a0 = *(const r2d_u32x4*)(&sD[kt_base][wa]);
-            r2d_u32x4 bv = *(const r2d_u32x4*)(&sW[0][la]);
+            r2d_u32x4 a0 = *(const r2d_u32x4*)(&sD[buf][0][wa]);
+            r2d_u32x4 bv = *(const r2d_u32x4*)(&sW[buf][0][la]);
 #pragma unroll 1
             for (int r = 0; r < 14; r += 2) {
                 const int sw0 = (r >> 2) << 3;
-                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[kt_base + r][(wa ^ sw0) + 4]);
+                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[buf][r][(wa ^ sw0) + 4]);
                 dot_half(a0, bv, 0);
                 const int r1 = r + 1, sw1 = (r1 >> 2) << 3;
-                a0 = *(const r2d_u32x4*)(&sD[kt_base + r1][wa ^ sw1]);
-                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[r1][la ^ sw1]);
+                a0 = *(const r2d_u32x4*)(&sD[buf][r1][wa ^ sw1]);
+                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[buf][r1][la ^ sw1]);
                 dot_half(a1, bv, 4);
-                a1 = *(const r2d_u32x4*)(&sD[kt_base + r1][(wa ^ sw1) + 4]);
+                a1 = *(const r2d_u32x4*)(&sD[buf][r1][(wa ^ sw1) + 4]);
                 dot_half(a0, bv1, 0);
                 const int r2 = r + 2, sw2 = (r2 >> 2) << 3;
-                a0 = *(const r2d_u32x4*)(&sD[kt_base + r2][wa ^ sw2]);
-                bv = *(const r2d_u32x4*)(&sW[r2][la ^ sw2]);
+                a0 = *(const r2d_u32x4*)(&sD[buf][r2][wa ^ sw2]);
+                bv = *(const r2d_u32x4*)(&sW[buf][r2][la ^ sw2]);
                 dot_half(a1, bv1, 4);
             }
             {
-                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[kt_base + 14][(wa ^ 24) + 4]);
+                r2d_u32x4 a1 = *(const r2d_u32x4*)(&sD[buf][14][(wa ^ 24) + 4]);
                 dot_half(a0, bv, 0);
-                a0 = *(const r2d_u32x4*)(&sD[kt_base + 15][wa ^ 24]);
-                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[15][la ^ 24]);
+                a0 = *(const r2d_u32x4*)(&sD[buf][15][wa ^ 24]);
+                const r2d_u32x4 bv1 = *(const r2d_u32x4*)(&sW[buf][15][la ^ 24]);
                 dot_half(a1, bv, 4);
-                a1 = *(const r2d_u32x4*)(&sD[kt_base + 15][(wa ^ 24) + 4]);
+                a1 = *(const r2d_u32x4*)(&sD[buf][15][(wa ^ 24) + 4]);
                 dot_half(a0, bv1, 0);
                 dot_half(a1, bv1, 4);
+            }
+
+            if (step + 1 < total_steps) {
+                sD[nxt][d_q * 4 + 0][xd] = rd.x;  sD[nxt][d_q * 4 + 1][xd] = rd.y;
+                sD[nxt][d_q * 4 + 2][xd] = rd.z;  sD[nxt][d_q * 4 + 3][xd] = rd.w;
+                sW[nxt][w_q * 4 + 0][xw0] = rw0.x; sW[nxt][w_q * 4 + 1][xw0] = rw0.y;
+                sW[nxt][w_q * 4 + 2][xw0] = rw0.z; sW[nxt][w_q * 4 + 3][xw0] = rw0.w;
+                sW[nxt][w_q * 4 + 0][xw1] = rw1.x; sW[nxt][w_q * 4 + 1][xw1] = rw1.y;
+                sW[nxt][w_q * 4 + 2][xw1] = rw1.z; sW[nxt][w_q * 4 + 3][xw1] = rw1.w;
+                lds_barrier();
+                if (step + 2 < total_steps) {
+                    int kt_p = kt + 2;
+                    if (kt_p >= nkt) kt_p -= nkt;
+                    wp += 8192;
+                    rd  = *(const uint4*)(dp + kt_p * 64);
+                    rw0 = *(const uint4*)wp;
+                    rw1 = *(const uint4*)(wp + 4096);
+                }
             }
         }
 
@@ -3217,11 +3287,72 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
         const long pd = (long)lr * (HN / 16);
 
         if (hcf_pf_i8_on()) {
+            int8_t*   pf_Wup_q = nullptr;
+            float*    pf_Wup_s = nullptr;
+            int8_t*   pf_Wdn_q = nullptr;
+            float*    pf_Wdn_s = nullptr;
+            uint32_t* done_flag = nullptr;
+
+            if (a->instance && hc_wcache_enabled()) {
+                auto* inst = static_cast<HcWCacheInst*>(a->instance);
+                const HcWCacheKey key{ upp, dp, (int)HN, (int)lr };
+                std::lock_guard<std::mutex> lk(inst->mu);
+                auto it = inst->map.find(key);
+                if (it != inst->map.end()) {
+                    pf_Wup_q  = it->second.wup_q;
+                    pf_Wup_s  = it->second.wup_s;
+                    pf_Wdn_q  = it->second.wdn_q;
+                    pf_Wdn_s  = it->second.wdn_s;
+                    done_flag = it->second.done_flag;
+                } else {
+                    size_t woff = 0;
+                    const size_t o_wup_q = woff; woff = up256(woff + (size_t)HN * lr);
+                    const size_t o_wup_s = woff; woff = up256(woff + (size_t)HN * 4);
+                    const size_t o_wdn_q = woff; woff = up256(woff + (size_t)lr * HN);
+                    const size_t o_wdn_s = woff; woff = up256(woff + (size_t)(HN >> 7) * lr * 4);
+                    const size_t alloc_bytes = woff + 256;
+                    int prev_dev = 0;
+                    (void)hipGetDevice(&prev_dev);
+                    const int target_dev = (inst->rank >= 0) ? inst->rank : prev_dev;
+                    if (target_dev != prev_dev) (void)hipSetDevice(target_dev);
+                    size_t free_b = 0, tot_b = 0;
+                    if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
+                        free_b >= alloc_bytes + (1536ull << 20)) {
+                        uint8_t* ptr = nullptr;
+                        if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
+                            uint32_t* dflag = (uint32_t*)(ptr + woff);
+                            if (hipMemset(dflag, 0, 8) == hipSuccess) {
+                                HcWCacheEntry ent{};
+                                ent.dev       = target_dev;
+                                ent.base      = ptr;
+                                ent.wup_q     = (int8_t*)(ptr + o_wup_q);
+                                ent.wup_s     = (float*)(ptr + o_wup_s);
+                                ent.wdn_q     = (int8_t*)(ptr + o_wdn_q);
+                                ent.wdn_s     = (float*)(ptr + o_wdn_s);
+                                ent.done_flag = dflag;
+                                ent.bytes     = alloc_bytes;
+                                inst->map.emplace(key, ent);
+                                pf_Wup_q  = ent.wup_q;
+                                pf_Wup_s  = ent.wup_s;
+                                pf_Wdn_q  = ent.wdn_q;
+                                pf_Wdn_s  = ent.wdn_s;
+                                done_flag = ent.done_flag;
+                            } else {
+                                (void)hipFree(ptr);
+                            }
+                        }
+                    }
+                    if (target_dev != prev_dev) (void)hipSetDevice(prev_dev);
+                }
+            }
+
             size_t off = 0;
-            int8_t*   pf_Wup_q = (int8_t*)(scr + off);   off = up256(off + (size_t)HN * lr);
-            float*    pf_Wup_s = (float*)(scr + off);    off = up256(off + (size_t)HN * 4);
-            int8_t*   pf_Wdn_q = (int8_t*)(scr + off);   off = up256(off + (size_t)lr * HN);
-            float*    pf_Wdn_s = (float*)(scr + off);    off = up256(off + (size_t)(HN >> 7) * lr * 4);
+            if (!pf_Wup_q) {
+                pf_Wup_q = (int8_t*)(scr + off);   off = up256(off + (size_t)HN * lr);
+                pf_Wup_s = (float*)(scr + off);    off = up256(off + (size_t)HN * 4);
+                pf_Wdn_q = (int8_t*)(scr + off);   off = up256(off + (size_t)lr * HN);
+                pf_Wdn_s = (float*)(scr + off);    off = up256(off + (size_t)(HN >> 7) * lr * 4);
+            }
             float*    pf_sm    = (float*)(scr + off);    off = up256(off + (size_t)sr_max * 4 * 4);
             int8_t*   pf_Nf_q  = (int8_t*)(scr + off);   off = up256(off + (size_t)sr_max * HN);
             float*    pf_Nf_s  = (float*)(scr + off);    off = up256(off + (size_t)sr_max * (HN >> 7) * 4);
@@ -3234,7 +3365,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             hcf_plane_pair_i8_kernel<<<dim3((unsigned)(nup_blk + ndn_blk)), 256, 0, st>>>(
                 upp, uld, pf_Wup_q, pf_Wup_s, (int)r2d_hc8::up_group(lr),
                 dp, dld, pf_Wdn_q, pf_Wdn_s, (int)r2d_hc8::down_group(HN),
-                (int)HN, (int)lr, pd, nup_blk);
+                (int)HN, (int)lr, pd, nup_blk, done_flag);
 
             for (long long r0 = 0; r0 < rows; r0 += kHcfPfSlice) {
                 const int sr = (int)std::min(kHcfPfSlice, rows - r0);
@@ -4122,6 +4253,34 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t) 
         rq ? (uint8_t*)r2d_p(rq) : nullptr, rs ? (float*)r2d_p(rs) : nullptr,
         n, HN, (int)hc, xrow, qrow, srow, i8);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int r2d_rad_hc_read_init(const RadParam*, int, int rank, int, void** out_inst) {
+    if (!out_inst) return RAD_E_INVAL;
+    auto* inst = new (std::nothrow) HcWCacheInst();
+    if (!inst) return RAD_E_NOMEM;
+    inst->rank = rank;
+    *out_inst = inst;
+    return RAD_OK;
+}
+
+extern "C" void r2d_rad_hc_read_fini(void* ptr) {
+    if (!ptr) return;
+    auto* inst = static_cast<HcWCacheInst*>(ptr);
+    int prev_dev = 0;
+    (void)hipGetDevice(&prev_dev);
+    int cur_dev = prev_dev;
+    for (auto& kv : inst->map) {
+        if (kv.second.base) {
+            if (kv.second.dev != cur_dev) {
+                (void)hipSetDevice(kv.second.dev);
+                cur_dev = kv.second.dev;
+            }
+            (void)hipFree(kv.second.base);
+        }
+    }
+    if (cur_dev != prev_dev) (void)hipSetDevice(prev_dev);
+    delete inst;
 }
 
 extern "C" int r2d_rad_hc_read(const RadArgs* a, RadStream s) { return hc_read_impl(a, s, nullptr); }

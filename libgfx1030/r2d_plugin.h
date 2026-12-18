@@ -578,6 +578,8 @@ int r2d_rad_layout_moe_mxfp4(const RadParam*, int, int, const RadEncoding*, cons
                             const RadTensor*, int, RadLayout*);
 int     r2d_rad_mtp_enter      (const RadArgs*, RadStream);
 int64_t r2d_rad_mtp_enter_scratch(const RadArgs*);
+int     r2d_rad_hc_read_init   (const RadParam*, int, int, int, void**);
+void    r2d_rad_hc_read_fini   (void*);
 int     r2d_rad_hc_read        (const RadArgs*, RadStream);
 int     r2d_rad_hc_write_read  (const RadArgs*, RadStream);
 int64_t r2d_rad_hc_read_scratch(const RadArgs*);

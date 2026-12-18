@@ -4956,7 +4956,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "mix_down, a quarter row for mix_up), f32 gain, bf16 out, E4M3 + f32 scale for the twin",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cHcReadE4m3), NOTUNE,
-  nullptr, nullptr, r2d_rad_hc_read, r2d_rad_hc_read_scratch,
+  r2d_rad_hc_read_init, r2d_rad_hc_read_fini, r2d_rad_hc_read, r2d_rad_hc_read_scratch,
   r2d_rad_layout_hc_e4m3, r2d_rad_relayout_hc_e4m3,
   r2d_shape_hc_read, r2d_rad_unrelayout_hc_e4m3 },
 
@@ -4975,7 +4975,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "as hc_read_e4m3, plus bf16 inj_prev",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cHcReadE4m3), NOTUNE,
-  nullptr, nullptr, r2d_rad_hc_write_read, r2d_rad_hc_read_scratch,
+  r2d_rad_hc_read_init, r2d_rad_hc_read_fini, r2d_rad_hc_write_read, r2d_rad_hc_read_scratch,
   r2d_rad_layout_hc_e4m3, r2d_rad_relayout_hc_e4m3,
   r2d_shape_hc_write_read, r2d_rad_unrelayout_hc_e4m3 },
 
