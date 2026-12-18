@@ -26456,6 +26456,122 @@ static void hc_prefill(const Plugin& pl, int64_t M, int iters, bool timed, bool 
     (void)hipStreamDestroy(hs);
 }
 
+/* Rotate-only hc_read_bf16 (plain q/qs omitted, rotated rq/rs present): must produce byte-identical
+ * x, inj, rq, and rs to launching with both plain and rotated twins across hcb decode, hcb prefill,
+ * and the general hc_mix_kernel fallback. */
+static void hc_bf16_rot_only(const Plugin& pl, int64_t M, int64_t n, int64_t hc, int64_t lr,
+                             uint32_t qdt) {
+    const RadKernelInfo* r = find(pl, "hc_read_bf16");
+    if (!r) { skip("hc_read_bf16 rotate-only", "row absent"); return; }
+    const int64_t HN = hc * n, grp = 128;
+    uint64_t rs = 0x9E3779B97F4A7C15ull ^ (uint64_t)M ^ ((uint64_t)n << 16) ^ ((uint64_t)hc << 32);
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+
+    std::vector<uint16_t> hh((size_t)(M * HN));
+    for (auto& v : hh) v = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 400.0f);
+    std::vector<float> wg((size_t)HN);
+    for (auto& v : wg) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
+    auto bplane = [&](int64_t count) {
+        std::vector<uint16_t> b((size_t)count);
+        for (int64_t i = 0; i < count; ++i)
+            b[i] = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 4000.0f);
+        return b;
+    };
+    std::vector<uint16_t> down = bplane(lr * HN);
+    std::vector<uint16_t> up   = bplane(HN * lr);
+    std::vector<uint16_t> injw((size_t)(hc * HN));
+    for (auto& v : injw) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 50000.0f);
+
+    const size_t xb = (size_t)(M * n * 2), ib = (size_t)(M * hc * 2), qb = (size_t)(M * n),
+                 sb = (size_t)(M * (n / grp) * 4);
+    void* d_h = dalloc(hh.size() * 2);
+    void* d_w = dalloc(wg.size() * 4);
+    void* d_dn = dalloc(down.size() * 2);
+    void* d_up = dalloc(up.size() * 2);
+    void* d_iw = dalloc(injw.size() * 2);
+    void* d_x = dalloc(xb);
+    void* d_inj = dalloc(ib);
+    void* d_q = dalloc(qb);
+    void* d_qs = dalloc(sb);
+    void* d_rq = dalloc(qb);
+    void* d_rs = dalloc(sb);
+    const std::string tag = fmt("hc_read_bf16 rotate-only M=%lld n=%lld hc=%lld lr=%lld %s",
+                                (long long)M, (long long)n, (long long)hc, (long long)lr,
+                                qdt == RAD_I8 ? "i8" : "e4m3");
+    if (!d_h || !d_w || !d_dn || !d_up || !d_iw || !d_x || !d_inj || !d_q || !d_qs || !d_rq || !d_rs) {
+        ok(tag.c_str(), false, "allocation failed");
+        return;
+    }
+    st_memcpy(d_h, hh.data(), hh.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wg.data(), wg.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_dn, down.data(), down.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_up, up.data(), up.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_iw, injw.data(), injw.size() * 2, hipMemcpyHostToDevice);
+
+    std::vector<RadParam> ps = {
+        PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr), PF("eps", 1e-6),
+        PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", 1), PI("group", grp),
+        PI("rotate", 1), PS("mix", "bf16"),
+    };
+    RadTensor none{};
+    std::vector<RadTensor> ts_both = {
+        T(d_h, RAD_BF16, { M, HN }),    T(d_w, RAD_F32, { HN }),
+        T(d_dn, RAD_BF16, { lr, HN }),  T(d_up, RAD_BF16, { HN, lr }),
+        T(d_iw, RAD_BF16, { hc, HN }),  T(d_x, RAD_BF16, { M, n }),
+        T(d_inj, RAD_BF16, { M, hc }),  T(d_q, qdt, { M, n }),
+        T(d_qs, RAD_F32, { M, n / grp }), T(d_rq, qdt, { M, n }),
+        T(d_rs, RAD_F32, { M, n / grp }),
+    };
+    std::vector<RadTensor> ts_rot = ts_both;
+    ts_rot[7] = none;
+    ts_rot[8] = none;
+
+    RadArgs a{};
+    a.t = ts_both.data(); a.n_t = (int)ts_both.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    if (r->scratch) {
+        const int64_t need = r->scratch(&a);
+        if (need > 0) { a.scratch = dalloc((size_t)need); a.scratch_bytes = need; }
+    }
+    hipStream_t hs = nullptr;
+    if (hipStreamCreate(&hs) != hipSuccess) { ok(tag.c_str(), false, "hipStreamCreate failed"); return; }
+    RadStream rst = (RadStream)hs;
+
+    auto run_once = [&](std::vector<RadTensor>& ts, std::vector<uint8_t>& xo,
+                        std::vector<uint8_t>& io, std::vector<uint8_t>& rqo,
+                        std::vector<uint8_t>& rso) -> int {
+        (void)hipMemsetAsync(d_x, 0, xb, hs);
+        (void)hipMemsetAsync(d_inj, 0, ib, hs);
+        (void)hipMemsetAsync(d_q, 0, qb, hs);
+        (void)hipMemsetAsync(d_qs, 0, sb, hs);
+        (void)hipMemsetAsync(d_rq, 0, qb, hs);
+        (void)hipMemsetAsync(d_rs, 0, sb, hs);
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        const int rc = r->launch(&a, rst);
+        if (rc != RAD_OK) return rc;
+        if (hipStreamSynchronize(hs) != hipSuccess) return RAD_E_DEVICE;
+        xo.resize(xb); io.resize(ib); rqo.resize(qb); rso.resize(sb);
+        st_memcpy(xo.data(), d_x, xb, hipMemcpyDeviceToHost);
+        st_memcpy(io.data(), d_inj, ib, hipMemcpyDeviceToHost);
+        st_memcpy(rqo.data(), d_rq, qb, hipMemcpyDeviceToHost);
+        st_memcpy(rso.data(), d_rs, sb, hipMemcpyDeviceToHost);
+        return RAD_OK;
+    };
+
+    std::vector<uint8_t> x0, i0, rq0, rs0, x1, i1, rq1, rs1;
+    const int rc0 = run_once(ts_both, x0, i0, rq0, rs0);
+    const int rc1 = run_once(ts_rot, x1, i1, rq1, rs1);
+    (void)hipStreamDestroy(hs);
+    if (rc0 != RAD_OK || rc1 != RAD_OK) {
+        ok(tag.c_str(), false, fmt("rc0=%d rc1=%d", rc0, rc1).c_str());
+        return;
+    }
+    bool nonzero = false;
+    for (uint8_t b : rq1) if (b) { nonzero = true; break; }
+    const bool same = nonzero && x0 == x1 && i0 == i1 && rq0 == rq1 && rs0 == rs1;
+    ok(tag.c_str(), same, same ? "" : (nonzero ? "output mismatch vs plain+rotated" : "rq all zero"));
+}
+
 /* mHC's chunk-split read, as tensor parallelism issues it: every rank's mhc_pre_partial over its
  * chunks, the partials joined row by row as the row-interleaved all_gather lays them out (here on
  * the host), then mhc_pre_finish. The result must be byte-identical to mhc_pre on the same inputs,
@@ -42565,6 +42681,11 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\nthe gated residual's read over bf16 mixing matrices at the "
                                  "prefill tile, every form against the decode tiles'\n");
         for (int64_t m : { 300, 700, 2048 }) hc_prefill(pl, m, 0, false, false);
+        hc_bf16_rot_only(pl, 1, 2048, 4, 256, RAD_I8);
+        hc_bf16_rot_only(pl, 20, 2048, 4, 256, RAD_I8);
+        hc_bf16_rot_only(pl, 70, 2048, 4, 256, RAD_I8);
+        hc_bf16_rot_only(pl, 4, 256, 2, 64, RAD_I8);
+        hc_bf16_rot_only(pl, 4, 256, 2, 64, RAD_F8E4M3);
     }
 
     if (sel("moe_gemm_w4a8")) {
