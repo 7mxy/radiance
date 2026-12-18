@@ -3317,7 +3317,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     if (target_dev != prev_dev) (void)hipSetDevice(target_dev);
                     size_t free_b = 0, tot_b = 0;
                     if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
-                        free_b >= alloc_bytes + (1536ull << 20)) {
+                        free_b >= alloc_bytes + (128ull << 20)) {
                         uint8_t* ptr = nullptr;
                         if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
                             uint32_t* dflag = (uint32_t*)(ptr + woff);
@@ -3341,6 +3341,12 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                                 (void)hipFree(ptr);
                             }
                         }
+                    } else {
+                        static bool warned = false;
+                        if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
+                            std::fprintf(stderr, "r2d_hc_read: HcWCache starved on dev %d (free=%.1f MiB, need=%.1f MiB)\n",
+                                         target_dev, (double)free_b / (1024*1024),
+                                         (double)(alloc_bytes + (128ull << 20)) / (1024*1024));
                     }
                     if (target_dev != prev_dev) (void)hipSetDevice(prev_dev);
                 }

@@ -1232,8 +1232,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * pass (QsaIndexer::step, with the bounds in b_pipe_cu). The plane is the largest buffer
          * the span would otherwise grow, max_ctx / ratio floats a query row (512 MiB more at 4096
          * rows and 256K of context). */
-        const int64_t qsa_rows = (m.span_on && ctx->max_mixed_tok <= m.piece_rows)
-                                     ? m.piece_rows : g.max_tok;
+        int64_t qsa_rows = (m.span_on && ctx->max_mixed_tok <= m.piece_rows)
+                               ? m.piece_rows : g.max_tok;
+        const int64_t max_qsa_rows = ((int64_t)512 * 1024 * 1024 / m.qsacfg.max_blocks) & ~1023LL;
+        if (m.span_on && qsa_rows > max_qsa_rows &&
+            max_qsa_rows >= std::max<int64_t>(2048, m.piece_rows / 4))
+            qsa_rows = max_qsa_rows;
         m.qsacfg.plane_rows = qsa_rows < g.max_tok ? qsa_rows : 0;
         /* One row per query, not per sequence (arch/common/rad_qsa.h). The score plane is the
          * only buffer whose size is the product of two deployment bounds, so an oversized one is
@@ -2461,6 +2465,12 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
         const int32_t* qp = pair_for(qv);
         if (!qp || rad_memcpy_async(d + 5, qp, 2 * sizeof(int32_t), s) != RAD_OK)
             return nullptr;
+        const int64_t qrem = batch->n_tok % qv;
+        if (!qsa_sh && qrem > 0) {
+            const int32_t* qrp = pair_for(qrem);
+            if (!qrp || rad_memcpy_async(d + 14, qrp, 2 * sizeof(int32_t), s) != RAD_OK)
+                return nullptr;
+        }
     }
     return d;
 }
@@ -2793,7 +2803,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             wait1();
         } else {
             if (l.full) {
-                l.qsa.step(c, l.attn.w.h, batch, pcu ? (pcu + 5) : nullptr, l.attn.qsa_use(batch), qsa_first, pre_qsa_rows);
+                l.qsa.step(c, l.attn.w.h, batch, pcu ? (pcu + 5) : nullptr, l.attn.qsa_use(batch), qsa_first, pre_qsa_rows, pcu ? (pcu + 14) : nullptr);
                 pre_qsa_rows = 0;
                 if (l.qsa.on()) qsa_first = false;
                 l.attn.step(c, batch, false, &pc);
@@ -2968,7 +2978,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
                 l.attn.step(c, batch, true, nullptr, &so);
                 sd.flush();
             } else {
-                l.qsa.step(c, l.attn.w.h, batch, pcu ? (pcu + 5) : nullptr, use, qsa_first);
+                l.qsa.step(c, l.attn.w.h, batch, pcu ? (pcu + 5) : nullptr, use, qsa_first, 0, pcu ? (pcu + 14) : nullptr);
                 l.attn.step(c, batch);
             }
             if (l.qsa.on()) qsa_first = false;

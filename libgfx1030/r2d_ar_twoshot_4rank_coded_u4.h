@@ -530,7 +530,6 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
   const int cA = b * cpb;
   const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
 
-  __shared__ uint4 s_base[16];
   for (int i = 0; i < NPEERS; ++i) {
     const int p = (i + rank) % NPEERS;
     const int owner = peers.rank[p];
@@ -543,36 +542,29 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
     uint4* dst_pay = (uint4*)pslot;
     uint4* dst_base = (uint4*)(pslot + base_off_bytes);
     unsigned int* dst_spill = (unsigned int*)(pslot + shad_off_bytes);
-    for (int c0 = cA; c0 < cE; c0 += nwarp) {
-      const int c = c0 + wid;
-      if (c < cE) {
-        const long cbase = (long)c * (kNu4 * kWave) + lane;
-        auto enc_t = [&](int t, unsigned& b32) -> Coded4Enc {
-          const int g = c * kCg + t * kGpw + gw;
-          const bool live = (g < g_len);
-          const int4 v = live ? r2d_ar_load_nt_i4(&src[(size_t)g * kLpg + lig]) : make_int4(0, 0, 0, 0);
-          Coded4Enc e = coded4_enc_dpp(v, live);
-          b32 = pack_wave_bases(e.base);
-          if (live && e.base == 0xFFu) {
-            e.w[0] = (unsigned)v.x; e.w[1] = (unsigned)v.y; e.w[2] = (unsigned)v.z;
-            r2d_ar_store_nt_u1(&dst_spill[((size_t)c * 4 + t) * kWave + lane], (unsigned)v.w);
-          }
-          return e;
-        };
-        unsigned b0, b1, b2, b3;
-        const Coded4Enc e0 = enc_t(0, b0);
-        const Coded4Enc e1 = enc_t(1, b1);
-        r2d_ar_store_nt_u4(&dst_pay[cbase + 0 * kWave], make_uint4(e0.w[0], e0.w[1], e0.w[2], e1.w[0]));
-        const Coded4Enc e2 = enc_t(2, b2);
-        r2d_ar_store_nt_u4(&dst_pay[cbase + 1 * kWave], make_uint4(e1.w[1], e1.w[2], e2.w[0], e2.w[1]));
-        const Coded4Enc e3 = enc_t(3, b3);
-        r2d_ar_store_nt_u4(&dst_pay[cbase + 2 * kWave], make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]));
-        if (lane == 0) s_base[wid] = make_uint4(b0, b1, b2, b3);
-      }
-      __syncthreads();
-      const int valid_w = (cE - c0 < nwarp) ? (cE - c0) : nwarp;
-      if (tid < valid_w) r2d_ar_store_nt_u4(&dst_base[c0 + tid], s_base[tid]);
-      __syncthreads();
+    for (int c = cA + wid; c < cE; c += nwarp) {
+      const long cbase = (long)c * (kNu4 * kWave) + lane;
+      auto enc_t = [&](int t, unsigned& b32) -> Coded4Enc {
+        const int g = c * kCg + t * kGpw + gw;
+        const bool live = (g < g_len);
+        const int4 v = live ? r2d_ar_load_nt_i4(&src[(size_t)g * kLpg + lig]) : make_int4(0, 0, 0, 0);
+        Coded4Enc e = coded4_enc_dpp(v, live);
+        b32 = pack_wave_bases(e.base);
+        if (live && e.base == 0xFFu) {
+          e.w[0] = (unsigned)v.x; e.w[1] = (unsigned)v.y; e.w[2] = (unsigned)v.z;
+          r2d_ar_store_nt_u1(&dst_spill[((size_t)c * 4 + t) * kWave + lane], (unsigned)v.w);
+        }
+        return e;
+      };
+      unsigned b0, b1, b2, b3;
+      const Coded4Enc e0 = enc_t(0, b0);
+      const Coded4Enc e1 = enc_t(1, b1);
+      r2d_ar_store_nt_u4(&dst_pay[cbase + 0 * kWave], make_uint4(e0.w[0], e0.w[1], e0.w[2], e1.w[0]));
+      const Coded4Enc e2 = enc_t(2, b2);
+      r2d_ar_store_nt_u4(&dst_pay[cbase + 1 * kWave], make_uint4(e1.w[1], e1.w[2], e2.w[0], e2.w[1]));
+      const Coded4Enc e3 = enc_t(3, b3);
+      r2d_ar_store_nt_u4(&dst_pay[cbase + 2 * kWave], make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]));
+      if (lane == 0) r2d_ar_store_nt_u4(&dst_base[c], make_uint4(b0, b1, b2, b3));
     }
   }
 }

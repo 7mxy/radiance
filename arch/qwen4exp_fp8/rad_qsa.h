@@ -140,7 +140,7 @@ struct QsaIndexer {
      * makes it at every layer. */
     void step(RadCtx* c, const ActQ& in, const RadBatch* batch,
               const int32_t* win_cu = nullptr, int use = kQsaSelect, bool first = true,
-              int64_t proj_done_rows = 0) const;
+              int64_t proj_done_rows = 0, const int32_t* rem_cu = nullptr) const;
     /* Stores the pass's block keys and tail exactly as step() does, with no query, score or
      * selection (see AttnGatedQ::store_kv). */
     void store(RadCtx* c, const ActQ& in, const RadBatch* batch) const;
@@ -584,7 +584,7 @@ inline void QsaIndexer::select_sp(RadCtx* c_, const RadBatch* batch, int64_t rp,
 
 inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
                              const int32_t* win_cu, int use, bool first,
-                             int64_t proj_done_rows) const {
+                             int64_t proj_done_rows, const int32_t* rem_cu) const {
     if (!on()) return;
     const int64_t T = batch->n_tok, S = batch->n_seq;
     const int64_t qw = c.heads * c.head_dim;
@@ -706,7 +706,7 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
         }
         for (int64_t w0 = 0; w0 < T; w0 += PR) {
             const int64_t wn = T - w0 < PR ? T - w0 : PR;
-            const int32_t* wcu = wn == PR ? win_cu : (win_cu + 3);
+            const int32_t* wcu = wn == PR ? win_cu : (rem_cu ? rem_cu : (win_cu + 3));
             const int64_t reach_w =
                 (int64_t)batch->max_ctx_len + w0 + wn + batch->n_spec + c.ratio;
             int64_t live_w = reach_w / c.ratio + 1;
