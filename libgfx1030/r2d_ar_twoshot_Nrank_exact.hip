@@ -441,8 +441,8 @@ __global__ __launch_bounds__(512) void r2d_ar_ts4_exact_push1_kernel(
 
 __global__ __launch_bounds__(32) void r2d_ar_ts4_exact_barrier1_kernel(
     R2dArWidePeers<int4, 3> peers, unsigned int* __restrict__ my_flags,
-    unsigned int* __restrict__ seq_ctrs, int rank) {
-  r2d_ar_ts4_barrier_body<1>(peers, my_flags, seq_ctrs, rank, nullptr);
+    unsigned int* __restrict__ seq_ctrs, int rank, long long* gate = nullptr) {
+  r2d_ar_ts4_barrier_body<1>(peers, my_flags, seq_ctrs, rank, gate);
 }
 
 template <typename T, int LANES>
@@ -715,6 +715,83 @@ void r2d_ar_twoshot_4rank_exact_coded_coarse(long peer_scratch0, long peer_scrat
   r2d_coded4::coded4_coarse_assemble_kernel<<<nb, 512, 0, st>>>(
       (const char*)my_scratch, (int4*)out, (const unsigned int*)seq_ctrs, sh,
       slot_stride_bytes, base_off, shad_off, b_off, (int)rank);
+}
+
+void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
+                                         long peer_scratch2, long peer_flags0,
+                                         long peer_flags1, long peer_flags2,
+                                         long my_scratch, long my_flags, long seq_ctrs,
+                                         long slot_stride16, long inp, long out, long n_elem,
+                                         long rank, long stream, long nblocks,
+                                         long gate, long gate_ctr) {
+  (void)gate_ctr;
+  constexpr int WS = 4;
+  constexpr int NPEERS = 3;
+  if (rank < 0 || rank >= WS)
+    throw std::runtime_error("coded_u4 coarse rs: rank out of range");
+  if (n_elem % (r2d_coded4::kGroup * WS) != 0)
+    throw std::runtime_error("coded_u4 coarse rs: n_elem must be multiple of 256");
+  const long n_groups = n_elem / r2d_coded4::kGroup;
+  if (n_groups < WS) throw std::runtime_error("coded_u4 coarse rs: empty message");
+
+  long off[WS + 1];
+  const long sg_l = r2d_ar_shard_table(n_groups, WS, nullptr, off);
+  r2d_coded4::ShardOff sh{};
+  for (int s = 0; s <= WS; ++s) sh.off[s] = (int)off[s];
+  sh.sh_max = (int)sg_l;
+  sh.sc_max = (int)((sg_l + r2d_coded4::kCg - 1) / r2d_coded4::kCg);
+
+  const long slot_stride_bytes = slot_stride16 * 16;
+  const long pay_bytes  = (long)sh.sc_max * r2d_coded4::kPayBytes;
+  const long base_off   = pay_bytes;
+  const long base_bytes = (long)sh.sc_max * r2d_coded4::kBaseBytes;
+  const long shad_off   = base_off + base_bytes;
+  const long shad_bytes = (long)sh.sc_max * r2d_coded4::kSpillBytes;
+  if (shad_off + shad_bytes > slot_stride_bytes)
+    throw std::runtime_error("coded_u4 coarse rs: slot stride too small");
+
+  int nb = (int)nblocks;
+  if (nb < 1) nb = 16;
+  if (nb > sh.sc_max) nb = sh.sc_max;
+  if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
+
+  const long ps[NPEERS] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[NPEERS] = {peer_flags0, peer_flags1, peer_flags2};
+  R2dArWidePeers<char, NPEERS> peers{};
+  R2dArWidePeers<int4, NPEERS> bpeers{};
+  for (int i = 0; i < NPEERS; ++i) {
+    if (!ps[i] || !pf[i])
+      throw std::runtime_error("coded_u4 coarse rs: null peer scratch/flag pointer");
+    peers.scratch[i] = (char*)ps[i];
+    peers.flags[i]   = (unsigned int*)pf[i];
+    peers.rank[i]    = (i < (int)rank) ? i : i + 1;
+    bpeers.scratch[i] = (int4*)ps[i];
+    bpeers.flags[i]   = (unsigned int*)pf[i];
+    bpeers.rank[i]    = peers.rank[i];
+  }
+
+  const long slot_bytes = 2L * WS * slot_stride_bytes;
+  const long flag_bytes = (long)WS * (long)sizeof(unsigned int);
+  r2d_ar_check_extent(my_scratch, slot_bytes, "coded_u4 coarse rs", "my_scratch");
+  r2d_ar_check_extent(my_flags, flag_bytes, "coded_u4 coarse rs", "my_flags");
+  r2d_ar_check_extent(seq_ctrs, 2L * R2D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                      "coded_u4 coarse rs", "seq_ctrs");
+  for (int i = 0; i < NPEERS; ++i) {
+    r2d_ar_check_extent(ps[i], slot_bytes, "coded_u4 coarse rs", "peer scratch");
+    r2d_ar_check_extent(pf[i], flag_bytes, "coded_u4 coarse rs", "peer flags");
+  }
+
+  hipStream_t st = (hipStream_t)stream;
+  r2d_coded4::coded4_coarse_push1_kernel<<<nb, 512, 0, st>>>(
+      (const int4*)inp, peers, (const unsigned int*)seq_ctrs, sh, slot_stride_bytes,
+      base_off, shad_off, (int)rank);
+  r2d_ar_hip_sys_fence(st);
+  r2d_ar_ts4_exact_barrier1_kernel<<<1, 32, 0, st>>>(
+      bpeers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank, (long long*)gate);
+  r2d_ar_hip_sys_fence(st);
+  r2d_coded4::coded4_coarse_reduce_local_kernel<<<nb, 512, 0, st>>>(
+      (const int4*)inp, (const char*)my_scratch, (int4*)out,
+      (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, (int)rank);
 }
 
 void r2d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,

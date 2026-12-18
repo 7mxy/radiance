@@ -595,6 +595,8 @@ int  r2d_rad_ar_oneshot_2rank_exact(const RadArgs*, RadStream);
 int  r2d_rad_ar_gather_2rank       (const RadArgs*, RadStream);
 /* The gather at a wide group's handshake (r2d_ar_gather_Nrank.hip launches it). */
 int  r2d_rad_ar_gather_4rank       (const RadArgs*, RadStream);
+int  r2d_rad_ar_gather_pack_4rank  (const RadArgs*, RadStream);
+int  r2d_rad_ar_rs_4rank_exact     (const RadArgs*, RadStream);
 int  r2d_rad_ar_gather_8rank       (const RadArgs*, RadStream);
 int  r2d_rad_ar_oneshot_2rank_wht6 (const RadArgs*, RadStream);
 int  r2d_rad_ar_oneshot_3rank_exact(const RadArgs*, RadStream);
@@ -995,6 +997,8 @@ int r2d_shape_gdn_gated_rmsnorm (const RadParam*, int, int operand, RadOpdDesc*)
 
 int r2d_shape_all_reduce           (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_all_gather           (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_all_gather_pack      (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_ar_reduce_scatter    (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_ln_had_quant_i8   (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_rmsnorm_quant_fp8 (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);

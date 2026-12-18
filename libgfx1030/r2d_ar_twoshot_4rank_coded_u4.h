@@ -764,4 +764,101 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
   }
 }
 
+__global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
+    const int4* __restrict__ in4, const char* __restrict__ my_base, int4* __restrict__ out4,
+    const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
+    long base_off_bytes, long shad_off_bytes, int rank) {
+  constexpr int WS = 4;
+  constexpr int NPEERS = 3;
+  const int parity = (int)(__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
+                                             __HIP_MEMORY_SCOPE_AGENT) & 1u);
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  const int lane  = tid & (kWave - 1);
+  const int wid   = tid >> 5;
+  const int nwarp = nt >> 5;
+  const int lig   = lane & (kLpg - 1);
+  const int gw    = lane >> 3;
+
+  const int sc_max = sh.sc_max;
+  const int cpb = (sc_max + nb - 1) / nb;
+  const int cA = b * cpb;
+  const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
+
+  const int my_g_len = sh.off[rank + 1] - sh.off[rank];
+  const int my_c_len = (my_g_len + kCg - 1) / kCg;
+  const int cE = cB < my_c_len ? cB : my_c_len;
+  if (cA >= cE) return;
+
+  const int4* my_in = in4 + (size_t)sh.off[rank] * kLpg;
+
+  const uint4*        peer_pay[WS];
+  const uint4*        peer_base[WS];
+  const unsigned int* peer_spill[WS];
+  int peer_ranks[NPEERS];
+#pragma unroll
+  for (int i = 0; i < NPEERS; ++i) peer_ranks[i] = (i < rank) ? i : (i + 1);
+#pragma unroll
+  for (int r = 0; r < WS; ++r) {
+    const char* base = my_base + ((size_t)parity * WS + r) * (size_t)slot_stride_bytes;
+    peer_pay[r]   = (const uint4*)base;
+    peer_base[r]  = (const uint4*)(base + base_off_bytes);
+    peer_spill[r] = (const unsigned int*)(base + shad_off_bytes);
+  }
+
+  for (int c = cA + wid; c < cE; c += nwarp) {
+    const long cbase = (long)c * (kNu4 * kWave) + lane;
+    uint4 pbase[NPEERS];
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) pbase[p] = peer_base[peer_ranks[p]][c];
+
+    auto do_t = [&](int t, const unsigned int w0[NPEERS], const unsigned int w1[NPEERS],
+                    const unsigned int w2[NPEERS]) {
+      const int g = c * kCg + t * kGpw + gw;
+      if (g >= my_g_len) return;
+      float acc[kEpl];
+#pragma unroll
+      for (int e = 0; e < kEpl; ++e) acc[e] = 0.f;
+      const size_t sh_idx = ((size_t)c * 4 + t) * kWave + lane;
+#pragma unroll
+      for (int r = 0; r < WS; ++r) {
+        int4 v;
+        if (r == rank) {
+          v = my_in[(size_t)g * kLpg + lig];
+        } else {
+          const int pi = (r < rank) ? r : (r - 1);
+          const unsigned bw = (t == 0) ? pbase[pi].x :
+                              (t == 1) ? pbase[pi].y :
+                              (t == 2) ? pbase[pi].z : pbase[pi].w;
+          const unsigned base = (bw >> (gw * 8)) & 0xFFu;
+          if (base == 0xFFu) {
+            v = make_int4((int)w0[pi], (int)w1[pi], (int)w2[pi], (int)peer_spill[r][sh_idx]);
+          } else {
+            v = coded4_dec_fast(w0[pi], w1[pi], w2[pi], base);
+          }
+        }
+        unpack_bf16_add(v, acc);
+      }
+      out4[(size_t)g * kLpg + lig] = pack_bf16_f32(acc);
+    };
+
+    uint4 qA[NPEERS], qB[NPEERS];
+    unsigned int w0[NPEERS], w1[NPEERS], w2[NPEERS];
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
+      qA[p] = peer_pay[peer_ranks[p]][cbase + 0 * kWave];
+      qB[p] = peer_pay[peer_ranks[p]][cbase + 1 * kWave];
+    }
+    for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].x; w1[p] = qA[p].y; w2[p] = qA[p].z; }
+    do_t(0, w0, w1, w2);
+    for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].w; w1[p] = qB[p].x; w2[p] = qB[p].y; }
+    do_t(1, w0, w1, w2);
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) qA[p] = peer_pay[peer_ranks[p]][cbase + 2 * kWave];
+    for (int p = 0; p < NPEERS; ++p) { w0[p] = qB[p].z; w1[p] = qB[p].w; w2[p] = qA[p].x; }
+    do_t(2, w0, w1, w2);
+    for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].y; w1[p] = qA[p].z; w2[p] = qA[p].w; }
+    do_t(3, w0, w1, w2);
+  }
+}
+
 } // namespace r2d_coded4

@@ -36659,6 +36659,152 @@ static bool ar_coded_fits(const char* dtype, int64_t n, int64_t most) {
     const int64_t region = (shadow + 16 * SL + 255) & ~(int64_t)255;
     return 2 * region <= ((most * 2 + 15) & ~(int64_t)15);
 }
+static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if ((int)devs.size() < 4) { skip(name, "needs 4 gfx103x cards"); return; }
+    const int W = 4;
+    const int64_t numel = 2048LL * 2560LL;   /* 5,242,880 bf16 = 10 MiB */
+    const int64_t shard = numel / W;
+    StBarrier bar(W);
+    std::vector<int> rcs((size_t)W, 0);
+    std::vector<std::vector<uint16_t>> outs((size_t)W);
+    std::vector<std::thread> th;
+    for (int r = 0; r < W; ++r) {
+        th.emplace_back([&, r]() {
+            (void)hipSetDevice(devs[(size_t)r]);
+            const int overlap = std::strstr(name, "_lane") ? 1 : 0;
+            const RadParam params[] = {
+                PI("world_size", W), PI("exact", 1), PS("dtype", "bf16"),
+                PI("numel", numel), PI("overlap", overlap),
+            };
+            void* inst = nullptr;
+            int rc = row->init ? row->init(params, (int)(sizeof(params) / sizeof(params[0])), r, W, &inst) : RAD_OK;
+            bar.wait();
+            if (rc != RAD_OK) { rcs[(size_t)r] = rc; return; }
+            std::vector<uint16_t> h_in((size_t)numel);
+            for (int64_t i = 0; i < numel; ++i) {
+                float v = 0.01f * (float)(((i + r * 17) % 113) - 56) * (r == 2 ? -1.0f : 1.0f);
+                h_in[(size_t)i] = h_to_bf16(v);
+            }
+            void *d_in = nullptr, *d_out = nullptr;
+            (void)hipMalloc(&d_in, (size_t)numel * 2);
+            (void)hipMalloc(&d_out, (size_t)shard * 2);
+            st_memcpy(d_in, h_in.data(), (size_t)numel * 2, hipMemcpyHostToDevice);
+            RadTensor ts[2] = { T(d_in, RAD_BF16, { numel }), T(d_out, RAD_BF16, { shard }) };
+            RadArgs a{};
+            a.p = params; a.n_p = (int)(sizeof(params) / sizeof(params[0]));
+            a.t = ts; a.n_t = 2; a.instance = inst; a.rank = r; a.world_size = W;
+            hipStream_t s = nullptr; (void)hipStreamCreate(&s);
+            rc = row->launch(&a, (RadStream)s);
+            (void)hipStreamSynchronize(s);
+            (void)hipStreamDestroy(s);
+            outs[(size_t)r].resize((size_t)shard);
+            st_memcpy(outs[(size_t)r].data(), d_out, (size_t)shard * 2, hipMemcpyDeviceToHost);
+            (void)hipFree(d_in); (void)hipFree(d_out);
+            bar.wait();
+            if (row->fini) row->fini(inst);
+            rcs[(size_t)r] = rc;
+        });
+    }
+    for (auto& t : th) t.join();
+    int bad = 0;
+    for (int r = 0; r < W; ++r) {
+        if (rcs[(size_t)r] != RAD_OK) ++bad;
+        for (int64_t i = 0; i < shard; ++i) {
+            const int64_t gi = r * shard + i;
+            float sum = 0.0f;
+            for (int sr = 0; sr < W; ++sr) {
+                float v = 0.01f * (float)(((gi + sr * 17) % 113) - 56) * (sr == 2 ? -1.0f : 1.0f);
+                sum += h_bf16(h_to_bf16(v));
+            }
+            if (outs[(size_t)r][(size_t)i] != h_to_bf16(sum)) ++bad;
+        }
+    }
+    ok(fmt("%s: bit-exact reduce-scatter over 4 ranks (%lld elems)", name, (long long)numel).c_str(),
+       bad == 0, std::to_string(bad) + " mismatches");
+}
+
+static void test_ar_gather_pack_4rank(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const RadKernelInfo* row = find(pl, name);
+    if (!row) { ok(name, false, "row absent"); return; }
+    if ((int)devs.size() < 4) { skip(name, "needs 4 gfx103x cards"); return; }
+    const int W = 4;
+    const int64_t rows = 512;
+    const int64_t n0 = rows * 2560, n1 = rows * 20, n2 = rows * 10, n3 = rows * 10, n4 = rows * 1;
+    const int overlap = std::strstr(name, "_lane") ? 1 : 0;
+    StBarrier bar(W);
+    std::vector<int> rcs((size_t)W, 0);
+    std::vector<std::vector<uint8_t>> o0((size_t)W), o1((size_t)W), o2((size_t)W), o3((size_t)W), o4((size_t)W);
+    std::vector<std::thread> th;
+    for (int r = 0; r < W; ++r) {
+        th.emplace_back([&, r]() {
+            (void)hipSetDevice(devs[(size_t)r]);
+            const int64_t tot_bf16 = (n0 * 1 + n1 * 4 + n2 * 4 + n3 * 2 + n4 * 2 + 1) / 2;
+            const RadParam params[] = {
+                PI("world_size", W), PS("dtype", "bf16"), PI("numel", tot_bf16),
+                PI("n_seg", 5), PI("overlap", overlap),
+                PI("n0", n0), PS("d0", "i8"),   PI("n1", n1), PS("d1", "f32"),
+                PI("n2", n2), PS("d2", "i32"),  PI("n3", n3), PS("d3", "bf16"),
+                PI("n4", n4), PS("d4", "bf16"),
+            };
+            void* inst = nullptr;
+            int rc = row->init ? row->init(params, (int)(sizeof(params) / sizeof(params[0])), r, W, &inst) : RAD_OK;
+            bar.wait();
+            if (rc != RAD_OK) { rcs[(size_t)r] = rc; return; }
+            auto fill_and_alloc = [&](int64_t bytes, uint8_t tag, void*& di, void*& do_) {
+                std::vector<uint8_t> h((size_t)bytes);
+                for (int64_t i = 0; i < bytes; ++i) h[(size_t)i] = (uint8_t)((i * 7 + tag + r * 31) & 0xFF);
+                di = nullptr; do_ = nullptr;
+                (void)hipMalloc(&di, (size_t)bytes);
+                (void)hipMalloc(&do_, (size_t)bytes * W);
+                st_memcpy(di, h.data(), (size_t)bytes, hipMemcpyHostToDevice);
+            };
+            void *di0, *do0, *di1, *do1, *di2, *do2, *di3, *do3, *di4, *do4;
+            fill_and_alloc(n0 * 1, 1, di0, do0);
+            fill_and_alloc(n1 * 4, 2, di1, do1);
+            fill_and_alloc(n2 * 4, 3, di2, do2);
+            fill_and_alloc(n3 * 2, 4, di3, do3);
+            fill_and_alloc(n4 * 2, 5, di4, do4);
+            RadTensor ts[10] = {
+                T(di0, RAD_I8,   { n0 }), T(di1, RAD_F32,  { n1 }), T(di2, RAD_I32,  { n2 }), T(di3, RAD_BF16, { n3 }), T(di4, RAD_BF16, { n4 }),
+                T(do0, RAD_I8,   { W * n0 }), T(do1, RAD_F32,  { W * n1 }), T(do2, RAD_I32,  { W * n2 }), T(do3, RAD_BF16, { W * n3 }), T(do4, RAD_BF16, { W * n4 }),
+            };
+            RadArgs a{};
+            a.p = params; a.n_p = (int)(sizeof(params) / sizeof(params[0]));
+            a.t = ts; a.n_t = 10; a.instance = inst; a.rank = r; a.world_size = W;
+            hipStream_t s = nullptr; (void)hipStreamCreate(&s);
+            rc = row->launch(&a, (RadStream)s);
+            (void)hipStreamSynchronize(s);
+            (void)hipStreamDestroy(s);
+            o0[(size_t)r].resize((size_t)n0 * W);     st_memcpy(o0[(size_t)r].data(), do0, (size_t)n0 * W, hipMemcpyDeviceToHost);
+            o1[(size_t)r].resize((size_t)n1 * 4 * W); st_memcpy(o1[(size_t)r].data(), do1, (size_t)n1 * 4 * W, hipMemcpyDeviceToHost);
+            o2[(size_t)r].resize((size_t)n2 * 4 * W); st_memcpy(o2[(size_t)r].data(), do2, (size_t)n2 * 4 * W, hipMemcpyDeviceToHost);
+            o3[(size_t)r].resize((size_t)n3 * 2 * W); st_memcpy(o3[(size_t)r].data(), do3, (size_t)n3 * 2 * W, hipMemcpyDeviceToHost);
+            o4[(size_t)r].resize((size_t)n4 * 2 * W); st_memcpy(o4[(size_t)r].data(), do4, (size_t)n4 * 2 * W, hipMemcpyDeviceToHost);
+            (void)hipFree(di0); (void)hipFree(do0); (void)hipFree(di1); (void)hipFree(do1);
+            (void)hipFree(di2); (void)hipFree(do2); (void)hipFree(di3); (void)hipFree(do3); (void)hipFree(di4); (void)hipFree(do4);
+            bar.wait();
+            if (row->fini) row->fini(inst);
+            rcs[(size_t)r] = rc;
+        });
+    }
+    for (auto& t : th) t.join();
+    int bad = 0;
+    auto chk = [&](const std::vector<std::vector<uint8_t>>& o, int64_t bytes, uint8_t tag) {
+        for (int r = 0; r < W; ++r) {
+            if (rcs[(size_t)r] != RAD_OK || (int64_t)o[(size_t)r].size() < W * bytes) { ++bad; continue; }
+            for (int sr = 0; sr < W; ++sr)
+                for (int64_t i = 0; i < bytes; ++i)
+                    if (o[(size_t)r][(size_t)sr * (size_t)bytes + (size_t)i] != (uint8_t)((i * 7 + tag + sr * 31) & 0xFF))
+                        ++bad;
+        }
+    };
+    chk(o0, n0 * 1, 1); chk(o1, n1 * 4, 2); chk(o2, n2 * 4, 3); chk(o3, n3 * 2, 4); chk(o4, n4 * 2, 5);
+    ok(fmt("%s: 5-segment mixed dtype gather across 4 ranks", name).c_str(),
+       bad == 0, std::to_string(bad) + " mismatches");
+}
+
 static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const char* name) {
     const RadKernelInfo* row = find(pl, name);
     if (!row) { ok(name, false, "row absent"); return; }
@@ -43179,6 +43325,16 @@ static void device_phase(const Plugin& pl) {
         }
     }
     /* The four-rank two-shot's lane row and its host twin, plain and coded (ar_lane_forms). */
+    for (const char* n : { "ar_rs_4rank_exact", "ar_rs_4rank_exact_lane" }) {
+        if (!sel(n)) continue;
+        std::printf("  %s\n", n);
+        test_ar_rs_4rank_exact(pl, devs, n);
+    }
+    for (const char* n : { "ar_gather_pack_4rank", "ar_gather_pack_4rank_lane" }) {
+        if (!sel(n)) continue;
+        std::printf("  %s\n", n);
+        test_ar_gather_pack_4rank(pl, devs, n);
+    }
     for (const char* n : { "ar_twoshot_4rank_exact_lane", "ar_twoshot_4rank_exact_lane_host" }) {
         if (!sel(n)) continue;
         if (!g_case) std::printf("\ncross-rank, beside compute (overlap 1)\n");

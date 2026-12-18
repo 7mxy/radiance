@@ -1012,8 +1012,28 @@ static const RadConstraint cArGather2[] = {
 /* The same gather at a width whose handshake is the wide family's tree, not one peer flag; the
  * dtype set is cArGather2's. */
 static const RadConstraint cArGather4[] = {
-    C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
+    C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32 i8"),
     C_P2P,
+};
+static const RadConstraint cArGather4Lane[] = {
+    C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32 i8"),
+    C_EQ("overlap", 1), C_P2P,
+};
+static const RadConstraint cArGatherPack4[] = {
+    C_EQ("world_size", 4), C_IN("dtype", "bf16"), C_GE("n_seg", 1), C_LE("n_seg", 6),
+    C_P2P,
+};
+static const RadConstraint cArGatherPack4Lane[] = {
+    C_EQ("world_size", 4), C_IN("dtype", "bf16"), C_GE("n_seg", 1), C_LE("n_seg", 6),
+    C_EQ("overlap", 1), C_P2P,
+};
+static const RadConstraint cArRsExact4[] = {
+    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16"),
+    C_DIV("numel", 256), C_P2P,
+};
+static const RadConstraint cArRsExact4Lane[] = {
+    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16"),
+    C_DIV("numel", 256), C_EQ("overlap", 1), C_P2P,
 };
 static const RadConstraint cArGather8[] = {
     C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
@@ -5046,6 +5066,51 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_gather_4rank, nullptr, nullptr, nullptr,
   r2d_shape_all_gather },
 
+{ "ar_gather_4rank_lane", "all_gather", "ar",
+  "all-gather over P2P coarse scratch beside compute",
+  "exactly 4 ranks, all peer-accessible, overlap 1; shares the wide family's flag/seq/scratch set",
+  "exact copy",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT + 1,
+  ROW(cArGather4Lane), ROW(tArTs4Lane), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_gather_4rank, nullptr, nullptr, nullptr,
+  r2d_shape_all_gather },
+
+{ "ar_gather_pack_4rank", "all_gather_pack", "ar",
+  "packed multi-segment all-gather over P2P coarse scratch (1..4 segments, 1 barrier)",
+  "exactly 4 ranks, all peer-accessible, coarse P2P; n_seg 1..4",
+  "exact copy of each segment",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT,
+  ROW(cArGatherPack4), ROW(tAr), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_gather_pack_4rank, nullptr, nullptr, nullptr,
+  r2d_shape_all_gather_pack },
+
+{ "ar_gather_pack_4rank_lane", "all_gather_pack", "ar",
+  "packed multi-segment all-gather over P2P coarse scratch beside compute",
+  "exactly 4 ranks, all peer-accessible, coarse P2P, overlap 1; n_seg 1..4",
+  "exact copy of each segment",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT + 1,
+  ROW(cArGatherPack4Lane), ROW(tArTs4Lane), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_gather_pack_4rank, nullptr, nullptr, nullptr,
+  r2d_shape_all_gather_pack },
+
+{ "ar_rs_4rank_exact", "ar_reduce_scatter", "ar",
+  "four-rank exact reduce-scatter using 12.125b/elem coded coarse shot-1",
+  "exactly 4 ranks, all peer-accessible, coarse P2P; numel divisible by 256",
+  "bf16 payload, fp32 accumulate in ascending rank order, bit-identical to exact two-shot",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_TWOSHOT,
+  ROW(cArRsExact4), ROW(tAr), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_rs_4rank_exact, nullptr, nullptr, nullptr,
+  r2d_shape_ar_reduce_scatter },
+
+{ "ar_rs_4rank_exact_lane", "ar_reduce_scatter", "ar",
+  "four-rank exact reduce-scatter beside compute",
+  "exactly 4 ranks, all peer-accessible, coarse P2P, overlap 1; numel divisible by 256",
+  "bf16 payload, fp32 accumulate in ascending rank order, bit-identical to exact two-shot",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_AR_TWOSHOT + 1,
+  ROW(cArRsExact4Lane), ROW(tArTs4Lane), nullptr,
+  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_rs_4rank_exact, nullptr, nullptr, nullptr,
+  r2d_shape_ar_reduce_scatter },
+
 { "ar_gather_8rank", "all_gather", "ar",
   "all-gather, one-shot push over P2P IPC scratch, per-block handshake",
   "exactly 8 ranks, all peer-accessible; y is [8 * numel] with rank r's input at r * numel; one "
@@ -7386,6 +7451,7 @@ extern "C" int rad_kernel_collective(int i) {
         r2d_rad_ar_hc_write, r2d_rad_ar_gather_hc_write,
         r2d_rad_ar_oneshot_4rank_exact, r2d_rad_ar_twoshot_4rank_exact,
         r2d_rad_ar_twoshot_4rank_ti8, r2d_rad_ar_gather_4rank,
+        r2d_rad_ar_gather_pack_4rank, r2d_rad_ar_rs_4rank_exact,
         r2d_rad_ar_hc_write_4rank, r2d_rad_ar_gather_hc_write_4rank,
         r2d_rad_ar_rmsnorm_quant_i8_4rank,
         r2d_rad_ar_mhc_post_collapse_rmsnorm, r2d_rad_ar_mhc_post_4rank,
