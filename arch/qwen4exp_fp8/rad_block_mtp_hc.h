@@ -153,9 +153,15 @@ struct MtpHcBlock {
     MoeQ       mlp{};
 
     rad_op op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
-    rad_op  op_ag_hist = 0;
+    rad_op  op_ag_hist = 0, op_ag_hist_ov = 0, op_embed_rs = 0, op_embed_rs_ov = 0;
     rad_buf sp_x = 0, sp_q8 = 0, sp_s8 = 0;
-    int64_t sp_rows_cap = 0;
+    int64_t sp_rows_cap = 0, sp_piece_cap = 0;
+    /* Set transiently by qwen4exp_fp8::step() when the preceding trunk step left `w.src` (`m.b_h`)
+     * SP-sharded across 2 pieces instead of running `op_ag_h`. */
+    mutable bool    sp_h_direct = false;
+    mutable int64_t sp_h_r0[2] = { 0, 0 };
+    mutable int64_t sp_h_rn_pad[2] = { 0, 0 };
+    mutable int64_t sp_h_sr[2] = { 0, 0 };
     /* The selected draft calibration also records the bf16 attention input shared by
      * qg/k/v, independently of the expert gate's later input. */
     rad_buf b_attn_gram = 0;
@@ -451,6 +457,131 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
                          "the history pass (RadBatch::draft_out_ids) and has no pass of its own");
         return;
     }
+    const bool can_sp_hist =
+        r < 0 && batch->n_draft_out <= 0 && !tap_history && g.world == 4 &&
+        op_ag_hist && op_ag_hist_ov && op_embed_rs && op_embed_rs_ov &&
+        sp_x && sp_q8 && sp_s8 && sp_piece_cap >= 8 && T >= 256;
+    int n_p = 0;
+    int64_t p_r0[2] = { 0, 0 }, p_rn[2] = { 0, 0 }, p_rn_pad[2] = { 0, 0 }, p_sr[2] = { 0, 0 };
+    bool sp_hist_ok = can_sp_hist;
+    if (sp_hist_ok) {
+        if (sp_h_direct) {
+            n_p = 2;
+            for (int p = 0; p < 2; ++p) {
+                p_r0[p] = sp_h_r0[p];
+                p_rn_pad[p] = sp_h_rn_pad[p];
+                p_sr[p] = sp_h_sr[p];
+            }
+            p_rn[0] = p_r0[1];
+            p_rn[1] = T - p_r0[1];
+        } else {
+            const int64_t Rmax = sp_piece_cap * 4;
+            const int64_t split = (T > Rmax) ? Rmax : (((T / 2) + 31) & ~31LL);
+            if (split >= 32 && split < T) {
+                n_p = 2;
+                p_r0[0] = 0;     p_rn[0] = split;
+                p_r0[1] = split; p_rn[1] = T - split;
+            } else {
+                n_p = 1;
+                p_r0[0] = 0;     p_rn[0] = T;
+            }
+            for (int p = 0; p < n_p; ++p) {
+                p_rn_pad[p] = (p_rn[p] + 31) & ~31LL;
+                p_sr[p] = p_rn_pad[p] / 4;
+            }
+        }
+        for (int p = 0; p < n_p; ++p) {
+            if (p_sr[p] <= 0 || p_sr[p] > sp_piece_cap || (p_r0[p] + p_rn_pad[p]) > rows) {
+                sp_hist_ok = false;
+                break;
+            }
+        }
+        if (n_p == 2 && p_rn_pad[0] != p_rn[0]) sp_hist_ok = false;
+    }
+
+    if (sp_hist_ok) {
+        if (!sp_h_direct && batch->n_out > 0)
+            RAD_ISSUE_N(c, op_gather, batch->n_out,
+                        RAD_B(w.src), praw(batch->out_ids, RAD_I32, batch->n_out),
+                        brows(w.hin, batch->n_out));
+        RAD_ISSUE(c, op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
+        mrows.step(c, batch, w.e, T);
+
+        const int64_t HN = hc_attn.hn();
+        const int64_t ng = scale_groups(g.n_embd);
+        const int64_t end_pad = p_r0[n_p - 1] + p_rn_pad[n_p - 1];
+        if (end_pad > T) {
+            rad_memset_async((char*)rad_buf_ptr(c, w.e) + (size_t)T * (size_t)g.n_embd * 2,
+                             0, (size_t)(end_pad - T) * (size_t)g.n_embd * 2, rad_stream(c));
+            if (!sp_h_direct)
+                rad_memset_async((char*)rad_buf_ptr(c, w.hin) + (size_t)T * (size_t)HN * 2,
+                                 0, (size_t)(end_pad - T) * (size_t)HN * 2, rad_stream(c));
+        }
+
+        auto on1 = [&](bool behind0, auto&& issue) {
+            rad_lane(c, 1);
+            if (behind0) rad_lane_join(c, 0, 1);
+            issue();
+            rad_lane(c, 0);
+        };
+        auto wait1 = [&] { rad_lane_join(c, 1, 0); };
+        const rad_buf hin_buf = sp_h_direct ? w.src : w.hin;
+        auto sp0 = [&](int p) { return (int64_t)p * sp_piece_cap; };
+        auto rp  = [&](int p) { return p_r0[p] + (int64_t)g.rank * p_sr[p]; };
+        auto issue_embed_rs = [&](int p, bool ov) {
+            RAD_ISSUE_N(c, ov ? op_embed_rs_ov : op_embed_rs, p_rn_pad[p] * g.n_embd,
+                        brow_slice(w.e, p_r0[p], p_rn_pad[p], g.n_embd),
+                        brow_slice(sp_x, sp0(p), p_sr[p], g.n_embd));
+        };
+        auto run_enter_read = [&](int p) {
+            const int64_t r_h = rp(p), sr = p_sr[p], q0 = sp0(p);
+            RAD_ISSUE_N(c, op_enter, sr,
+                        brow_slice(hin_buf, r_h, sr, HN),
+                        brow_slice(sp_x, q0, sr, g.n_embd),
+                        RAD_W(w_pre_h), RAD_W(w_pre_e), RAD_W(w_fc_h), RAD_W(w_fc_e),
+                        brow_slice(w.hw, r_h, sr, HN));
+            const int64_t piece = hc_attn.c.read_rows;
+            if (piece <= 0 || sr <= piece) {
+                hc_attn.read_sp(c, r_h, sr, sp_x, sp_q8, sp_s8, q0);
+            } else {
+                for (int64_t off = 0; off < sr; off += piece) {
+                    const int64_t n = sr - off < piece ? sr - off : piece;
+                    hc_attn.read_sp(c, r_h + off, n, sp_x, sp_q8, sp_s8, q0 + off);
+                }
+            }
+        };
+        auto issue_ag_hist = [&](int p, bool ov) {
+            const int64_t s = p_sr[p], q0 = sp0(p), r = p_r0[p], nn = p_rn_pad[p];
+            const int64_t tot_bf16 = (s * (g.n_embd * 1 + ng * 4 + g.n_embd * 2) + 1) / 2;
+            RAD_ISSUE_N(c, ov ? op_ag_hist_ov : op_ag_hist, tot_bf16,
+                        brow_slice(sp_q8, q0, s, g.n_embd), brow_slice(attn.w.h.q8, r, nn, g.n_embd),
+                        brow_slice(sp_s8, q0, s, ng),       brow_slice(attn.w.h.s8, r, nn, ng),
+                        brow_slice(sp_x,  q0, s, g.n_embd), brow_slice(attn.w.h.x,  r, nn, g.n_embd));
+        };
+
+        if (n_p == 2) {
+            on1(true, [&] { issue_embed_rs(0, /*ov=*/false); });
+            wait1();
+            on1(false, [&] { issue_embed_rs(1, /*ov=*/true); });
+            run_enter_read(0);
+            wait1();
+            on1(true, [&] { issue_ag_hist(0, /*ov=*/true); });
+            run_enter_read(1);
+            wait1();
+            on1(true, [&] { issue_ag_hist(1, /*ov=*/false); });
+            wait1();
+        } else {
+            on1(true, [&] { issue_embed_rs(0, /*ov=*/false); });
+            wait1();
+            run_enter_read(0);
+            on1(true, [&] { issue_ag_hist(0, /*ov=*/false); });
+            wait1();
+        }
+        qsa.store(c, attn.w.h, batch);
+        attn.store_kv(c, batch);
+        return;
+    }
+
     if (r < 0 && batch->n_out > 0)
         RAD_ISSUE_N(c, op_gather, batch->n_out,
                     RAD_B(w.src), praw(batch->out_ids, RAD_I32, batch->n_out),
@@ -460,36 +591,6 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     mrows.step(c, batch, w.e, T);
     if (op_embed_ar)
         RAD_ISSUE_N(c, op_embed_ar, (int64_t)T * g.n_embd, brows(w.e, T), RAD_NONE);
-
-    if (r < 0 && batch->n_draft_out <= 0 && !tap_history && g.world == 4 &&
-        op_ag_hist && sp_x && sp_q8 && sp_s8 &&
-        T >= 256 && (T % 4) == 0 && (T / 4) <= sp_rows_cap) {
-        const int64_t sr = T / 4;
-        const int64_t r0 = (int64_t)g.rank * sr;
-        const int64_t HN = hc_attn.hn();
-        const int64_t ng = scale_groups(g.n_embd);
-        RAD_ISSUE_N(c, op_enter, sr,
-                    brow_slice(w.hin, r0, sr, HN), brow_slice(w.e, r0, sr, g.n_embd),
-                    RAD_W(w_pre_h), RAD_W(w_pre_e), RAD_W(w_fc_h), RAD_W(w_fc_e),
-                    brow_slice(w.hw, r0, sr, HN));
-        const int64_t piece = hc_attn.c.read_rows;
-        if (piece <= 0 || sr <= piece) {
-            hc_attn.read_sp(c, r0, sr, sp_x, sp_q8, sp_s8, 0);
-        } else {
-            for (int64_t off = 0; off < sr; off += piece) {
-                const int64_t n = sr - off < piece ? sr - off : piece;
-                hc_attn.read_sp(c, r0 + off, n, sp_x, sp_q8, sp_s8, off);
-            }
-        }
-        const int64_t tot_bf16 = (sr * (g.n_embd * 1 + ng * 4 + g.n_embd * 2) + 1) / 2;
-        RAD_ISSUE_N(c, op_ag_hist, tot_bf16,
-                    brow_slice(sp_q8, 0, sr, g.n_embd), brows(attn.w.h.q8, T),
-                    brow_slice(sp_s8, 0, sr, ng),       brows(attn.w.h.s8, T),
-                    brow_slice(sp_x,  0, sr, g.n_embd), brows(attn.w.h.x,  T));
-        qsa.store(c, attn.w.h, batch);
-        attn.store_kv(c, batch);
-        return;
-    }
 
     RAD_ISSUE(c, op_enter, brows(w.hin, T), brows(w.e, T), RAD_W(w_pre_h), RAD_W(w_pre_e),
               RAD_W(w_fc_h), RAD_W(w_fc_e), brows(w.hw, T));
