@@ -63,6 +63,12 @@ struct HcEnter {
     void step(RadCtx* c_, int64_t T) const {
         RAD_ISSUE_N(c_, op, T, brows(x, T), brows(h, T));
     }
+
+    void step(RadCtx* c_, int64_t r0, int64_t rows) const {
+        RAD_ISSUE_N(c_, op, rows,
+                    brow_slice(x, r0, rows, g.n_embd),
+                    brow_slice(h, r0, rows, hc * g.n_embd));
+    }
 };
 
 struct HyperConn {

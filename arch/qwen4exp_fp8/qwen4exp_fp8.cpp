@@ -2307,6 +2307,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      (!m.qsaw.qk || (m.op_ag_qsa && m.op_ag_qsa_fast &&
                                      m.op_ag_qsa_sel && m.op_ag_qsa_sel_fast));
 
+        if (m.sp_hc_on && m.ple_layer >= 0 && m.ple_layer < (int64_t)m.layers.size()) {
+            const rad_buf sp_wr[3] = { m.b_sp_x, m.b_sp_q8, m.b_sp_s8 };
+            RAD_ARCH_TRY(rad_op_writes(b, m.layers[(size_t)m.ple_layer].hc_mix.op_read, sp_wr, 3));
+        }
+
         if (m.sp_hc_on && m.have_mtp && m.mtp.attn.w.h.q8 && m.mtp.attn.w.h.s8 && m.mtp.attn.w.h.x) {
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.mtp.attn.w.h.x));
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_mtp_e));
@@ -2596,15 +2601,36 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     (long long)T, (long long)K, (long long)R);
     }
 
+    const int64_t n = (int64_t)m.layers.size();
+    const bool ov_embed_ar = (K == 2 && n > 0 && m.ple_layer != 0);
     if (m.ple_layer >= 0) m.ple.ids(c, batch);
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
     m.mrows.step(c, batch, m.a_x.x, T);
-    on1(true, [&] { RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE); });
-    wait1();
-    m.enter.step(c, T);
-    if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
-        RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
+    if (ov_embed_ar) {
+        on1(true, [&] {
+            RAD_ISSUE_N(c, m.op_embed_ar, rn(0) * g.n_embd,
+                        brow_slice(m.a_x.x, r0(0), rn(0), g.n_embd), RAD_NONE);
+        });
+        wait1();
+        on1(false, [&] {
+            RAD_ISSUE_N(c, m.op_embed_ar, rn(1) * g.n_embd,
+                        brow_slice(m.a_x.x, r0(1), rn(1), g.n_embd), RAD_NONE);
+        });
+        m.enter.step(c, r0(0), rn(0));
+        if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
+            RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
+        m.layers[0].hc_mix.read(c, T, r0(0), rn(0));
+        wait1();
+        m.enter.step(c, r0(1), rn(1));
+        m.layers[0].hc_mix.read(c, T, r0(1), rn(1));
+    } else {
+        on1(true, [&] { RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE); });
+        wait1();
+        m.enter.step(c, T);
+        if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
+            RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
+    }
 
     /* The delta net runs a piece at a time over the bounds (ArPieces::cu) in a step of one
      * prefill sequence in two pieces. */
@@ -2617,8 +2643,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     const bool wfuse = !m.calib.on && !m.moecfg.calib && !dbg_resid_on();
 
     auto rn_pad = [&](int64_t p) { return (rn(p) + 31) & ~31LL; };
-    const int64_t n = (int64_t)m.layers.size();
-    const int64_t sp_start = m.ple_layer >= 0 ? m.ple_layer + 1 : 1;
+    const int64_t sp_start = (m.ple_layer > 0) ? m.ple_layer : 1;
     bool sp_hc_ok = sp_hc_env_on() && m.sp_hc_on && K == 2 && sp_start < n &&
                     gcu != nullptr && pcu != nullptr && wfuse &&
                     batch->phase == RAD_PHASE_PREFILL && batch->n_seq == 1 &&
@@ -2633,11 +2658,14 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         for (int64_t li = sp_start; li < n && sp_hc_ok; ++li) {
             const Layer& l = m.layers[(size_t)li];
             const Layer& prev = m.layers[(size_t)li - 1];
+            const bool after_ple = (li == m.ple_layer);
             for (int64_t p = 0; p < K; ++p) {
-                if (!l.hc_ffn.wread_takes_piece(l.hc_mix, T, rn_pad(p) / 4) ||
-                    !l.hc_mix.wread_takes_piece(prev.hc_ffn, T, rn_pad(p) / 4))
+                if (!l.hc_ffn.wread_takes_piece(l.hc_mix, T, rn_pad(p) / 4))
+                    sp_hc_ok = false;
+                if (!after_ple && !l.hc_mix.wread_takes_piece(prev.hc_ffn, T, rn_pad(p) / 4))
                     sp_hc_ok = false;
             }
+            if (after_ple && l.full) sp_hc_ok = false;
             if (l.full) {
                 if (!l.attn.qg.i8 || !l.attn.kp.i8 || !l.attn.vp.i8 ||
                     l.attn.qg.op_q || l.attn.kp.op_q || l.attn.vp.op_q ||
@@ -2728,7 +2756,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     brow_slice(m.b_h, r_h, s, HN), brow_slice(m.b_h, r, nn, HN));
     };
 
-    if (n > 0) {
+    if (n > 0 && !ov_embed_ar) {
         if (m.ple_layer == 0) m.ple.step(c, batch);
         for (int64_t p = 0; p < K; ++p) m.layers[0].hc_mix.read(c, T, r0(p), rn(p));
     }
@@ -2892,7 +2920,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             wait1();
         }
         const bool ple_next = nx && li + 1 == m.ple_layer;
-        const bool enter_sp_tail = sp_hc_ok && li + 1 == sp_start;
+        const bool enter_sp_tail = sp_hc_ok && !ple_next && li + 1 == sp_start;
         const bool steered = batch->control_vector && l.proj.steered();
         {
             int64_t issued = pc.handed > 0 ? pc.handed : 1;
@@ -2968,7 +2996,24 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         }
         if (ple_next) {
             m.ple.step(c, batch);
-            for (int64_t p = 0; p < K; ++p) nx->hc_mix.read(c, T, r0(p), rn(p));
+            if (sp_hc_ok && li + 1 == sp_start && !nx->full) {
+                ArPieces nx_pc{};
+                nx_pc.rows = R; nx_pc.done = mix_ar_piece; nx_pc.cu = gcu; nx_pc.cu_ck = gcu_ck;
+                nx->hc_mix.read_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
+                nx->gdn.step_ab_sp(c, m.b_sp_x, m.b_sp_ab, sp0(0), sr(0));
+                on1(true, [&] { issue_ag_gdn(0); });
+                nx->hc_mix.read_sp(c, rp(1), sr(1), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(1));
+                nx->gdn.step_ab_sp(c, m.b_sp_x, m.b_sp_ab, sp0(1), sr(1));
+                wait1();
+                on1(true, [&] { issue_ag_gdn(1); });
+                nx->gdn.step_piece(c, batch, &nx_pc, 0, false, /*ab_done=*/true);
+                wait1();
+                on1(true, [&] { issue_rs(0); });
+                nx->gdn.step_piece(c, batch, &nx_pc, 1, false, /*ab_done=*/true);
+                pre_gdn_sp = true;
+            } else {
+                for (int64_t p = 0; p < K; ++p) nx->hc_mix.read(c, T, r0(p), rn(p));
+            }
         }
         if (nx) issue_taps(c, m, li, T);
     }
