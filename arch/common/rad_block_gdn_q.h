@@ -173,9 +173,10 @@ struct GdnQ {
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
               ArPieces* pieces = nullptr) const;
     void step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t n,
-                    const int32_t* cu) const;
+                    const int32_t* cu, bool ab_done = false) const;
     void step_piece(RadCtx* c, const RadBatch* batch, ArPieces* pieces, int64_t p,
-                    bool hand = true) const;
+                    bool hand = true, bool ab_done = false) const;
+    void step_ab_sp(RadCtx* c, rad_buf x_sp, rad_buf ab_sp, int64_t sp0, int64_t sr) const;
     /* Whether step() with `own_ar` false runs the whole block a piece at a time over `pieces`
      * (its piece path), asked by a caller that must know before it commits to a schedule. */
     bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
@@ -549,8 +550,13 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     return RAD_OK;
 }
 
+inline void GdnQ::step_ab_sp(RadCtx* c, rad_buf x_sp, rad_buf ab_sp, int64_t sp0, int64_t sr) const {
+    RAD_ISSUE_N(c, op_ab, sr, brow_slice(x_sp, sp0, sr, g.n_embd), RAD_W(w_ab),
+                brow_slice(ab_sp, sp0, sr, 2 * cfg.n_head_v));
+}
+
 inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t n,
-                               const int32_t* cu) const {
+                               const int32_t* cu, bool ab_done) const {
     const RadKVGroupBatch* st = kv_batch(batch, kv_state);
     const RadKVGroupBatch* cv = kv_batch(batch, kv_conv);
     const int32_t* st_idx = st ? st->state_index : nullptr;
@@ -562,8 +568,9 @@ inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64
     const int64_t v_dim    = cfg.v_dim();
     const int64_t in_w     = conv_dim + v_dim;
     in.step(c, w.h, w.in.x, T, r0, n);
-    RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
-                brow_slice(w.ab, r0, n, 2 * H));
+    if (!ab_done)
+        RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
+                    brow_slice(w.ab, r0, n, 2 * H));
     RAD_ISSUE_N(c, op_conv_prep, n,
                 bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                 RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
@@ -589,11 +596,11 @@ inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64
 }
 
 inline void GdnQ::step_piece(RadCtx* c, const RadBatch* batch, ArPieces* pieces, int64_t p,
-                               bool hand) const {
+                               bool hand, bool ab_done) const {
     const int64_t T  = batch->n_tok;
     const int64_t r0 = p * pieces->rows;
     const int64_t n  = p == 0 ? pieces->rows : T - pieces->rows;
-    step_slice(c, batch, r0, n, pieces->cu + p);
+    step_slice(c, batch, r0, n, pieces->cu + p, ab_done);
     if (hand && p == 0) pieces->hand(r0, n);
 }
 

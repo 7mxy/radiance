@@ -41,7 +41,7 @@
 static const RadParamSpec kRadSp_0[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_S("act"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_1[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_S("dtype"), RAD_SP_FO("div") };
 static const RadParamSpec kRadSp_2[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_FO("mult") };
-static const RadParamSpec kRadSp_3[] = { RAD_SP_I("world_size"), RAD_SP_I("numel"), RAD_SP_S("dtype"), RAD_SP_IO("row") };
+static const RadParamSpec kRadSp_3[] = { RAD_SP_I("world_size"), RAD_SP_I("numel"), RAD_SP_S("dtype"), RAD_SP_IO("row"), RAD_SP_IO("overlap") };
 static const RadParamSpec kRadSp_4[] = { RAD_SP_I("world_size"), RAD_SP_I("numel"), RAD_SP_S("dtype"), RAD_SP_I("exact"), RAD_SP_IO("min_bytes"), RAD_SP_IO("hops"), RAD_SP_IO("overlap") };
 static const RadParamSpec kRadSp_5[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_I("top_k"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_SO("act"), RAD_SP_IO("wire") };
 static const RadParamSpec kRadSp_6[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_IO("wire") };
@@ -692,18 +692,35 @@ static const RadOperandSpec kRadSo_340[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD
 static const RadParamSpec kRadSp_sparse6[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_I("n_expert"), RAD_SP_I("top_k"), RAD_SP_I("group"), RAD_SP_S("a_order"), RAD_SP_S("dtype"), RAD_SP_IO("parts"), RAD_SP_IO("a_group"), RAD_SP_I("skip_mod6") };
 static const RadOperandSpec kRadSo_sparse6[] = { RAD_SO_IN("a"), RAD_SO_INO("a_scale"), RAD_SO_WTAB("w"), RAD_SO_WTAB("w_scale"), RAD_SO_IN("sorted_tok"), RAD_SO_IN("expert_offset"), RAD_SO_OUT("y"), RAD_SO_INO("split") };
 
+static const RadParamSpec kRadSp_ag_pack[] = {
+    RAD_SP_I("world_size"), RAD_SP_I("numel"), RAD_SP_S("dtype"), RAD_SP_I("n_seg"), RAD_SP_IO("overlap"),
+    RAD_SP_IO("n0"), RAD_SP_IO("n1"), RAD_SP_IO("n2"), RAD_SP_IO("n3"), RAD_SP_IO("n4"), RAD_SP_IO("n5"),
+    RAD_SP_SO("d0"), RAD_SP_SO("d1"), RAD_SP_SO("d2"), RAD_SP_SO("d3"), RAD_SP_SO("d4"), RAD_SP_SO("d5")
+};
+static const RadOperandSpec kRadSo_ag_pack[] = {
+    RAD_SO_IN("x0"), RAD_SO_OUT("y0"), RAD_SO_INO("x1"), RAD_SO_OUTO("y1"),
+    RAD_SO_INO("x2"), RAD_SO_OUTO("y2"), RAD_SO_INO("x3"), RAD_SO_OUTO("y3"),
+    RAD_SO_INO("x4"), RAD_SO_OUTO("y4"), RAD_SO_INO("x5"), RAD_SO_OUTO("y5")
+};
+static const RadParamSpec kRadSp_ar_rs[] = {
+    RAD_SP_I("world_size"), RAD_SP_I("numel"), RAD_SP_S("dtype"), RAD_SP_I("exact"), RAD_SP_IO("overlap")
+};
+static const RadOperandSpec kRadSo_ar_rs[] = { RAD_SO_IN("x"), RAD_SO_OUT("y") };
+
 static const RadOpSchema kRadOpSchemas[] = {
     { "act_mul", RAD_SCH_ARR(kRadSp_0), RAD_SCH_ARR(kRadSo_0), "y = act(a) * b, `act` \\\"silu\\\", \\\"gelu\\\" (exact erf), \\\"gelu_tanh\\\", \\\"sigmoid\\\", \\\"quick_gelu\\\" or \\\"relu\\\" (relu(x)^2 with one tensor in both operands). The activation is rounded to y's dtype before the product, which is the unfused pair. `a` and `b` may be column slices of one fused row." },
     { "add", RAD_SCH_ARR(kRadSp_1), RAD_SCH_ARR(kRadSo_0), "y = a + b. An operand carrying exactly n elements against a taller output broadcasts along rows; nothing else broadcasts. With `div`, y = rd(rd(a + b) / div), rd y's dtype: the last sum of a mean taken pairwise." },
     { "add_rmsnorm", RAD_SCH_ARR(kRadSp_2), RAD_SCH_ARR(kRadSo_1), "x = x + a, then y = rmsnorm(x) * (w + wadd) * mult over the x written: a residual add and the next norm in one pass, byte-identical to add then rmsnorm. The norm is taken over the bf16 sum it stores; rmsnorm_add normalises the unrounded one." },
     { "add_scaled", RAD_SCH_ARR(kRadSp_264), RAD_SCH_ARR(kRadSo_0), "y = rd(a + alpha b), the product and sum in f32: a residual added at a scale (ESRGAN's 0.2)." },
     { "all_gather", RAD_SCH_ARR(kRadSp_3), RAD_SCH_ARR(kRadSo_2), "y is [world_size * numel] with rank r's contribution at offset r * numel. `row` -- one row of a rank's contribution, in elements -- switches to the ROW-INTERLEAVED placement instead: x is [rows][row] and y is [rows][world_size][row], so one row of y carries every rank's words for that row. The vocab-parallel candidate merge reads exactly that." },
+    { "all_gather_pack", RAD_SCH_ARR(kRadSp_ag_pack), RAD_SCH_ARR(kRadSo_ag_pack), "packed multi-segment all-gather of 1..6 16B-aligned buffers in one barrier; interleaved (x_k, y_k) pairs." },
     { "all_reduce", RAD_SCH_ARR(kRadSp_4), RAD_SCH_ARR(kRadSo_3), "Sum across ranks, f32, IN ASCENDING RANK ORDER so every rank gets the same bits. world_size 1 is a no-op. On the host backend the ranks are threads in one address space, so this is a rendezvous rather than a transfer. exact=0 is served exactly, so `min_bytes` -- the byte floor under which a lossy row must serve the message exactly anyway -- is accepted and ignored, as is `hops`, and so is `overlap` (the caller issues it beside compute). `y` absent is the in-place form; present, the sum lands in y and x is left alone." },
     { "ar_gather_hc_write", RAD_SCH_ARR(kRadSp_5), RAD_SCH_ARR(kRadSo_4), "moe_gather, then ar_hc_write, in one kernel: the routed experts' rows summed back to token order (with the shared arm folded when present) ARE the all-reduce's message, and the gated residual's write follows the reduction. Both wires at two ranks, the exact one at four." },
     { "ar_hc_write", RAD_SCH_ARR(kRadSp_6), RAD_SCH_ARR(kRadSo_5), "the all-reduce and the gated residual's write that follows it, in one kernel. Both wires at two ranks, the exact one at four." },
     { "ar_ln_had_quant_i8", RAD_SCH_ARR(kRadSp_7), RAD_SCH_ARR(kRadSo_6), "the two-rank all-reduce and the residual add, RMS norm, rotation and quantisation that always follow it, in one kernel." },
     { "ar_mhc_post", RAD_SCH_ARR(kRadSp_6), RAD_SCH_ARR(kRadSo_7), "the four-rank all-reduce of x (wire 0 exact or wire 6 tiered-int8) and mhc_post after it, in one kernel." },
     { "ar_mhc_post_collapse_rmsnorm", RAD_SCH_ARR(kRadSp_8), RAD_SCH_ARR(kRadSo_8), "the four-rank all-reduce of x (wire 0 exact or wire 6 tiered-int8) and mhc_post_collapse_rmsnorm after it, in one kernel." },
+    { "ar_reduce_scatter", RAD_SCH_ARR(kRadSp_ar_rs), RAD_SCH_ARR(kRadSo_ar_rs), "exact reduce-scatter across ranks: y holds rank r's [r*numel/W, (r+1)*numel/W) slice of the FP32 sum in ascending rank order." },
     { "ar_rmsnorm", RAD_SCH_ARR(kRadSp_9), RAD_SCH_ARR(kRadSo_9), "ar_rmsnorm_quant_fp8 without the quantiser: the two-rank all-reduce of x and the residual add and RMS norm after it, into a bf16 y, in one kernel. Exact wire only." },
     { "ar_rmsnorm_had_quant_i8g", RAD_SCH_ARR(kRadSp_7), RAD_SCH_ARR(kRadSo_10), "the two-rank all-reduce of x and rmsnorm_had_quant_i8g after it, in one kernel; either wire, as ar_rmsnorm_quant_fp8." },
     { "ar_rmsnorm_ihc_junction", RAD_SCH_ARR(kRadSp_ar_ihc_junc), RAD_SCH_ARR(kRadSo_325), "the exact all-reduce of `a` (after optional add `b`) and rmsnorm_ihc_junction over the reduced sum, in one kernel; byte-identical to [add_bf16,] exact all_reduce and rmsnorm_ihc_junction." },

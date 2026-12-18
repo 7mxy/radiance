@@ -1007,8 +1007,9 @@ extern "C" int r2d_shape_all_gather_pack(const RadParam* p, int n_p, int operand
     if (nseg < 1 || nseg > 6 || operand < 0 || operand >= 2 * (int)nseg) return RAD_E_INVAL;
     const int64_t ns[6]  = { n0, n1, n2, n3, n4, n5 };
     const uint32_t ds[6] = { d0, d1, d2, d3, d4, d5 };
-    const int k = operand < nseg ? operand : operand - (int)nseg;
-    *out = opd(ds[k], operand < nseg ? ns[k] : world * ns[k]);
+    const int k = operand / 2;
+    const bool is_out = (operand & 1) != 0;
+    *out = opd(ds[k], is_out ? world * ns[k] : ns[k]);
     return RAD_OK;
 }
 

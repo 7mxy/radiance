@@ -991,8 +991,8 @@ extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
     long inp_ptrs[6]{}, out_ptrs[6]{}, nbytes_arr[6]{};
     long tot_bytes = 0;
     for (int k = 0; k < nseg; ++k) {
-        const RadTensor* xi = r2d_opt(a, k);
-        const RadTensor* yi = r2d_opt(a, nseg + k);
+        const RadTensor* xi = r2d_opt(a, 2 * k);
+        const RadTensor* yi = r2d_opt(a, 2 * k + 1);
         if (!xi || !yi) return R2D_NO(RAD_E_INVAL);
         if (!r2d_contig(xi) || !r2d_contig(yi)) return R2D_NO(RAD_E_STRIDE);
         const long nb_in  = (long)rad_dtype_bytes(xi->dtype, r2d_numel(xi));

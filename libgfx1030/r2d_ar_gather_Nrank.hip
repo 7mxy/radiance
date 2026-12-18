@@ -545,10 +545,12 @@ __global__ __launch_bounds__(512) void r2d_ar_gather4_pack_place_kernel(
     const int hi = end < s1 ? end : s1;
     int4* out = pk.out[s];
     const int4* in_self = pk.in[s];
+    const bool self_in_place = (out + (size_t)rank * len == in_self);
     for (int k = lo + tid; k < hi; k += 512) {
       const int rel = k - s0;
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
+        if (r == rank && self_in_place) continue;
         out[(size_t)r * len + rel] = (r == rank) ? in_self[rel] : pbase[r][k];
       }
     }

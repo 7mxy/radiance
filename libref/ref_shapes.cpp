@@ -2651,6 +2651,31 @@ SHAPE_FN(all_gather) {
     return Opd().t(D, { numel }).t(D, { numel * W }).finish("all_gather", operand, out);
 }
 
+SHAPE_FN(ar_reduce_scatter) {
+    const int64_t numel = G("numel"), W = GD("world_size", 1);
+    if (numel <= 0 || W <= 0 || (numel % W) != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { numel }).t(D, { numel / W }).finish("ar_reduce_scatter", operand, out);
+}
+
+SHAPE_FN(all_gather_pack) {
+    const int64_t nseg = GD("n_seg", 1), W = GD("world_size", 1), numel = G("numel");
+    if (nseg < 1 || nseg > 6 || W <= 0 || numel <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    for (int i = 0; i < 6; ++i) {
+        if (i >= nseg) { o.skip(2); continue; }
+        char nk[8] = { 'n', (char)('0' + i), 0 };
+        char dk[8] = { 'd', (char)('0' + i), 0 };
+        const int64_t ni = GD(nk, numel);
+        const char* ds = rad_param_gets(p, n_p, dk, nullptr);
+        uint32_t dt = ds ? rad_dtype_parse(ds) : D;
+        if (dt == 0) dt = D;
+        o.t(dt, { ni }).t(dt, { ni * W });
+    }
+    return o.finish("all_gather_pack", operand, out);
+}
+
 /* ================================================================== vocabulary edges */
 
 SHAPE_FN(embed_lookup) {

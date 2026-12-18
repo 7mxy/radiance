@@ -36767,8 +36767,11 @@ static void test_ar_gather_pack_4rank(const Plugin& pl, const std::vector<int>& 
             fill_and_alloc(n3 * 2, 4, di3, do3);
             fill_and_alloc(n4 * 2, 5, di4, do4);
             RadTensor ts[10] = {
-                T(di0, RAD_I8,   { n0 }), T(di1, RAD_F32,  { n1 }), T(di2, RAD_I32,  { n2 }), T(di3, RAD_BF16, { n3 }), T(di4, RAD_BF16, { n4 }),
-                T(do0, RAD_I8,   { W * n0 }), T(do1, RAD_F32,  { W * n1 }), T(do2, RAD_I32,  { W * n2 }), T(do3, RAD_BF16, { W * n3 }), T(do4, RAD_BF16, { W * n4 }),
+                T(di0, RAD_I8,   { n0 }), T(do0, RAD_I8,   { W * n0 }),
+                T(di1, RAD_F32,  { n1 }), T(do1, RAD_F32,  { W * n1 }),
+                T(di2, RAD_I32,  { n2 }), T(do2, RAD_I32,  { W * n2 }),
+                T(di3, RAD_BF16, { n3 }), T(do3, RAD_BF16, { W * n3 }),
+                T(di4, RAD_BF16, { n4 }), T(do4, RAD_BF16, { W * n4 }),
             };
             RadArgs a{};
             a.p = params; a.n_p = (int)(sizeof(params) / sizeof(params[0]));
@@ -36803,6 +36806,57 @@ static void test_ar_gather_pack_4rank(const Plugin& pl, const std::vector<int>& 
     chk(o0, n0 * 1, 1); chk(o1, n1 * 4, 2); chk(o2, n2 * 4, 3); chk(o3, n3 * 2, 4); chk(o4, n4 * 2, 5);
     ok(fmt("%s: 5-segment mixed dtype gather across 4 ranks", name).c_str(),
        bad == 0, std::to_string(bad) + " mismatches");
+
+    /* Also verify 1-segment self-aliased gather (input points into output + rank * n). */
+    std::vector<std::vector<uint8_t>> oself((size_t)W);
+    std::fill(rcs.begin(), rcs.end(), 0);
+    std::vector<std::thread> th2;
+    const int64_t ns = 256 * 256;
+    for (int r = 0; r < W; ++r) {
+        th2.emplace_back([&, r]() {
+            (void)hipSetDevice(devs[(size_t)r]);
+            const RadParam params[] = {
+                PI("world_size", W), PS("dtype", "bf16"), PI("numel", ns),
+                PI("n_seg", 1), PI("overlap", overlap),
+                PI("n0", ns), PS("d0", "bf16"),
+            };
+            void* inst = nullptr;
+            int rc = row->init ? row->init(params, (int)(sizeof(params) / sizeof(params[0])), r, W, &inst) : RAD_OK;
+            bar.wait();
+            if (rc != RAD_OK) { rcs[(size_t)r] = rc; return; }
+            void* do_ = nullptr;
+            (void)hipMalloc(&do_, (size_t)ns * 2 * W);
+            std::vector<uint8_t> h((size_t)ns * 2);
+            for (int64_t i = 0; i < ns * 2; ++i) h[(size_t)i] = (uint8_t)((i * 11 + r * 37) & 0xFF);
+            void* di = static_cast<char*>(do_) + (size_t)r * (size_t)ns * 2;
+            st_memcpy(di, h.data(), (size_t)ns * 2, hipMemcpyHostToDevice);
+            RadTensor ts[2] = { T(di, RAD_BF16, { ns }), T(do_, RAD_BF16, { W * ns }) };
+            RadArgs a{};
+            a.p = params; a.n_p = (int)(sizeof(params) / sizeof(params[0]));
+            a.t = ts; a.n_t = 2; a.instance = inst; a.rank = r; a.world_size = W;
+            hipStream_t s = nullptr; (void)hipStreamCreate(&s);
+            rc = row->launch(&a, (RadStream)s);
+            (void)hipStreamSynchronize(s);
+            (void)hipStreamDestroy(s);
+            oself[(size_t)r].resize((size_t)ns * 2 * W);
+            st_memcpy(oself[(size_t)r].data(), do_, (size_t)ns * 2 * W, hipMemcpyDeviceToHost);
+            (void)hipFree(do_);
+            bar.wait();
+            if (row->fini) row->fini(inst);
+            rcs[(size_t)r] = rc;
+        });
+    }
+    for (auto& t : th2) t.join();
+    int bad_self = 0;
+    for (int r = 0; r < W; ++r) {
+        if (rcs[(size_t)r] != RAD_OK || (int64_t)oself[(size_t)r].size() < W * ns * 2) { ++bad_self; continue; }
+        for (int sr = 0; sr < W; ++sr)
+            for (int64_t i = 0; i < ns * 2; ++i)
+                if (oself[(size_t)r][(size_t)sr * (size_t)ns * 2 + (size_t)i] != (uint8_t)((i * 11 + sr * 37) & 0xFF))
+                    ++bad_self;
+    }
+    ok(fmt("%s: 1-segment self-aliased gather across 4 ranks", name).c_str(),
+       bad_self == 0, std::to_string(bad_self) + " mismatches");
 }
 
 static void ar_lane_forms(const Plugin& pl, const std::vector<int>& devs, const char* name) {

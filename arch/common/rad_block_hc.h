@@ -185,9 +185,12 @@ struct HyperConn {
     }
     void wread(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
     void wread(RadCtx* c_, int64_t T) const { wread(c_, T, 0, T); }
+    void wread_sp(RadCtx* c_, int64_t r_h, int64_t rows,
+                  rad_buf x_sp, rad_buf q8_sp, rad_buf s8_sp, int64_t sp0) const;
 
     void read (RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
     void write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
+    void write_sp(RadCtx* c_, int64_t r_h, int64_t rows, rad_buf x_sp, int64_t sp0) const;
     /* The read over rows [0, T), in pieces of Config::read_rows where it is set; one read
      * otherwise. The read's down product splits K by how many row tiles it is handed
      * (hc_down_kchunk in libr4d), so one read over twice the rows sums in a different order than
@@ -471,6 +474,24 @@ inline void HyperConn::wread(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) co
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, r0, rows,
                                                 scale_groups(g.n_embd)) : RAD_NONE,
                 brow_slice(inj_prev, r0, rows, c.hc));
+}
+
+inline void HyperConn::wread_sp(RadCtx* c_, int64_t r_h, int64_t rows,
+                                rad_buf x_sp, rad_buf q8_sp, rad_buf s8_sp,
+                                int64_t sp0) const {
+    const int64_t HN = hn();
+    RAD_ISSUE_N(c_, op_wread, rows,
+                brow_slice(w.h, r_h, rows, HN), RAD_W(w_norm), RAD_W(w_down), RAD_W(w_up),
+                RAD_W(w_inj),
+                brow_slice(x_sp, sp0, rows, g.n_embd),
+                brow_slice(w.inj, r_h, rows, c.hc),
+                (c.quant && !xrot) ? brow_slice(q8_sp, sp0, rows, g.n_embd) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(s8_sp, sp0, rows, scale_groups(g.n_embd))
+                                   : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(q8_sp, sp0, rows, g.n_embd) : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(s8_sp, sp0, rows, scale_groups(g.n_embd))
+                                   : RAD_NONE,
+                brow_slice(inj_prev, r_h, rows, c.hc));
 }
 
 inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const {
@@ -1142,6 +1163,15 @@ inline void HyperConn::write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) co
                 brow_slice(w.x.x, r0, rows, g.n_embd),
                 brow_slice(w.inj, r0, rows, c.hc),
                 brow_slice(w.h, r0, rows, hn()));
+}
+
+inline void HyperConn::write_sp(RadCtx* c_, int64_t r_h, int64_t rows,
+                                rad_buf x_sp, int64_t sp0) const {
+    if (!op_write) return;
+    RAD_ISSUE_N(c_, op_write, rows,
+                brow_slice(x_sp, sp0, rows, g.n_embd),
+                brow_slice(w.inj, r_h, rows, c.hc),
+                brow_slice(w.h, r_h, rows, hn()));
 }
 
 }  /* namespace arch */

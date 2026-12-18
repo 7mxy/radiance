@@ -764,8 +764,11 @@ struct MoeQ {
                    bool ext_scatter = false) const;
     /* One pass of at most `c.rows` tokens. `own_ar` false: the caller issues the pass's
      * all-reduce itself (issue_ar), as GdnQ::step describes. */
+    void route_sp(RadCtx* c_, rad_buf x_sp, int64_t sp0, int64_t sr,
+                  rad_buf ids_sp, rad_buf ew_sp, rad_buf sg_sp) const;
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
-              const Beside* beside = nullptr, bool ext_scatter = false) const;
+              const Beside* beside = nullptr, bool ext_scatter = false,
+              bool sp_routed = false) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t /*rows*/) const {
@@ -2622,6 +2625,19 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
         sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);
 }
 
+inline void MoeQ::route_sp(RadCtx* c_, rad_buf x_sp, int64_t sp0, int64_t sr,
+                           rad_buf ids_sp, rad_buf ew_sp, rad_buf sg_sp) const {
+    if (xp_next && xp_next->xp.n_parts > 0)
+        (void)rad_expert_prefetch(c_, &xp_next->xp, x_sp, sp0, sr, g.n_embd);
+    RAD_ISSUE_N(c_, op_router, sr, brow_slice(x_sp, sp0, sr, g.n_embd), RAD_W(w_router),
+                brow_slice(w.logits, 0, sr, c.n_expert_all));
+    RAD_ISSUE_N(c_, op_topk_part, sr, brow_slice(w.logits, 0, sr, c.n_expert_all),
+                brow_slice(ids_sp, sp0, sr, c.top_k), brow_slice(ew_sp, sp0, sr, c.top_k));
+    if (op_sgate)
+        RAD_ISSUE_N(c_, op_sgate, sr, brow_slice(x_sp, sp0, sr, g.n_embd), RAD_W(w_sgate),
+                    brow_slice(sg_sp, sp0, sr, 1));
+}
+
 /* One pass of at most `c.rows` tokens. Every op is per row (norm and quantiser within a row,
  * router and top-k per row, per-sorted-row GEMM accumulation, the gather per token), so a pass
  * computes exactly its rows.
@@ -2629,7 +2645,7 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
 inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
-                          const Beside* beside, bool ext_scatter) const {
+                       const Beside* beside, bool ext_scatter, bool sp_routed) const {
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
      * everything after the scatter is this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
@@ -2648,7 +2664,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* The routed arm. */
     /* Predict the next routed layer's experts from this router's input, on the compute stream
      * (rad_expert_prefetch). A failure only loses the prediction. */
-    if (xp_next && xp_next->xp.n_parts > 0)
+    if (!sp_routed && xp_next && xp_next->xp.n_parts > 0)
         (void)rad_expert_prefetch(c_, &xp_next->xp, w.h.x, r0, rows, g.n_embd);
     /* Bind the block's own ecnt buffer, never the core's raw routing row: a raw-pointer operand
      * does not survive the step tape's replay (the decode path re-issues ops from the tape), so
@@ -2670,7 +2686,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                          (rows % (4 * g.world)) == 0 &&
                          (((rows / g.world) * k * 2) % 16) == 0 &&
                          (((rows / g.world) * k * 4) % 16) == 0;
-    if (sfused) {
+    if (sp_routed) {
+        /* SP route_sp() already populated w.ids, w.ew, w.sgate across all ranks. */
+    } else if (sfused) {
         glm_router.project(c_, r0, rows, r0);
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
                     RAD_W(glm_router.correction), brow_slice(w.ids, r0, rows, k),
@@ -2711,7 +2729,15 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
-    if (rfused || sfused) {
+    if (sp_routed) {
+        if (scatter_inv)
+            RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
+                        brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
+                        brows(w.inv, rows * k));
+        else
+            RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
+                        brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
+    } else if (rfused || sfused) {
         /* the fused router wrote all five */
     } else if (c.ext_router && ext_scatter) {
         /* the caller already wrote ids, ew, sorted, eoff and ecnt */
@@ -2764,7 +2790,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;
     if (sh_first)
         shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+                  sp_routed || (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
@@ -2842,7 +2868,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     brows(w.eoff, ne + 1));
     if (shared && !sh_first)
         shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+                  sp_routed || (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     if (!use_gu_gated) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
