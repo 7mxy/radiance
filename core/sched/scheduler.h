@@ -13,6 +13,7 @@
  */
 #pragma once
 #include "batch.h"
+#include "mm/processor.h"
 #include "draft.h"
 #include "lookup.h"
 #include "metrics.h"
@@ -24,6 +25,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -242,8 +244,9 @@ public:
 
     /* The batch the last build produced for one rank; see BatchBuilder::batch_for. */
     const RadBatch* batch_for(int rank) const { return builder_.batch_for(rank); }
-    /* See BatchBuilder::step_seqs. */
+    /* See BatchBuilder::step_seqs / step_seq_ctx. */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const { return builder_.step_seqs(b); }
+    const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const { return builder_.step_seq_ctx(b); }
     /* The advance's view of that build on one rank; see BatchBuilder::advance_args. Also carries
      * the serial head's shape, which only the draft passes' modes read. */
     AdvanceArgs advance_args(int rank) const {
@@ -443,6 +446,8 @@ public:
      * cache. Takes the step lock because the step path inserts into the map (live sequences hold
      * their own block references). See IScheduler::reset_prefix_cache. */
     int64_t  reset_prefix_cache();
+    /* Expire cached image embeddings past --prefix-cache-ttl. Caller holds the step lock. */
+    void     expire_vision_locked();
     /* Drop only VRAM-resident prefix-cache entries (used by Engine::park before discarding
      * elastic VRAM), keeping host-tiered entries and their reachable checkpoints intact. */
     int64_t  drop_vram_prefix_cache();
@@ -934,6 +939,29 @@ private:
     /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
      * each at most once (Item::queued). mu_ held. */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;
+    /* Per-model LRU cache of single-grid BF16 image embeddings (--vision-cache-mib), protected
+     * by mu_. Immutable shared row buffers outlive eviction while any prefill still reads them. */
+    struct VisionEntry {
+        int64_t  used_us = 0;
+        uint64_t key_hi = 0, key_lo = 0;
+        int64_t  n_rows = 0;
+        int32_t  grid_h = 0, grid_w = 0;
+        int32_t  rows_h = 0, rows_w = 0;
+        int32_t  seg_rows = 0;
+        int32_t  seg_prefix = 0;
+        bool     patch_raster = false;
+        bool     prefix_at_origin = false;
+        std::vector<uint8_t> types;
+        std::shared_ptr<const std::vector<uint16_t>> rows;
+
+        size_t bytes() const {
+            return sizeof(VisionEntry) + types.size() +
+                   (rows ? rows->size() * sizeof(uint16_t) : 0);
+        }
+    };
+    std::list<VisionEntry> vision_rows_;
+    size_t vision_bytes_ = 0;
+    void reuse_vision(mm::Item& it);
     /* Are the items this request's prefill will read encoded -- every one at or past
      * SchedReq::media_from? The ones that are not are queued for the encoder. */
     bool media_ready(SchedReq& s);
@@ -1030,6 +1058,7 @@ private:
     StepPlan           block_plan_;
     int32_t            block_len_ = 0;
     int32_t            block_depth_ = 0;   /* tokens proposed; the head takes the last this many */
+    int32_t            block_win_ = 0;     /* the drafter's sliding window, 0 when unbounded */
     /* `block` - 1 copies of the drafter's mask token, which a query entry's `draft` points at:
      * token_at() walks prompt ++ output ++ draft, so the mask positions come from the accessor
      * every other pass uses. */

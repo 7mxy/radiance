@@ -239,14 +239,17 @@ int Engine::step_state_init() {
                      "for the rows whose expected accepted drafts pay their verify rows, the tile "
                      "they open and the round (%d round(s) always run; late choice of the verify's "
                      "rows %s); tables %s (at 8 sequences: %.3f tok/ms, a row %.3f ms, a round "
-                     "%.3f ms, past %d/%d/%d/%d rows +%.2f/%.2f/%.2f/%.2f ms)",
+                     "%.3f ms, past %d/%d/%d/%d/%d/%d/%d/%d rows +%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f ms)",
                      depth_cfg_.load_from, depth_cfg_.load_min, depth_cfg_.late ? "on" : "off",
                      depth_online_on_ ? "calibrated online from these" : "static",
                      depth_cfg_.load_lam[8], depth_cfg_.load_row_ms[8], depth_cfg_.load_round_ms[8],
                      depth_cfg_.load_jump_at[0], depth_cfg_.load_jump_at[1], depth_cfg_.load_jump_at[2],
-                     depth_cfg_.load_jump_at[3], depth_cfg_.load_jump_ms[8][0],
-                     depth_cfg_.load_jump_ms[8][1], depth_cfg_.load_jump_ms[8][2],
-                     depth_cfg_.load_jump_ms[8][3]);
+                     depth_cfg_.load_jump_at[3], depth_cfg_.load_jump_at[4], depth_cfg_.load_jump_at[5],
+                     depth_cfg_.load_jump_at[6], depth_cfg_.load_jump_at[7],
+                     depth_cfg_.load_jump_ms[8][0], depth_cfg_.load_jump_ms[8][1],
+                     depth_cfg_.load_jump_ms[8][2], depth_cfg_.load_jump_ms[8][3],
+                     depth_cfg_.load_jump_ms[8][4], depth_cfg_.load_jump_ms[8][5],
+                     depth_cfg_.load_jump_ms[8][6], depth_cfg_.load_jump_ms[8][7]);
     }
 
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
@@ -625,11 +628,13 @@ void Engine::depth_load_log(const char* when) const {
     std::string t;
     for (int n = 1; n <= DraftDepthCfg::kLoadSeqs; ++n) {
         if (o.reg[n].n < 64 && o.lam[n].n < 32) continue;
-        t += fmt("%s%d seq: %.3f tok/ms, row %.3f ms, round %.3f ms, tiles +%.2f/%.2f/%.2f/%.2f ms "
+        t += fmt("%s%d seq: %.3f tok/ms, row %.3f ms, round %.3f ms, tiles +%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f ms "
                  "(%lld steps)", t.empty() ? "" : "; ", n, depth_cfg_.load_lam[n],
                  depth_cfg_.load_row_ms[n], depth_cfg_.load_round_ms[n], depth_cfg_.load_jump_ms[n][0],
                  depth_cfg_.load_jump_ms[n][1], depth_cfg_.load_jump_ms[n][2],
-                 depth_cfg_.load_jump_ms[n][3], (long long)o.reg[n].n);
+                 depth_cfg_.load_jump_ms[n][3], depth_cfg_.load_jump_ms[n][4],
+                 depth_cfg_.load_jump_ms[n][5], depth_cfg_.load_jump_ms[n][6],
+                 depth_cfg_.load_jump_ms[n][7], (long long)o.reg[n].n);
     }
     std::string c;
     for (int j = 2; j <= depth_cfg_.max && j <= DraftDepthCfg::kCalRounds; ++j) {
@@ -726,7 +731,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
         for (int i = 0; i < n; ++i) {
-            const bool lawless = couple_draw_stage_[(size_t)i].mode != 1;
+            const bool lawless = (couple_draw_stage_[(size_t)i].mode & 0xFFu) != 1u;
             draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], lawless);
             if (!lawless) any_law = true;
             depth_of_[(size_t)i] = 0;
@@ -907,7 +912,7 @@ int Engine::finish_serial_drafter(const StepOut& so) {
                 e.suffix || e.card < 0 || (size_t)e.card >= couple_by_card_.size())
                 continue;
             const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
-            if (d.seq != e.seq || d.mode != 1) continue;
+            if (d.seq != e.seq || (d.mode & 0xFFu) != 1u) continue;
             /* --draft-depth-load: the chain this verify settled, with the confidences its
              * decisions read, for the online calibration. */
             if (depth_online_on_ && (size_t)e.card < depth_pend_.size()) {
@@ -1054,7 +1059,8 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
     std::string why;
     const int stg = mtp_couple_plan_stage(sched_.plan(),
                                           (int)(cfg_.max_seqs > 0 ? cfg_.max_seqs : 1),
-                                          rows, n, &couple_by_card_, couple_draw_stage_, &why);
+                                          rows, n, &couple_by_card_, couple_draw_stage_, &why,
+                                          drafter_.kind == RAD_DRAFT_BLOCK);
     if (stg < 0) {
         RAD_ERR("MTP coupled: %s", why.c_str());
         return stg;
@@ -1230,6 +1236,22 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     /* --draft-depth adaptive on a block drafter (DFlash2): truncate each row's verified draft
      * count from the running draft-head confidence product before issue_ahead launches verify. */
     if (depth_cfg_.on && mtp_couple_ && !tree_) {
+        const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
+        const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+        bool any_coupled = false;
+        for (int i = 0; i < n; ++i) {
+            if ((couple_draw_stage_[(size_t)i].mode & 0xFFu) == 1u) {
+                any_coupled = true;
+                break;
+            }
+        }
+        /* Greedy / uncoupled batches need no device confidence readback: skip the host GPU sync
+         * so issue_ahead overlaps trunk verify dispatch with the running DFlash2 context+query. */
+        if (!any_coupled) {
+            const int k_greedy = df2_lawless_ > 0 ? std::min(std::max(df2_lawless_, mn), mx) : mx;
+            for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = k_greedy;
+            return RAD_OK;
+        }
         RAD_TRY(rad_event_record(depth_ev_[0], r0.ctx.stream()));
         const auto t_spin = std::chrono::steady_clock::now();
         while (!stopping_.load(std::memory_order_relaxed)) {
@@ -1243,8 +1265,6 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
 #endif
         }
         RAD_TRY(rad_event_sync(depth_ev_[0]));
-        const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
-        const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
         if (df2_lawless_ > 0) {
             for (int i = 0; i < n; ++i)
                 depth_of_[(size_t)i] = draft_depth_block_cut(couple_readback_ + i, couple_rows_, mn,

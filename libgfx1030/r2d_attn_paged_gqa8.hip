@@ -1269,8 +1269,8 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
 
     uint32_t qf[4][QW];
     int klimit[4];
-    uint8_t tmask[4];
-    bool trow[4];
+    uint32_t tmask_pack = 0u;
+    uint32_t trow_pack = 0u;
 #pragma unroll 1
     for (int r = 0; r < 4; ++r) {
         const int qr = r_half * 4 + r;
@@ -1304,18 +1304,17 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
         }
         const int pos = ctx - qlen + qrow;
         klimit[r] = cz ? pos : (ctx - 1);
-        trow[r] = false;
-        tmask[r] = 0;
         if (a.spec_parent && qrow < 8) {
             int pj = s_tpar[qrow];
             if (pj != -2) {
-                trow[r] = true;
-                tmask[r] = (uint8_t)(1u << qrow);
+                trow_pack |= (1u << r);
+                uint32_t tm = (1u << qrow);
                 for (int at = qrow; pj >= 0 && pj < at; ) {
-                    tmask[r] |= (uint8_t)(1u << pj);
+                    tm |= (1u << pj);
                     at = pj;
                     pj = s_tpar[pj];
                 }
+                tmask_pack |= ((tm & 0xffu) << (r * 8));
             }
         }
     }
@@ -1540,8 +1539,10 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
                             sc += r2d_xor_lane<1>(sc);
                         }
 
+                        const uint32_t tr = (trow_pack >> r) & 1u;
+                        const uint32_t tm = (tmask_pack >> (r * 8)) & 0xffu;
                         const bool valid = (key <= klimit[r]) &&
-                                           (!trow[r] || key < tbase || ((tmask[r] >> (key - tbase)) & 1u));
+                                           (!tr || key < tbase || ((tm >> (key - tbase)) & 1u));
                         sc = valid ? sc : -INFINITY;
 
                         float rmax = sc;
@@ -1718,14 +1719,26 @@ static int g8_decode_i8_fdot2_launch(const R2dArgs* a, RadStream stream,
                 hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, false, R2dUnchained, G8_GQA, KVB>),
                                    grid, blk, 0, s, *a, 1, gq0);
         } else if (gq->rot) {
-            hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<3, false, R2dUnchained, G8_GQA, KVB>),
-                               grid, blk, 0, s, *a, 1, gq0);
+            if (a->chain)
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<3, false, r4dchain, G8_GQA, KVB>),
+                                   grid, blk, 0, s, *a, 1, gq0);
+            else
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<3, false, R2dUnchained, G8_GQA, KVB>),
+                                   grid, blk, 0, s, *a, 1, gq0);
         } else if (gq->i8) {
-            hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<2, false, R2dUnchained, G8_GQA, KVB>),
-                               grid, blk, 0, s, *a, 1, gq0);
+            if (a->chain)
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<2, false, r4dchain, G8_GQA, KVB>),
+                                   grid, blk, 0, s, *a, 1, gq0);
+            else
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<2, false, R2dUnchained, G8_GQA, KVB>),
+                                   grid, blk, 0, s, *a, 1, gq0);
         } else {
-            hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<1, false, R2dUnchained, G8_GQA, KVB>),
-                               grid, blk, 0, s, *a, 1, gq0);
+            if (a->chain)
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<1, false, r4dchain, G8_GQA, KVB>),
+                                   grid, blk, 0, s, *a, 1, gq0);
+            else
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<1, false, R2dUnchained, G8_GQA, KVB>),
+                                   grid, blk, 0, s, *a, 1, gq0);
         }
         CHK8();
         return 0;

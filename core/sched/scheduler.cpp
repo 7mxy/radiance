@@ -175,6 +175,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     if (!kv || !pc) return RAD_E_INVAL;
     prog_ = &prog;
     cfg_ = cfg;
+    vision_rows_.clear();
+    vision_bytes_ = 0;
     kv_ = kv;
     pc_ = pc;
     /* THE STEP RECORD EXISTS ONLY FOR --diagnose. Sized here, once, and never on the serving
@@ -468,6 +470,10 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                          "proposed whole, and each sequence verifies the first min(D, its stop) "
                          "of it", dd.depth);
         }
+        if (dp.adapt)
+            RAD_WARN("--draft-window adaptive: adaptive drafting is nondeterministic (varying "
+                     "verify width across steps changes floating-point rounding even at "
+                     "temperature 0); use --draft-window fixed for deterministic output");
     }
     /* Depth 0, its probes and the hybrid (draft.h; hybrid_ in scheduler.h): --draft-depth0,
      * --draft-probe, --draft-probe-backoff, --draft-hybrid and --draft-hybrid-match, each off
@@ -671,7 +677,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * decision request far under it and refuses only the pathological. A step whose union still
      * outgrows the pinned pool survives: Engine::stage_scored_rows cancels the scored requests
      * rather than the engine. */
-    static const size_t kMaxScoredCandidates = 4096;
+    /* 65536: Decider-4B's pointer head reads its projections off the logits row, one 256-wide row
+     * an option and one for the decide token (abi/rad_decider.h, RAD_DECIDER_MAX_COLS). */
+    static const size_t kMaxScoredCandidates = 1u << 16;
     if (r->token_scores) {
         if (r->embed || r->token_scores->tokens.empty()) return RAD_E_INVAL;
         if (r->token_scores->tokens.size() > kMaxScoredCandidates) {
@@ -882,6 +890,8 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
  * the idle tiers hold a copy of. */
 int64_t Scheduler::reset_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
+    vision_rows_.clear();
+    vision_bytes_ = 0;
     if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
     const int64_t dropped = pc_->reset();
     RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
@@ -890,6 +900,9 @@ int64_t Scheduler::reset_prefix_cache() {
 
 int64_t Scheduler::drop_vram_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
+    /* Parking returns the optional image cache's host budget too. */
+    vision_rows_.clear();
+    vision_bytes_ = 0;
     if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
     const int64_t dropped = pc_->drop_vram();
     const int64_t kept = pc_->entry_count();
@@ -3609,6 +3622,92 @@ static bool media_below(const mm::Placed& p, int64_t from) {
     return (int64_t)p.tok + (int64_t)it.expand.size() <= from;
 }
 
+void Scheduler::expire_vision_locked() {
+    if (vision_rows_.empty() || cfg_.prefix_cache_ttl <= 0) return;
+    const int64_t cutoff = mono_us() - cfg_.prefix_cache_ttl * 1000000;
+    while (!vision_rows_.empty() && vision_rows_.back().used_us <= cutoff) {
+        vision_bytes_ -= vision_rows_.back().bytes();
+        vision_rows_.pop_back();
+    }
+}
+
+/* Reuse complete single-grid BF16 image embeddings across requests (both untyped VisionTower
+ * grids such as Qwen-VL / Gemma 4 / Pixtral and typed spans such as DeepSeek-V4.1). Share only
+ * the immutable BF16 row buffer, never the mm::Item itself (cancellation and queue state belong
+ * to each request). */
+void Scheduler::reuse_vision(mm::Item& it) {
+    const auto& enc = prog_->encoder;
+    if (it.kind != mm::Kind::Image || it.n_seg != 1 || !it.segments.empty() ||
+        (!it.types.empty() && it.types.size() != it.expand.size()) ||
+        !(it.key_hi || it.key_lo) || enc.n_aux != 0 || enc.n_embd <= 0 ||
+        it.cancelled.load(std::memory_order_acquire))
+        return;
+    const int64_t n_rows = it.n_rows();
+    if (n_rows <= 0) return;
+    const size_t cap = (size_t)cfg_.vision_cache_mib << 20;
+    if (it.types.size() >= cap || sizeof(VisionEntry) >= cap - it.types.size()) return;
+    const size_t overhead = sizeof(VisionEntry) + it.types.size();
+    const size_t max_elems = (cap - overhead) / sizeof(uint16_t);
+    if ((uint64_t)n_rows > max_elems / (uint64_t)enc.n_embd) return;
+    const size_t n = (size_t)n_rows * (size_t)enc.n_embd;
+
+    expire_vision_locked();
+    const int64_t now = mono_us();
+    for (auto pos = vision_rows_.begin(); pos != vision_rows_.end(); ++pos) {
+        if (pos->key_hi != it.key_hi || pos->key_lo != it.key_lo ||
+            pos->n_rows != n_rows || pos->grid_h != it.grid_h || pos->grid_w != it.grid_w ||
+            pos->rows_h != it.rows_h || pos->rows_w != it.rows_w ||
+            pos->seg_rows != it.seg_rows || pos->seg_prefix != it.seg_prefix ||
+            pos->patch_raster != it.patch_raster ||
+            pos->prefix_at_origin != it.prefix_at_origin || pos->types != it.types)
+            continue;
+        if (!it.encoded) {
+            it.shared_rows = pos->rows;
+            it.seg_done = it.n_seg;
+            it.encoded = true;
+            std::vector<uint16_t>().swap(it.pixels);
+            ++m_.vision_cache_hits;
+            RAD_DEBUG("encoder: reused %lld cached image rows", (long long)n_rows);
+        } else if (!it.shared_rows && pos->rows) {
+            it.shared_rows = pos->rows;
+            std::vector<uint16_t>().swap(it.embd);
+        }
+        pos->used_us = now;
+        vision_rows_.splice(vision_rows_.begin(), vision_rows_, pos);
+        return;
+    }
+    if (!it.encoded) {
+        ++m_.vision_cache_misses;
+        return;
+    }
+    if (it.seg_done != it.n_seg || it.embd.size() != n) return;
+    it.shared_rows = std::make_shared<const std::vector<uint16_t>>(std::move(it.embd));
+    VisionEntry entry;
+    entry.used_us = now;
+    entry.key_hi = it.key_hi;
+    entry.key_lo = it.key_lo;
+    entry.n_rows = n_rows;
+    entry.grid_h = it.grid_h;
+    entry.grid_w = it.grid_w;
+    entry.rows_h = it.rows_h;
+    entry.rows_w = it.rows_w;
+    entry.seg_rows = it.seg_rows;
+    entry.seg_prefix = it.seg_prefix;
+    entry.patch_raster = it.patch_raster;
+    entry.prefix_at_origin = it.prefix_at_origin;
+    entry.types = it.types;
+    entry.rows = it.shared_rows;
+    const size_t bytes = entry.bytes();
+    if (bytes > cap) return;
+    while (!vision_rows_.empty() && vision_bytes_ > cap - bytes) {
+        ++m_.vision_cache_evictions;
+        vision_bytes_ -= vision_rows_.back().bytes();
+        vision_rows_.pop_back();
+    }
+    vision_rows_.push_front(std::move(entry));
+    vision_bytes_ += bytes;
+}
+
 bool Scheduler::media_ready(SchedReq& s) {
     std::vector<mm::Placed>& items = s.req->media->items;
     /* A prefix hit over a picture skips its encoder as well as its prefill: the cache keys media
@@ -3618,7 +3717,7 @@ bool Scheduler::media_ready(SchedReq& s) {
      * every picture in its history again. */
     if (s.media_from < 0) {
         if (std::all_of(items.begin(), items.end(),
-                        [](const mm::Placed& p) { return p.item->encoded; }))
+                        [](const mm::Placed& p) { return p.item->encoded && !p.item->queued; }))
             return true;
         s.media_from = media_resume(s);
         if (s.media_from > 0)
@@ -3632,17 +3731,29 @@ bool Scheduler::media_ready(SchedReq& s) {
                                                }),
                       items.size());
     }
+    const bool vision_cache_ok = cfg_.vision_cache_mib > 0 && cfg_.prefix_cache && !s.req->embed &&
+                                 s.req->lora_slot < 0 && !s.req->lora_uid && !s.req->cvec_salt;
     bool ready = true;
     for (mm::Placed& p : items) {
         mm::Item& it = *p.item;
-        if (it.encoded || media_below(p, s.media_from)) continue;
-        ready = false;
+        if (!it.encoded && media_below(p, s.media_from)) continue;
         /* An item another request shares (n > 1, a scoring trunk) was marked cancelled when that
          * request closed, and dropped from the queue; this request still reads it. The walk runs
          * on the thread that runs the encoder, so no pass holds it now. */
-        const bool dropped = it.cancelled.load(std::memory_order_acquire);
+        const bool dropped = !it.encoded && it.cancelled.load(std::memory_order_acquire);
+        if (dropped) it.cancelled.store(false, std::memory_order_release);
+        /* One lookup before enqueue and one insertion after successful readback. */
+        const bool lookup = !it.encoded && (!it.queued || dropped);
+        const bool completed = it.encoded && it.queued;
+        if (vision_cache_ok && (lookup || completed)) {
+            reuse_vision(it);
+            if (it.encoded) it.queued = false;
+        } else if (completed) {
+            it.queued = false;
+        }
+        if (it.encoded) continue;
+        ready = false;
         if (!it.queued || dropped) {
-            it.cancelled.store(false, std::memory_order_release);
             if (std::find(enc_want_.begin(), enc_want_.end(), p.item) == enc_want_.end())
                 enc_want_.push_back(p.item);
             it.queued = true;
@@ -4810,9 +4921,11 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
     block_.clear();
     block_len_ = 0;
     block_depth_ = 0;
+    block_win_ = 0;
     if (block < 2 || depth <= 0 || depth > block || !out || max <= 0) return 0;
     block_len_   = (int32_t)block;
     block_depth_ = (int32_t)depth;
+    block_win_   = window > 0 ? (int32_t)window : 0;
     block_mask_.assign((size_t)(block - 1), mask);
 
     /* Not the drafter's declared `depth`: whether the draft policy wants any tokens this step
@@ -4978,7 +5091,27 @@ const RadBatch* Scheduler::block_context(int step) {
     std::lock_guard<std::mutex> lk(mu_);
     if (block_.empty()) return nullptr;
 
-    init_draft_plan(block_plan_, /*draft_pass=*/-1, /*tok_shift=*/0, /*n_spec=*/0, block_.size());
+    /* On long multi-chunk prefills without --checkpoint-draft-window, any mid-prompt chunk whose
+     * end lies more than (window + 64) tokens before the prompt's end will have 100% of its
+     * drafter KV pages recycled by trim_window before the sequence ever drafts. */
+    if (!cfg_.checkpoint_draft_window && block_win_ > 0) {
+        bool all_evicted = true;
+        for (const BlockSeq& d : block_) {
+            if (d.mirror) continue;
+            const Request* rq = block_req(d);
+            if (!rq || d.can_draft) { all_evicted = false; break; }
+            const int64_t end_pos = (int64_t)d.ctx_len + d.n_tokens;
+            const int64_t rem = (int64_t)rq->prompt.size() - end_pos;
+            if (rem < (int64_t)block_win_ + 64) { all_evicted = false; break; }
+        }
+        if (all_evicted) return nullptr;
+    }
+
+    /* Carry the verify's n_spec so kv_pass_view keeps streamed KV groups on the ring view
+     * rather than staging and wiping residency maps on every verify step. */
+    int32_t max_spec = 0;
+    for (const BlockSeq& d : block_) max_spec = std::max(max_spec, d.n_spec);
+    init_draft_plan(block_plan_, /*draft_pass=*/-1, /*tok_shift=*/0, /*n_spec=*/max_spec, block_.size());
 
     for (const BlockSeq& d : block_) {
         const Request* rq = block_req(d);
@@ -5009,7 +5142,7 @@ const RadBatch* Scheduler::block_query(int step) {
     if (block_.empty() || block_len_ < 2 || block_depth_ <= 0) return nullptr;
     const int32_t block = block_len_, steps = block - 1, depth = block_depth_;
 
-    init_draft_plan(block_plan_, /*draft_pass=*/1, /*tok_shift=*/0, /*n_spec=*/0, block_.size());
+    init_draft_plan(block_plan_, /*draft_pass=*/1, /*tok_shift=*/0, /*n_spec=*/steps, block_.size());
 
     int32_t row = 0;
     for (const BlockSeq& d : block_) {
@@ -5145,6 +5278,7 @@ SchedMetrics Scheduler::metrics_locked() const {
     m.preempted_waiting = 0;
     /* Items asked for and not yet encoded, the ones being encoded now among them. */
     m.encode_pending = (int64_t)enc_want_.size() + enc_active_;
+    m.vision_cache_bytes = (int64_t)vision_bytes_;
     m.encode_started_ns = enc_started_ns_;
     for (int32_t slot : waiting_)
         if (reqs_[(size_t)slot]->req->state == ReqState::Preempted) ++m.preempted_waiting;
