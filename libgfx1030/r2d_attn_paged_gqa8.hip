@@ -734,11 +734,20 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
     constexpr bool INT_QK = (R2D_KVR_INT_QK != 0) && (KVB != 0);
     constexpr int QW_H = (INT_QK && KVB == 4) ? 3 : 4;
     using SkT = typename R2dSkElem<KVB>::type;
-    __shared__ SkT sK[2][16][32];
+    constexpr bool SPILL_ACC_LDS = (KVB == 0 && R_QH == 3 && GQ == 3);
+    __shared__ union {
+        struct {
+            SkT sK[2][16][32];
+            uint4 sV0[2][8][32];
+            uint4 sV1[2][8][32];
+        } kv;
+        float sAcc[SPILL_ACC_LDS ? 8 : 1][2][16][32];
+    } sh;
+    auto& sK  = sh.kv.sK;
+    auto& sV0 = sh.kv.sV0;
+    auto& sV1 = sh.kv.sV1;
     __shared__ uint16_t sKsc[INT_QK ? 2 : 1][INT_QK ? 16 : 1];
     __shared__ float sQMeta[INT_QK ? 8 : 1][INT_QK ? 2 : 1][INT_QK ? R_QH * 2 : 1];
-    __shared__ uint4 sV0[2][8][32];
-    __shared__ uint4 sV1[2][8][32];
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -820,8 +829,7 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
         const int h8 = (l16 >> 3) & 1;
         const int h4 = (l16 >> 2) & 1;
 
-        auto load_kv = [&](int ti, uint2& ka, uint2& kb, uint2& kc, uint2& kd,
-                           uint32_t& kvs0, uint32_t& kvs1) {
+        auto load_k = [&](int ti, uint2& ka, uint2& kb, uint32_t& kvs0, uint32_t& kvs1) {
             const int p0 = ti << 2;
             const int pg = __builtin_amdgcn_readfirstlane(U[min(p0 + (w >> 1), cnt - 1)]);
             const size_t slot0 = (size_t)pg * a.kv_block_stride + (size_t)(2 * (w & 1)) * ROWB;
@@ -830,6 +838,12 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
             kvs0 = *(const uint32_t*)(kv_base + slot0 + KSOFF);
             kb = r2d_kv_load8<KVB>(kv_base + slot1, 0, lane);
             kvs1 = *(const uint32_t*)(kv_base + slot1 + KSOFF);
+        };
+        auto load_v = [&](int ti, uint2& kc, uint2& kd) {
+            const int p0 = ti << 2;
+            const int pg = __builtin_amdgcn_readfirstlane(U[min(p0 + (w >> 1), cnt - 1)]);
+            const size_t slot0 = (size_t)pg * a.kv_block_stride + (size_t)(2 * (w & 1)) * ROWB;
+            const size_t slot1 = slot0 + ROWB;
             kc = r2d_kv_load8<KVB>(kv_base + slot0, 1, lane);
             kd = r2d_kv_load8<KVB>(kv_base + slot1, 1, lane);
         };
@@ -860,11 +874,12 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
 
         uint2 ka{}, kb{}, kc{}, kd{};
         uint32_t kvs0 = 0, kvs1 = 0;
-        load_kv(0, ka, kb, kc, kd, kvs0, kvs1);
+        load_k(0, ka, kb, kvs0, kvs1);
+        load_v(0, kc, kd);
         store_kv(0, ka, kb, kc, kd, kvs0, kvs1);
         lds_barrier();
         if (ntiles > 1)
-            load_kv(1, ka, kb, kc, kd, kvs0, kvs1);
+            load_k(1, ka, kb, kvs0, kvs1);
 
 #pragma unroll 1
         for (int ti = 0; ti < ntiles; ++ti) {
@@ -916,40 +931,63 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
                                 sc[r] = fmaf((float)q1, sQMeta[w][h16][r], sQMeta[w][h16][R_QH + r]) * ksc;
                         }
                     } else {
-                    float p[R_QH][4];
+                    float q2[R_QH][2];
+                    for (int j = 0; j < 2; ++j) {
+                        float p0[R_QH], p1[R_QH];
+                        {
+                            const uint4 kd0 = sK[buf][pg * 4 + j][l16];
 #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const uint4 kd0 = sK[buf][pg * 4 + k][l16];
+                            for (int r = 0; r < R_QH; ++r) {
+                                float d = 0.0f;
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][0]), __builtin_bit_cast(v2hf_dt, kd0.x), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][1]), __builtin_bit_cast(v2hf_dt, kd0.y), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][2]), __builtin_bit_cast(v2hf_dt, kd0.z), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][3]), __builtin_bit_cast(v2hf_dt, kd0.w), d, false);
+                                p0[r] = d;
+                            }
+                            const uint4 kd1 = sK[buf][pg * 4 + j][l16 + 16];
 #pragma unroll
-                        for (int r = 0; r < R_QH; ++r) {
-                            float d = 0.0f;
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][0]), __builtin_bit_cast(v2hf_dt, kd0.x), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][1]), __builtin_bit_cast(v2hf_dt, kd0.y), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][2]), __builtin_bit_cast(v2hf_dt, kd0.z), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][3]), __builtin_bit_cast(v2hf_dt, kd0.w), d, false);
-                            p[r][k] = d;
+                            for (int r = 0; r < R_QH; ++r) {
+                                float d = p0[r];
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][4]), __builtin_bit_cast(v2hf_dt, kd1.x), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][5]), __builtin_bit_cast(v2hf_dt, kd1.y), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][6]), __builtin_bit_cast(v2hf_dt, kd1.z), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][7]), __builtin_bit_cast(v2hf_dt, kd1.w), d, false);
+                                p0[r] = d;
+                            }
                         }
-                        const uint4 kd1 = sK[buf][pg * 4 + k][l16 + 16];
+                        {
+                            const uint4 kd0 = sK[buf][pg * 4 + 2 + j][l16];
+#pragma unroll
+                            for (int r = 0; r < R_QH; ++r) {
+                                float d = 0.0f;
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][0]), __builtin_bit_cast(v2hf_dt, kd0.x), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][1]), __builtin_bit_cast(v2hf_dt, kd0.y), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][2]), __builtin_bit_cast(v2hf_dt, kd0.z), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][3]), __builtin_bit_cast(v2hf_dt, kd0.w), d, false);
+                                p1[r] = d;
+                            }
+                            const uint4 kd1 = sK[buf][pg * 4 + 2 + j][l16 + 16];
+#pragma unroll
+                            for (int r = 0; r < R_QH; ++r) {
+                                float d = p1[r];
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][4]), __builtin_bit_cast(v2hf_dt, kd1.x), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][5]), __builtin_bit_cast(v2hf_dt, kd1.y), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][6]), __builtin_bit_cast(v2hf_dt, kd1.z), d, false);
+                                d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][7]), __builtin_bit_cast(v2hf_dt, kd1.w), d, false);
+                                p1[r] = d;
+                            }
+                        }
 #pragma unroll
                         for (int r = 0; r < R_QH; ++r) {
-                            float d = p[r][k];
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][4]), __builtin_bit_cast(v2hf_dt, kd1.x), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][5]), __builtin_bit_cast(v2hf_dt, kd1.y), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][6]), __builtin_bit_cast(v2hf_dt, kd1.z), d, false);
-                            d = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf_dt, qf[r][7]), __builtin_bit_cast(v2hf_dt, kd1.w), d, false);
-                            p[r][k] = d;
+                            const float keep = h8 ? p1[r] : p0[r];
+                            const float send = h8 ? p0[r] : p1[r];
+                            q2[r][j] = keep + r2d_xor_lane<8>(send);
                         }
                     }
 #pragma unroll
                     for (int r = 0; r < R_QH; ++r) {
-                        float q2[2];
-#pragma unroll
-                        for (int j = 0; j < 2; ++j) {
-                            const float keep = h8 ? p[r][2 + j] : p[r][j];
-                            const float send = h8 ? p[r][j] : p[r][2 + j];
-                            q2[j] = keep + r2d_xor_lane<8>(send);
-                        }
-                        float q1 = (h4 ? q2[1] : q2[0]) + r2d_xor_lane<4>(h4 ? q2[0] : q2[1]);
+                        float q1 = (h4 ? q2[r][1] : q2[r][0]) + r2d_xor_lane<4>(h4 ? q2[r][0] : q2[r][1]);
                         q1 += r2d_xor_lane<2>(q1);
                         q1 += r2d_xor_lane<1>(q1);
                         if ((l16 & 3) == pg && (uint32_t)(l16 >> 2) < tk) sc[r] = q1;
@@ -1060,11 +1098,21 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
 #undef R2D_PV_PAIR
             }
             if (ti + 1 < ntiles) {
+                load_v(ti + 1, kc, kd);
                 store_kv(buf ^ 1, ka, kb, kc, kd, kvs0, kvs1);
                 lds_barrier();
                 if (ti + 2 < ntiles)
-                    load_kv(ti + 2, ka, kb, kc, kd, kvs0, kvs1);
+                    load_k(ti + 2, ka, kb, kvs0, kvs1);
             }
+        }
+    }
+
+    if constexpr (SPILL_ACC_LDS) {
+        if (ntiles > 0) lds_barrier();
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            sh.sAcc[w][0][d][lane] = acc[1][d];
+            sh.sAcc[w][1][d][lane] = acc[2][d];
         }
     }
 
@@ -1074,30 +1122,6 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
         if (h16 * R_QH + r >= GQA) continue;
         const int qhead = kvh * GQA + h16 * R_QH + r;
         const size_t job = (size_t)tok_g * a.q_heads + qhead;
-        float lr;
-        float of0[8], of1[8];
-        auto copy_acc = [&](auto idx_tag) {
-            constexpr int R = decltype(idx_tag)::value;
-            lr = l_i[R];
-            const float inv = lr > 0.0f ? (1.0f / lr) : 0.0f;
-#pragma unroll
-            for (int d = 0; d < 8; ++d) {
-                of0[d] = lr > 0.0f ? acc[R][d] * inv : 0.0f;
-                of1[d] = lr > 0.0f ? acc[R][8 + d] * inv : 0.0f;
-            }
-        };
-        if (r == 0) {
-            copy_acc(std::integral_constant<int, 0>{});
-        } else if constexpr (R_QH == 2) {
-            copy_acc(std::integral_constant<int, 1>{});
-        } else if (r == 1) {
-            copy_acc(std::integral_constant<int, 1>{});
-        } else {
-            copy_acc(std::integral_constant<int, 2>{});
-        }
-        if constexpr (KVB != 0) {
-            if (a.i4r_rot & 2) r2d_i4r::unrot256_half16(of0, of1, l16);
-        }
         auto emit_half = [&](const float (&of)[8], int half_idx) {
             uint16_t ob[8];
 #pragma unroll
@@ -1149,8 +1173,63 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
                     q8_pack4<GQ >= 2>(v[4], v[5], v[6], v[7], qinv));
             }
         };
-        emit_half(of0, 0);
-        emit_half(of1, 1);
+        if constexpr (SPILL_ACC_LDS) {
+            const float lr = (r == 0) ? l_i[0] : (R_QH == 2 || r == 1) ? l_i[1] : l_i[2];
+            const float inv = lr > 0.0f ? (1.0f / lr) : 0.0f;
+            auto do_half = [&](int half_idx) {
+                float of[8];
+                if constexpr (SPILL_ACC_LDS) {
+                    if (r == 0) {
+#pragma unroll
+                        for (int d = 0; d < 8; ++d)
+                            of[d] = lr > 0.0f ? acc[0][half_idx * 8 + d] * inv : 0.0f;
+                    } else {
+#pragma unroll
+                        for (int d = 0; d < 8; ++d)
+                            of[d] = lr > 0.0f ? sh.sAcc[w][r - 1][half_idx * 8 + d][lane] * inv : 0.0f;
+                    }
+                } else {
+                    auto load_acc = [&](auto idx_tag) {
+                        constexpr int R = decltype(idx_tag)::value;
+#pragma unroll
+                        for (int d = 0; d < 8; ++d)
+                            of[d] = lr > 0.0f ? acc[R][half_idx * 8 + d] * inv : 0.0f;
+                    };
+                    if (r == 0) load_acc(std::integral_constant<int, 0>{});
+                    else if constexpr (R_QH == 2) load_acc(std::integral_constant<int, 1>{});
+                    else if (r == 1) load_acc(std::integral_constant<int, 1>{});
+                    else load_acc(std::integral_constant<int, 2>{});
+                }
+                emit_half(of, half_idx);
+            };
+            do_half(0);
+            do_half(1);
+        } else {
+            float lr;
+            float of0[8], of1[8];
+            auto copy_acc = [&](auto idx_tag) {
+                constexpr int R = decltype(idx_tag)::value;
+                lr = l_i[R];
+                const float inv = lr > 0.0f ? (1.0f / lr) : 0.0f;
+#pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    of0[d] = lr > 0.0f ? acc[R][d] * inv : 0.0f;
+                    of1[d] = lr > 0.0f ? acc[R][8 + d] * inv : 0.0f;
+                }
+            };
+            if (r == 0) {
+                copy_acc(std::integral_constant<int, 0>{});
+            } else if constexpr (R_QH == 2) {
+                copy_acc(std::integral_constant<int, 1>{});
+            } else if (r == 1) {
+                copy_acc(std::integral_constant<int, 1>{});
+            } else {
+                copy_acc(std::integral_constant<int, 2>{});
+            }
+            if (a.i4r_rot & 2) r2d_i4r::unrot256_half16(of0, of1, l16);
+            emit_half(of0, 0);
+            emit_half(of1, 1);
+        }
     }
 }
 
