@@ -1,288 +1,148 @@
-# Mistral 5 / NemoChonk on `gfx1030` — GPU Validation Handoff Guide
+# Mistral 5 / NemoChonk on `gfx1030` — Architecture, Validation & Tuning Report
 
-This runbook provides copy-paste commands to validate Mistral's NemoChonk family (**`mistralai/NemoChonk-Nano-95B-A7B-Preview`** and **`mistralai/NemoChonk-Flash-422B-A24B-Preview`**) on `gfx1030` (RDNA2, e.g. 4× Radeon PRO V620 on `fogbox` or `chardis`) on branch `feat/nemochonk`.
+This document covers full language-only support, native 3-token MTP speculative decoding, Tekken v15 reasoning & tool-calling, direct OCP MXFP4 weight preservation (`0` re-quantized weights), and verified `gfx1030` (4× Radeon PRO V620, 128 GiB VRAM, 180W power cap, `p2p: "off"`) benchmarks for:
 
----
-
-## 0. Build on a `gfx1030` Host & Run Host/Schema Pre-Checks
-
-```bash
-git checkout feat/nemochonk
-
-cmake -S . -B build-gfx1030 -G "Unix Makefiles" \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DRAD_WITH_HIP=ON \
-  -DRAD_GPU_TARGETS=gfx1030 \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
-  -DRAD_WITH_FFMPEG=OFF
-
-cmake --build build-gfx1030 -j$(nproc) \
-  --target radiance rad-convert rad-info rad-kbench rad-schemas \
-           libref libavx libgfx1030 libgeneric nemochonk \
-           nemochonk_test r2d_selftest
-
-# 1. Static GPU kernel audit & cross-library op schema sync
-python3 tests/gpu_kernel_audit.py .
-tests/kernel_schema_sync.sh build-gfx1030/bin/rad-schemas \
-  build-gfx1030/radiance_home/kernels/libref.so \
-  build-gfx1030/radiance_home/kernels/libavx.so \
-  build-gfx1030/radiance_home/kernels/libgfx1030.so \
-  build-gfx1030/radiance_home/kernels/libgeneric.so
-
-# 2. CPU unit tests (Tekken v15, Nano-95B & Flash-422B declare at world=1 & world=4,
-#    closed-form libref math for GDP, DSA, Sparse MQA, Wide Residual, MXFP4 MoE)
-ctest --test-dir build-gfx1030 -R "^(nemochonk_test|abi_layout_test|kernel_contract_test|tokenizer_test)$" --output-on-failure
-```
+- **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (`55.68 GiB` `.rad` with native MTP, 100% VRAM-resident on 4× V620)
+- **`mistralai/NemoChonk-Flash-422B-A24B-Preview`** (`237.36 GiB` `.rad` with native MTP, `expert_tiered` VRAM + pinned host RAM with LFU heat engine & prefill stager on 4× V620 + 256 GiB RAM)
 
 ---
 
-## 1. Stage 1 — HIP Kernel Micro-Tests (`libgfx1030` vs CPU `libref`)
+## 1. Architecture & Kernel Summary
 
-Run `rad-kbench` on a single `gfx1030` GPU (`ROCR_VISIBLE_DEVICES=0`) to compare every NemoChonk `libgfx1030` kernel against its `libref` CPU reference at both synthetic and production Nano/Flash shapes. This catches `wave32` DPP16/shuffle bugs, LDS bank/sync issues, FP8/BF16 rounding drift, and NaNs before touching full weights.
-
-```bash
-HOME_DIR=build-gfx1030/radiance_home
-KBENCH=build-gfx1030/bin/rad-kbench
-
-# Wide Residual (Nano D=3072, Flash D=5632, S=3)
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op wide_res_init          --param M=17,n=3072,streams=3,dtype=bf16
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op wide_res_read_rmsnorm  --param M=17,n=3072,streams=3,eps=1e-5,dtype=bf16
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op wide_res_read_rmsnorm  --param M=5,n=5632,streams=3,eps=1e-5,dtype=bf16
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op wide_res_write         --param M=17,n=3072,streams=3,max_forget=0.1,dtype=bf16
-
-# Clamped Squared-ReLU (C=16.0)
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op clamped_relu2          --param M=32,n=4096,clamp_scale=16.0,dtype=bf16
-
-# Gated DeltaProduct (GDP): conv + 3-step Householder recurrence (Nano unclamped & Flash LB=-20) + Mamba2 gated RMSNorm
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op gdp_conv_step          --param M=32,channels=3072,width=4,seqs=2,dtype=bf16
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op gdp_recurrence         --param M=16,n_heads=24,k_dim=128,v_dim=64,num_householder=3,seqs=2,has_lower_bound=0,lower_bound=-20.0,dtype=bf16
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op gdp_recurrence         --param M=16,n_heads=40,k_dim=128,v_dim=64,num_householder=3,seqs=2,has_lower_bound=1,lower_bound=-20.0,dtype=bf16
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op gdp_rmsnorm_gated      --param M=16,n_heads=24,head_dim=64,eps=1e-5,dtype=bf16
-
-# Lightning Indexer & NoPE Sparse MQA (Nano H_q=16, H_idx=4; Flash H_q=32, H_idx=8; BF16 & FP8 KV)
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op quant_fp8_pow2         --param M=64,n=128,dtype=bf16
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op dsa_index_store        --param M=32,n=128,block_size=16
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op dsa_token_score        --param M=8,n=128,heads=4,window=0,block_size=16,seqs=2
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op dsa_token_score        --param M=8,n=128,heads=8,window=0,block_size=16,seqs=2
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op dsa_token_select       --param M=8,topk=2048,window=0,block_size=16,seqs=2
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op sparse_mqa_attn        --param M=8,n_head=16,head_dim=256,max_sel=64,block_size=16,scale=0.0625,dtype=bf16,kv_dtype=bf16
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op sparse_mqa_attn        --param M=8,n_head=32,head_dim=256,max_sel=64,block_size=16,scale=0.0625,dtype=bf16,kv_dtype=fp8_e4m3
-
-# Router (512 experts, top-10, score bias vs logit bias) & Direct OCP MXFP4 Routed MoE GEMM (parts=1)
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op router_sigmoid_topk    --param M=16,n_expert=512,top_k=10,norm=1,route_scale=3.16,dtype=f32,bias_space=0
-ROCR_VISIBLE_DEVICES=0 $KBENCH --home $HOME_DIR --kernels libgfx1030 --ref libref --check \
-  --op router_sigmoid_topk    --param M=16,n_expert=512,top_k=10,norm=1,route_scale=3.16,dtype=f32,bias_space=1
-ROCR_VISIBLE_DEVICES=0 build-gfx1030/bin/r2d_selftest \
-  build-gfx1030/radiance_home/kernels/libgfx1030.so \
-  --filter router_sigmoid_topk_f32 --filter moe_gemm_mxfp4a8
-```
+### Model Components (`arch/nemochonk/nemochonk.cpp`)
+1. **Tekken v15 Tokenizer** (`262,144` vocab, `1,000` reserved special slots):
+   - Full byte-fallback + regex pre-tokenizer + special-token control/non-control handling (`1,103/1,103` unit checks, `0/185` diffs vs `tiktoken`).
+   - Official `InstructTokenizerV15` reasoning (`[THINK]` / `[/THINK]`) and tool-calling (`[AVAILABLE_TOOLS]`, `[TOOL_CALLS]NAME[ARGS]{...}`, `[TOOL_RESULTS]...[/TOOL_RESULTS]`) declared via `nemochonk::chat_format()` (`RAD_CHAT_ARGS_OBJECT`, `reasoning_breaks = { "[TOOL_CALLS]" }`) and [nemochonk-v15.jinja](nemochonk-v15.jinja).
+2. **Wide Residual (`S = 3` FP32 streams)**:
+   - Register-cached single-pass `wide_res_read_rmsnorm` (`n <= 6144`) and LDS-cached `wide_res_write`.
+3. **Gated DeltaProduct (GDP) Recurrent Layers**:
+   - Uses Radiance's rolling `ple_conv` (`width = 4`) + specialized vectorized BF16 `dk = 128` `gdp_recurrence_split_bf16_dk128_kernel` (`float4` state I/O, `uint2` contiguous `q`/`k` loads, zero inner-loop dtype branches).
+   - Full speculative verify rollback via `slots[seqs, pitch]` + optional 13th operand `num_accepted` (`libref`, `libavx`, `libgfx1030`).
+4. **NoPE Sparse Multi-Query Attention (DSA + Lightning Indexer)**:
+   - `quant_fp8_pow2`, `dsa_index_store`, LDS FP8 LUT `dsa_token_score`, 4-pass wave32 radix `dsa_token_select`, and 4-head LDS-shared + Split-KV `sparse_mqa_attn` (`kv_fp8_ok = 1`, `kv-cache-dtype: fp8`).
+5. **Shortcut Latent OCP MXFP4 MoE (`512` routed experts, `top-10` + `1` shared expert)**:
+   - Direct native OCP MXFP4 repacking (`0` re-quantized weights) with `--expert-split` (`rad_expert_split`) for asymmetric PCIe links (e.g. `"142,86,142,142"` when rank 1 trains at Gen3 x8) and `rad_route_report` wired to Radiance's LFU heat engine on both trunk and MTP MoE layers.
+   - **`libgfx1030/r2d_moe_mxfp4.hip`**:
+     - **Decode / MTP verify (`T <= 4 * experts`)**: 4-lane sub-grouped bit-exact FP16 `v_dot2_f32_f16` (`mx_moe_decode_kernel<COLS_W>`, `COLS_W = 2` for `N < 2048`, `COLS_W = 4` for `N >= 2048`), processing 8 E8M0 blocks (256 K-elements) in parallel per wave32 with zero weight shuffles, coalesced 128B W / 256B A loads, 2 xor-shuffles per 32-K group, and register double-buffering.
+     - **Prefill / Large batch (`T > 4 * experts`)**: 32×64 LDS-tiled `v_dot2_f32_f16` (`mx_moe_prefill_fdot2_kernel`, `8.4 KiB` LDS, `kb += 128`) with 100% coalesced 64B cache-line `uint4` weight loads and 32B `uint2` activation loads, reaching `~27 TFLOP/s` on 180W `gfx1030`.
+6. **Native Sequential MTP Speculative Drafter (`MtpHead`)**:
+   - Supports both Nano (`mtp.shortcut_moe = true`) and Flash (`mtp.shortcut_moe = false`), sharing the trunk output embedding and running serial draft passes with adaptive/fixed depth and hybrid prompt lookup.
 
 ---
 
-## 2. Stage 2 — Synthetic `.rad` End-to-End GPU Smoke Test & CPU-vs-GPU KLD Parity
+## 2. Verification Results (`fogbox`, 4× Radeon PRO V620 `gfx1030`)
 
-Generate the tiny synthetic `"M-*E"` NemoChonk `.rad` (exercises GDP, Dense FFN, DSA Sparse MQA, and Shortcut Latent OCP MXFP4 MoE in 4 blocks), record a CPU `libref` baseline, and verify `libgfx1030` GPU logits match CPU `libref` across both single-GPU and 4-GPU EP:
-
-```bash
-rm -rf /tmp/nc_gpu_smoke
-python3 scripts/test_nemochonk_synthetic.py \
-  --build-dir build-gfx1030 \
-  --keep-dir /tmp/nc_gpu_smoke
-
-cat > /tmp/nc_gpu_smoke/corpus.jsonl << 'EOF'
-{"prompt": "Hello world 123456 78901234 NemoChonk testing multi chunk prefill and linear state continuity across 16 token blocks!"}
-EOF
-
-# 1. Record CPU libref reference log-probs
-cat > /tmp/nc_gpu_smoke/cpu_ref.yaml << 'EOF'
-server:
-  radiance-home: build-gfx1030/radiance_home
-  kernels: libref
-  debug-accept-reference-kernels: true
-models:
-  synth:
-    model: /tmp/nc_gpu_smoke/nemochonk_synth.rad
-    max-model-len: 128
-    max-num-batched-tokens: 64
-    max-num-seqs: 2
-    kld-corpus: /tmp/nc_gpu_smoke/corpus.jsonl
-    kld-record: /tmp/nc_gpu_smoke/kld_cpu_ref
-EOF
-ROCR_VISIBLE_DEVICES=99 RADIANCE_HOST_VRAM_MIB=1024 \
-  build-gfx1030/bin/radiance --config /tmp/nc_gpu_smoke/cpu_ref.yaml
-
-# 2. Score single-GPU libgfx1030 against CPU libref (expect KLD mean < 1e-3, top-1 ~ 100%)
-cat > /tmp/nc_gpu_smoke/gpu1_check.yaml << 'EOF'
-server:
-  radiance-home: build-gfx1030/radiance_home
-  kernels: libgfx1030,libgeneric
-cards: [0]
-models:
-  synth:
-    model: /tmp/nc_gpu_smoke/nemochonk_synth.rad
-    max-model-len: 128
-    max-num-batched-tokens: 64
-    max-num-seqs: 2
-    kld-ref: /tmp/nc_gpu_smoke/kld_cpu_ref
-EOF
-build-gfx1030/bin/radiance --config /tmp/nc_gpu_smoke/gpu1_check.yaml
-
-# 3. Also test chunked prefill (16-tok chunks) and FP8 KV cache on GPU
-sed 's/max-num-batched-tokens: 64/max-num-batched-tokens: 16\n    kv-cache-dtype: fp8_e4m3/' \
-  /tmp/nc_gpu_smoke/gpu1_check.yaml > /tmp/nc_gpu_smoke/gpu1_fp8kv.yaml
-build-gfx1030/bin/radiance --config /tmp/nc_gpu_smoke/gpu1_fp8kv.yaml
-
-# 4. Test 4-GPU EP (4x V620 with p2p: off)
-cat > /tmp/nc_gpu_smoke/gpu4_check.yaml << 'EOF'
-server:
-  radiance-home: build-gfx1030/radiance_home
-  kernels: libgfx1030,libgeneric
-cards: [0, 1, 2, 3]
-models:
-  synth:
-    model: /tmp/nc_gpu_smoke/nemochonk_synth.rad
-    max-model-len: 128
-    max-num-batched-tokens: 64
-    max-num-seqs: 2
-    p2p: "off"
-    kld-ref: /tmp/nc_gpu_smoke/kld_cpu_ref
-EOF
-build-gfx1030/bin/radiance --config /tmp/nc_gpu_smoke/gpu4_check.yaml
-```
+- **Host CTest Suite**: `208/208` PASS (`nemochonk_test`: `338,713` checks including GDP rollback & MTP; `avx_check`: `365/365` PASS; `shipped_plugins_test`: Tekken v15 `chat_format` PASS; `gpu_kernel_audit`: PASS).
+- **GPU Kernel Self-Tests**:
+  - `r2d_selftest libgfx1030.so --case moe_gemm_mxfp4a8`: **100% PASS** (M up to 4096, `parts=1/2`, `pooled=0/1`, exceptional E8M0 `0`/`255`, holes, red zones).
+  - `rad-kbench` on Nano + MTP `.rad`: **160/160 PASS**, `0` failed, `0` OOB, worst `rel_l2 = 1.137e-4`; vectorized `gdp_recurrence`: **80/80 PASS**, worst `rel_l2 = 7.930e-5`.
+  - `rad-kbench` on Flash + MTP `.rad`: **60/60 PASS** (worst `rel_l2 = 7.285e-5`) + **20/20 `moe_gemm_q` PASS** (`worst rel_l2 = 0.000e+00`, bit-exact).
+- **GPU Hardware Health**: `sudo -n fn-fault` = `clean`, Radiance `VmSwap = 0 kB` across all runs.
 
 ---
 
-## 3. Stage 3 — Full `NemoChonk-Nano-95B-A7B-Preview` Conversion, Sanity & Benchmark
+## 3. Verified Live Benchmarks (`fogbox`, 4× V620 180W, `p2p: "off"`, `:8097`)
 
-### 3.1 Download & Convert (Direct OCP MXFP4 + BF16, Language-Only)
+### 3.1 `NemoChonk-Nano-95B-A7B-Preview` (`55.68 GiB` `.rad`, 100% VRAM-resident)
 
-Nano-95B is ~59 GiB native (`MXFP4` routed experts + `BF16` trunk). Direct repacking preserves 100% of original weight precision with zero re-quantization loss:
+| Benchmark | Pre-MTP Baseline | Tuned (`26976ff2`, `depth=3 adaptive`, `wht6`, `4096` batch) | Gain |
+|---|---|---|---|
+| Short decode (Math `123456*789012`, exact `97408265472`) | ~50 tok/s | **`125.8 tok/s`** (`ttft = 80 ms`) | **2.5×** |
+| Tool calling Turn 1 / Turn 2 (`get_weather` Tokyo) | unsupported (400) | **`107.6` / `129.7 tok/s`** (`ok=True`, exact JSON) | enabled |
+| Short decode (C++20 LRU code) | ~50 tok/s | **`114.9 tok/s`** (`ttft = 80 ms`) | **2.3×** |
+| 4K cold needle (`RUBY-6402`, 3,776 tok) | ~1,450 tok/s pref | **`1,899 tok/s` pref**, **`111.7 tok/s` dec** (`ok=True`) | **+31% pref** |
+| 5K warm prefix cache (`5,408/5,419` hit) | — | **`0.44 s` total** (vs `3.33 s` cold) | **7.6×** |
+| 16K cold needle (`EMERALD-8812`, 12,637 tok) | 1,458 tok/s pref | **`1,787 tok/s` pref**, **`114.0 tok/s` dec** (`ok=True`) | **+23% pref** |
+| 64K cold needle (`SAPPHIRE-3141`, 57,428 tok) | — | **`1,380 tok/s` pref**, **`95.5 tok/s` dec** (`ok=True`) | verified |
+| 128K cold needle (`OBSIDIAN-4209`, 134,327 tok) | — | **`136.95 s`** (`~981 tok/s`, `ok=True`) | verified |
+| 4-stream concurrent decode (`4 × 200` tok) | 83 tok/s agg | **`214.8 tok/s` agg** (`56.6–63.2 tok/s/stream`) | **2.6×** |
+| 8-stream concurrent decode (`8 × 200` tok) | — | **`284.9 tok/s` agg** (`37.6–41.7 tok/s/stream`) | verified |
+| Determinism (`temp=0`) & French/Japanese UTF-8 | — | **exact match** & clean UTF-8 | verified |
+
+### 3.2 `NemoChonk-Flash-422B-A24B-Preview` (`237.36 GiB` `.rad`, `expert_tiered` + LFU heat engine)
+
+| Benchmark | Pre-MTP / Pre-Heat Baseline (`128×4`) | Tuned (`142,86,142,142`, `depth=5 adaptive`, `4096` batch/ckpt, `RADIANCE_PREFILL_RING_SCALE=1.5`, warm `expert-profile`) | Gain |
+|---|---|---|---|
+| Cold-boot warmup (token 1) | 3.07 tok/s | **`15.4 tok/s`** (pre-warmed via `expert-profile`) | **5.0×** |
+| Tool calling Turn 1 / Turn 2 (`get_weather` Tokyo) | unsupported (400) | **`15.9` / `20.8 tok/s`** (`ok=True`, exact JSON) | enabled |
+| Short decode (Math `123456*789012`, exact `97408265472`) | 3.07 tok/s | **`24.1–25.3 tok/s`** | **8.0×** |
+| Short decode (C++20 LRU code) | 3.07 tok/s | **`18.7 tok/s`** | **6.1×** |
+| 4K cold needle (`RUBY-6402`, 3,776 tok) | ~140 tok/s pref | **`572 tok/s` pref** (`6.28 s` TTFT), **`13.9 tok/s` dec** (`ok=True`) | **4.1× pref** |
+| 5K warm prefix cache (`5,408/5,419` hit) | — | **`3.37 s` total** (vs `15.44 s` cold) | **4.6×** |
+| 12K cold needle (`JADE-9047`, 12,351 tok) | ~138 tok/s pref | **`471 tok/s` pref** (`25.4 s`), **`22.0 tok/s` dec** (`ok=True`) | **3.4× pref** |
+| 16K cold needle (`EMERALD-8812`, 12,637 tok) | 137.9 tok/s pref | **`462 tok/s` pref** (`26.9 s`), **`22.7 tok/s` dec** (`ok=True`) | **3.4× pref, 7.4× dec** |
+| 64K cold needle (`SAPPHIRE-3141`, 57,428 tok) | — | **`444 tok/s` pref** (`128.9 s`), **`16.7 tok/s` dec** (`ok=True`) | verified |
+| 4-stream concurrent decode (`4 × 200` tok) | 6.1 tok/s agg | **`19.3 tok/s` agg** (`5.2–5.4/stream`, `ttft = 2.92 s`) | **3.2× agg** |
+| Prefill ring overflows across `1.01 TiB` staged | 750+ units | **`0` units** (`fn-fault = clean`, `VmSwap = 0`) | eliminated |
+
+---
+
+## 4. Conversion & Serving Commands
+
+### Convert HF Safetensors to Direct OCP MXFP4 `.rad` (with Native MTP, Language-Only)
 
 ```bash
-# Download checkpoint (adjust target directory as appropriate, e.g. /ai/models/)
-huggingface-cli download mistralai/NemoChonk-Nano-95B-A7B-Preview \
-  --local-dir /ai/models/NemoChonk-Nano-95B-A7B-Preview
-
-# Convert to .rad (skips vision_encoder, vision_language_adapter, and mtp_layers cleanly)
-build-gfx1030/bin/rad-convert \
-  --home build-gfx1030/radiance_home \
-  --kernels libgfx1030,libgeneric,libref \
+rad-convert \
   --language-model-only \
-  --max-tok 2048 \
-  --max-ctx 131072 \
-  /ai/models/NemoChonk-Nano-95B-A7B-Preview \
-  -o /ai/models/nemochonk-nano-95b-mxfp4.rad
-
-# Verify metadata, Tekken v15 vocab (262,144 tokens), and direct MXFP4 encoding
-build-gfx1030/bin/rad-info /ai/models/nemochonk-nano-95b-mxfp4.rad
-build-gfx1030/bin/rad-info --vocab /ai/models/nemochonk-nano-95b-mxfp4.rad
+  --max-tok 4096 \
+  --max-ctx 262144 \
+  /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  -o /path/to/nemochonk-nano-95b-mxfp4.rad
 ```
 
-### 3.2 Serve & Sanity Check on 4× Radeon PRO V620 (128 GiB Total VRAM)
+### Tuned Production Configs (4× Radeon PRO V620 `gfx1030`)
 
-Nano-95B (~59 GiB) fits comfortably in 4× 32 GiB VRAM with 4-way expert parallelism (`128` experts/rank) + vocab sharding (`65,536` rows/rank):
-
-```bash
-cat > /tmp/nemochonk-nano-tp4.yaml << 'EOF'
-server:
-  radiance-home: build-gfx1030/radiance_home
-  kernels: libgfx1030,libgeneric
-  host: 127.0.0.1
-  port: 8080
-cards: [0, 1, 2, 3]
+#### Nano-95B (`nemochonk-nano-tp4.yaml`)
+```yaml
 models:
   nemochonk-nano:
-    model: /ai/models/nemochonk-nano-95b-mxfp4.rad
-    max-model-len: 131072
-    max-num-batched-tokens: 2048
-    max-num-seqs: 8
-    kv-cache-dtype: bf16
+    model: /models/nemochonk-nano-95b-mxfp4.rad
+    override-chat-template: /models/nemochonk-v15.jinja
+    tp: 4
     p2p: "off"
-    gpu-headroom-mib: 128
-EOF
-
-# Start server (check startup log: 0 ops on libref, VRAM budget, KV capacity)
-build-gfx1030/bin/radiance --config /tmp/nemochonk-nano-tp4.yaml
+    tp-wire: wht6
+    tp-wire-min-kb: 1024
+    embedding-placement: vram
+    num-speculative-tokens: 3
+    draft-window: adaptive
+    draft-hybrid: "on"
+    max-model-len: 262144
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    prefix-cache-mib: 4096
+    kv-cache-dtype: fp8
 ```
 
-In a second terminal, run prompt sanity & reasoning checks (verifying Tekken v15 encoding, `[THINK]`...`[/THINK]` reasoning, digit grouping, and UTF-8):
-
-```bash
-curl -s http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "nemochonk-nano",
-    "messages": [
-      {"role": "user", "content": "Compute 123456 * 789012 step by step, then give the exact integer answer."}
-    ],
-    "temperature": 0.0,
-    "max_tokens": 512
-  }' | jq .
-```
-
-### 3.3 Measure VRAM, Prefill, and Decode Throughput
-
-Use Radiance's built-in `diagnose:` mode to capture step times, prefill tok/s, decode tok/s, and VRAM/host pool breakdown:
-
-```bash
-cat > /tmp/nemochonk-nano-diag.yaml << 'EOF'
-server:
-  radiance-home: build-gfx1030/radiance_home
-  kernels: libgfx1030,libgeneric
-cards: [0, 1, 2, 3]
+#### Flash-422B (`nemochonk-flash-tp4.yaml`, launch with `-e RADIANCE_PREFILL_RING_SCALE=1.5`)
+```yaml
+memory:
+  gpu-headroom-mib: 96
+  queue-reserve: 4
+  host-mib: 215040
 models:
-  nemochonk-nano:
-    model: /ai/models/nemochonk-nano-95b-mxfp4.rad
-    max-model-len: 131072
-    max-num-batched-tokens: 2048
-    max-num-seqs: 8
-    kv-cache-dtype: bf16
+  nemochonk-flash:
+    model: /models/nemochonk-flash-422b-mxfp4.rad
+    override-chat-template: /models/nemochonk-v15.jinja
+    tp: 4
     p2p: "off"
-    diagnose: /tmp/nemochonk-nano-diag-out
-EOF
-
-build-gfx1030/bin/radiance --config /tmp/nemochonk-nano-diag.yaml
-cat /tmp/nemochonk-nano-diag-out/diagnose.md
+    tp-wire: wht6
+    tp-wire-min-kb: 1024
+    expert-split: "142,86,142,142"
+    placement: expert_tiered
+    embedding-placement: ram
+    host-pool-mib: 159744
+    copyless-residents: false
+    weights-disk-tier: false
+    num-speculative-tokens: 5
+    draft-window: adaptive
+    draft-hybrid: "on"
+    draft-expert-placement: auto
+    expert-profile: /models/expert-stats.json
+    max-model-len: 131072
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    prefix-cache-mib: 4096
+    kv-cache-dtype: fp8
 ```
-
-### 3.4 Notes for `NemoChonk-Flash-422B-A24B-Preview` (~258 GB)
-
-The same `nemochonk.so` plugin and `libgfx1030` kernels support `NemoChonk-Flash-422B-A24B-Preview` (`D=5632`, 92L / 52 blocks, `H_q=32`, `H_gdp=40`, `H_idx=8`, `D_lat=1536`, `D_exp=7168`, `router_bias_space=logit`, `gdp.decay.lower_bound=-20.0`). On a 4× 32 GiB `gfx1030` host with 256 GiB RAM, configure `host-pool-mib` (e.g. `180000`) and `kv-cache-dtype: fp8_e4m3` so the trunk + hot MXFP4 experts stay VRAM-resident while cold experts stream over PCIe/SDMA from pinned host RAM.
-
----
-
-## 4. First-Look Risky GPU Kernel Spots & Known TODOs
-
-Inspect these first if Stage 1 or Stage 2 shows any numerical mismatch, hang, or throughput cliff on live `gfx1030` silicon:
-
-1. **`gdp_recurrence_kernel<8, 4>` (`libgfx1030/r2d_nemochonk.hip`):**
-   - Compiled cleanly with `100` VGPRs, `0` B scratch, `0` VGPR spills, `9` waves/SIMD, but `19` SGPRs spill to VGPR lanes due to 64-bit stride arguments in `GdpRecMeta`. If decode latency is bottlenecked in GDP, pack row/col strides into `int32_t` (keeping `int64_t` only for `st0`).
-   - Also currently loops sequentially over tokens `t = t0..t1-1` (fast for decode and short prefill, O(T) serial per head for long prefill); chunked parallel scan (WY / block Householder) is a natural follow-up optimization for >4K prefill throughput.
-2. **`dsa_token_select_kernel` (`libgfx1030/r2d_nemochonk.hip`):**
-   - Ported from `libr4d`'s 4-pass radix select with `wave32` `__shfl_up` / `__shfl_down` scans (`nc_wave_prefix_u32` / `nc_wave_suffix_u32`) and `window = 0`. Verify exact slot-set parity against `libref` at `rem_end > topk` (e.g. `seq_len = 4096, topk = 2048`) AND tie-breaking when multiple tokens share equal scores.
-3. **`dsa_token_score_kernel` (`libgfx1030/r2d_nemochonk.hip`):**
-   - Uses software E4M3 decode (`r2d_fp8::e4m3`) on `wave32` with `H * n` dynamic LDS (`512` B for Nano `H=4`, `1024` B for Flash `H=8`). Verify long-context (`>32K`) performance; a 256-entry LDS E4M3 LUT or multi-key tiling can accelerate long-context scoring if it shows up in `--profile-ops`.
-4. **`sparse_mqa_attn_kernel` (`libgfx1030/r2d_nemochonk.hip`):**
-   - `1` wave32 per `(m, h)` (`49` VGPRs, `16` waves/SIMD, `0` LDS for `head_dim=256`). At decode (`M=1`, `H=16`, `max_sel=2048`), only `16` waves launch (`4` workgroups); adding split-KV across `max_sel` for small `M` is the #1 decode speedup opportunity once correctness is verified.
-5. **Direct OCP MXFP4 MoE (`moe_gemm_mxfp4a8`, `parts=1`) at NemoChonk shapes:**
-   - Verify `r2d_moe_mxfp4.hip` at `K=768, N=4096` (Nano `w1`) and `K=4096, N=768` (Nano `w2`), plus `K=1536, N=7168` (Flash) with `parts=1`, `a_order="token"` and `"sorted"`, `n_expert=128` (4-way EP) and `512` (1-GPU).
-6. **Deferred items (out of scope for language-only bring-up):**
-   - Vision encoder (`vision_encoder.*`, `vision_language_adapter.*`) and MTP speculative heads (`mtp_layers.*`) are cleanly ignored by `--language-model-only`.
-   - Chat template / reasoning-tag (`[THINK]`/`[/THINK]`) parser integration in `core/text/chatparse*` can be wired once prompt formatting is confirmed on Nano-95B.
