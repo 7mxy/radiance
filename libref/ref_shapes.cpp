@@ -4415,7 +4415,7 @@ SHAPE_FN(gdp_recurrence) {
         .t(D, { M, H }).t(D, { M, H * nh }).f32({ H }).f32({ H })
         .f32({ slots, H, dv, dk })
         .t_idx({ S + 1 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU)
-        .idx_u({ S }, slots).idx({ M }, M).t(D, { M, H * dv })
+        .idx_u({ S }, slots).idx({ M }, M).t(D, { M, H * dv }).idx_c({ S }, 1)
         .finish("gdp_recurrence", operand, out);
 }
 

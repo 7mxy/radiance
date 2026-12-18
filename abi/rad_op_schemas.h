@@ -695,7 +695,7 @@ static const RadOperandSpec kRadSo_338[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RA
 static const RadOperandSpec kRadSo_337[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_OUT("out") };
 /* NemoChonk / Mistral 5 operand specs */
 static const RadOperandSpec kRadSo_nc_conv[]   = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_IO("state"), RAD_SO_IN("cu"), RAD_SO_IN("slots"), RAD_SO_IN("pos"), RAD_SO_OUT("y") };
-static const RadOperandSpec kRadSo_nc_gdp[]    = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_WGT("A_log"), RAD_SO_WGT("dt_bias"), RAD_SO_IO("state"), RAD_SO_IN("cu"), RAD_SO_IN("slots"), RAD_SO_IN("pos"), RAD_SO_OUT("o") };
+static const RadOperandSpec kRadSo_nc_gdp[]    = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_WGT("A_log"), RAD_SO_WGT("dt_bias"), RAD_SO_IO("state"), RAD_SO_IN("cu"), RAD_SO_IN("slots"), RAD_SO_IN("pos"), RAD_SO_OUT("o"), RAD_SO_INO("num_accepted") };
 static const RadOperandSpec kRadSo_nc_gnorm[]  = { RAD_SO_IN("o"), RAD_SO_IN("z"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_nc_qfp8[]   = { RAD_SO_IN("x"), RAD_SO_OUT("q"), RAD_SO_OUT("scale") };
 static const RadOperandSpec kRadSo_nc_smqa[]   = { RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("slots"), RAD_SO_IN("length"), RAD_SO_OUT("o") };
