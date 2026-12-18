@@ -1222,7 +1222,7 @@ static int i8_nt_m16(long a, long ascale, long wq, long ws, long c,
                                    A, As, W, Ws, C, M, K, N, use_a_ld, use_sa_ld, N);
             return hipGetLastError() == hipSuccess ? 0 : -5;
         }
-        const int bm = M <= 16 ? 16 : (M <= 32 ? 32 : 64);
+        const int bm = (M <= 16 || N <= 1024) ? 16 : (M <= 32 ? 32 : (M <= 48 ? 48 : 64));
         const int bn = ((N % 32) == 0 && N >= 2048) ? 32 : 16;
         const dim3 grid((unsigned)(N / bn), (unsigned)((M + bm - 1) / bm));
 #define I8SM_GO(BM_, BN_, SB_, CH_)                                                           \
@@ -1237,6 +1237,7 @@ static int i8_nt_m16(long a, long ascale, long wq, long ws, long c,
         do {                                                                                   \
             if (bm == 16) I8SM_BN(16, CH_);                                                    \
             else if (bm == 32) I8SM_BN(32, CH_);                                               \
+            else if (bm == 48) I8SM_BN(48, CH_);                                               \
             else I8SM_BN(64, CH_);                                                             \
         } while (0)
         if (chain) I8SM_BM(r4dchain); else I8SM_BM(R2dUnchained);

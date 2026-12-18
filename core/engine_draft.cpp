@@ -239,14 +239,17 @@ int Engine::step_state_init() {
                      "for the rows whose expected accepted drafts pay their verify rows, the tile "
                      "they open and the round (%d round(s) always run; late choice of the verify's "
                      "rows %s); tables %s (at 8 sequences: %.3f tok/ms, a row %.3f ms, a round "
-                     "%.3f ms, past %d/%d/%d/%d rows +%.2f/%.2f/%.2f/%.2f ms)",
+                     "%.3f ms, past %d/%d/%d/%d/%d/%d/%d/%d rows +%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f ms)",
                      depth_cfg_.load_from, depth_cfg_.load_min, depth_cfg_.late ? "on" : "off",
                      depth_online_on_ ? "calibrated online from these" : "static",
                      depth_cfg_.load_lam[8], depth_cfg_.load_row_ms[8], depth_cfg_.load_round_ms[8],
                      depth_cfg_.load_jump_at[0], depth_cfg_.load_jump_at[1], depth_cfg_.load_jump_at[2],
-                     depth_cfg_.load_jump_at[3], depth_cfg_.load_jump_ms[8][0],
-                     depth_cfg_.load_jump_ms[8][1], depth_cfg_.load_jump_ms[8][2],
-                     depth_cfg_.load_jump_ms[8][3]);
+                     depth_cfg_.load_jump_at[3], depth_cfg_.load_jump_at[4], depth_cfg_.load_jump_at[5],
+                     depth_cfg_.load_jump_at[6], depth_cfg_.load_jump_at[7],
+                     depth_cfg_.load_jump_ms[8][0], depth_cfg_.load_jump_ms[8][1],
+                     depth_cfg_.load_jump_ms[8][2], depth_cfg_.load_jump_ms[8][3],
+                     depth_cfg_.load_jump_ms[8][4], depth_cfg_.load_jump_ms[8][5],
+                     depth_cfg_.load_jump_ms[8][6], depth_cfg_.load_jump_ms[8][7]);
     }
 
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
@@ -625,11 +628,13 @@ void Engine::depth_load_log(const char* when) const {
     std::string t;
     for (int n = 1; n <= DraftDepthCfg::kLoadSeqs; ++n) {
         if (o.reg[n].n < 64 && o.lam[n].n < 32) continue;
-        t += fmt("%s%d seq: %.3f tok/ms, row %.3f ms, round %.3f ms, tiles +%.2f/%.2f/%.2f/%.2f ms "
+        t += fmt("%s%d seq: %.3f tok/ms, row %.3f ms, round %.3f ms, tiles +%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f ms "
                  "(%lld steps)", t.empty() ? "" : "; ", n, depth_cfg_.load_lam[n],
                  depth_cfg_.load_row_ms[n], depth_cfg_.load_round_ms[n], depth_cfg_.load_jump_ms[n][0],
                  depth_cfg_.load_jump_ms[n][1], depth_cfg_.load_jump_ms[n][2],
-                 depth_cfg_.load_jump_ms[n][3], (long long)o.reg[n].n);
+                 depth_cfg_.load_jump_ms[n][3], depth_cfg_.load_jump_ms[n][4],
+                 depth_cfg_.load_jump_ms[n][5], depth_cfg_.load_jump_ms[n][6],
+                 depth_cfg_.load_jump_ms[n][7], (long long)o.reg[n].n);
     }
     std::string c;
     for (int j = 2; j <= depth_cfg_.max && j <= DraftDepthCfg::kCalRounds; ++j) {

@@ -330,7 +330,7 @@ __device__ __forceinline__ void rg_m16_phase(const uint16_t* __restrict__ A,
                                             int c0, int ncol, int SK, float* red, uint16_t* dst,
                                             int ld, int m0, bool gate, uint32_t tid,
                                             uint32_t wave, uint32_t lane, uint32_t NW) {
-    if ((NW % (uint32_t)SK) == 0u && MT != 8) {
+    if ((NW % (uint32_t)SK) == 0u && MT != 8 && MT != 16) {
         if constexpr (MT == 1)
             rg_m16_group<1, 2, false, 1>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
         else if constexpr (MT == 2)
