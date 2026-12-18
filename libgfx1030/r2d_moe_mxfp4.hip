@@ -154,6 +154,17 @@ __device__ __forceinline__ float mx_e2m1_f32(uint32_t code) {
     return __uint_as_float(s | (((mag >> 1) + 126u) << 23) | ((mag & 1u) << 22));
 }
 
+typedef _Float16 mx_f16x2 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float mx_fdot2(float acc, uint32_t a, uint32_t b) {
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(mx_f16x2, a),
+                                  __builtin_bit_cast(mx_f16x2, b), acc, false);
+}
+
+__device__ __forceinline__ uint32_t mx_pk_f16(float a, float b) {
+    return __builtin_bit_cast(uint32_t, (mx_f16x2)__builtin_amdgcn_cvt_pkrtz(a, b));
+}
+
 constexpr int MX_AS_GROUP  = 128;            /* K per activation f32 scale      */
 constexpr int MX_BN        = 64;             /* output columns a prefill block owns */
 constexpr int MX_RM        = 16;             /* sorted rows a prefill block owns    */
@@ -163,10 +174,211 @@ constexpr int MX_COLS_W    = 4;              /* output columns per wave (med-bat
 constexpr int MX_WAVES_F32 = 4;              /* 4 waves (128 threads) per block     */
 constexpr int MX_BN_F32    = MX_WAVES_F32 * MX_COLS_W; /* 16 output columns/block   */
 
-/* Large-batch / prefill 16x64 r2d::mma kernel: wins when average routed rows per expert is high
- * (e.g. prefill chunks with m.T > 6 * m.experts) because each 16x64 tile reuses weights across
- * 16 rows and activations across 16 columns in registers with no wave reductions. */
-__global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
+/* Native gfx1030 16x64 LDS-tiled v_dot2_f32_f16 prefill MXFP4 MoE kernel:
+ * Every finite E4M3 activation and every E2M1 weight is 100% bit-exact in FP16, and v_dot2_f32_f16
+ * accumulates pairs in exact FP32 at 2x the throughput of FP32 FMA with zero BF16-WMMA emulation.
+ * 128 threads (8x16) share A[16][32] and W[64][32] in 7.4 KiB LDS via 256-entry E4M3/E2M1 LUTs,
+ * preserving exact (sub * act) * sb accumulation order per 32-K E8M0 scale group. */
+__global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
+    const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
+    const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
+    uint16_t* __restrict__ y, MxMeta m) {
+    __shared__ uint16_t sh_e4m3_h[256];
+    __shared__ uint32_t sh_e2m1_h2[256];
+    __shared__ uint32_t sh_a[16][17];
+    __shared__ uint32_t sh_w[64][17];
+    __shared__ int      sh_ar[16];
+    __shared__ float    sh_act[16];
+    __shared__ float    sh_sb[64];
+    __shared__ uint8_t  sh_cok[64];
+
+    const int tid = (int)threadIdx.x;
+    const int tx  = tid & 15;   /* 0..15 -> 4 cols each = 64 cols */
+    const int ty  = tid >> 4;   /* 0..7  -> 2 rows each = 16 rows */
+
+    const int r0   = (int)blockIdx.x * MX_RM;
+    const int rend = min(r0 + MX_RM, m.T);
+    const int n0   = (int)blockIdx.y * MX_BN;
+
+    const int live  = max(0, min(off[m.experts], m.T));
+    const int lrend = min(rend, live);
+    if (rend > lrend) {
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            const int r = r0 + ty * 2 + ri;
+            if (r >= lrend && r < rend) {
+#pragma unroll
+                for (int ci = 0; ci < 4; ++ci) {
+                    const int n = n0 + tx * 4 + ci;
+                    if (n < m.N) y[(long)r * m.yr + n] = (uint16_t)0;
+                }
+            }
+        }
+    }
+    const int first_live = max(0, min(off[0], live));
+    if (lrend <= first_live) return;
+
+    /* Populate bit-exact E4M3->f16 and packed 2xE2M1->f16x2 LUTs (1.5 KiB LDS). */
+    sh_e4m3_h[tid]       = (uint16_t)(mx_pk_f16(mx_e4m3_f32((uint32_t)tid), 0.f) & 0xFFFFu);
+    sh_e4m3_h[tid + 128] = (uint16_t)(mx_pk_f16(mx_e4m3_f32((uint32_t)(tid + 128)), 0.f) & 0xFFFFu);
+    {
+        const uint32_t b0 = (uint32_t)tid;
+        const uint32_t b1 = (uint32_t)(tid + 128);
+        sh_e2m1_h2[b0] = mx_pk_f16(mx_e2m1_f32(b0 & 15u), mx_e2m1_f32(b0 >> 4));
+        sh_e2m1_h2[b1] = mx_pk_f16(mx_e2m1_f32(b1 & 15u), mx_e2m1_f32(b1 >> 4));
+    }
+    __syncthreads();
+
+    const int fy = m.N / m.parts;
+    /* Precompute weight-row index for the column this thread loads in the W cooperative load. */
+    const int col_w  = tid >> 1;      /* 0..63 */
+    const int half_w = tid & 1;       /* 0 or 1 (8 bytes each = 16 bytes = 32 nibbles) */
+    const int n_w    = n0 + col_w;
+    const bool cin_w = n_w < m.N;
+    const int part_w = cin_w ? (n_w / fy) : 0;
+    const int wth_w  = cin_w ? (n_w % fy) : 0;
+    int wn_w[2];
+    bool cok_w[2];
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int fc = m.n[q] / m.parts;
+        wn_w[q]  = part_w * fc + wth_w;
+        cok_w[q] = cin_w && (wth_w < fc);
+    }
+
+    const int row_a = tid >> 3;       /* 0..15 */
+    const int k4_a  = tid & 7;        /* 0..7 (4 E4M3 bytes each = 32 bytes) */
+
+    int lo = 0, hi = m.experts;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (off[mid] <= r0) lo = mid; else hi = mid;
+    }
+
+    for (int e = lo; e < m.experts; ++e) {
+        const int s   = off[e];
+        const int end = min(off[e + 1], live);
+        if (s >= lrend) break;
+        if (end <= r0) continue;
+        const int rs = max(s, r0), re = min(end, lrend);
+        if (re <= rs) continue;
+
+        const int cls = e & 1;
+        const int kc  = m.k[cls];
+        const uint8_t* wbase = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
+        const uint8_t* sbase = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
+
+        if (tid < 16) {
+            const int r = r0 + tid;
+            int t = -1;
+            if (r >= rs && r < re) {
+                const int sv = sorted[r];
+                if (sv >= 0) {
+                    const int tt = m.sorted_a ? r : (sv / m.topk);
+                    if (tt < m.Arows) t = tt;
+                }
+            }
+            sh_ar[tid] = t;
+        }
+        if (half_w == 0) sh_cok[col_w] = cok_w[cls] ? (uint8_t)1 : (uint8_t)0;
+        __syncthreads();
+
+        const uint8_t* wrow_t = wbase + (long)(cok_w[cls] ? wn_w[cls] : 0) * m.wrow[cls];
+        const uint8_t* srow_t = sbase + (long)(cok_w[cls] ? wn_w[cls] : 0) * m.srow[cls];
+        const int ar_a = sh_ar[row_a];
+        const uint8_t* ap_a = (ar_a >= 0) ? (aq + (long)ar_a * m.ar) : nullptr;
+
+        float total[2][4];
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri)
+#pragma unroll
+            for (int ci = 0; ci < 4; ++ci) total[ri][ci] = 0.f;
+
+        for (int k = 0; k < kc; k += 32) {
+            /* Cooperative load of A[16][32] -> sh_a[16][16] (f16x2). */
+            uint32_t a4 = 0u;
+            if (ap_a) __builtin_memcpy(&a4, ap_a + k + 4 * k4_a, 4);
+            const uint32_t h0 = (uint32_t)sh_e4m3_h[a4 & 255u];
+            const uint32_t h1 = (uint32_t)sh_e4m3_h[(a4 >> 8) & 255u];
+            const uint32_t h2 = (uint32_t)sh_e4m3_h[(a4 >> 16) & 255u];
+            const uint32_t h3 = (uint32_t)sh_e4m3_h[a4 >> 24];
+            sh_a[row_a][2 * k4_a]     = h0 | (h1 << 16);
+            sh_a[row_a][2 * k4_a + 1] = h2 | (h3 << 16);
+
+            /* Cooperative load of W[64][32] -> sh_w[64][16] (f16x2) via 8B loads + 256-entry LUT. */
+            uint2 w8 = make_uint2(0u, 0u);
+            if (cok_w[cls]) __builtin_memcpy(&w8, wrow_t + (k >> 1) + 8 * half_w, 8);
+            const int woff = 8 * half_w;
+            sh_w[col_w][woff + 0] = sh_e2m1_h2[w8.x & 255u];
+            sh_w[col_w][woff + 1] = sh_e2m1_h2[(w8.x >> 8) & 255u];
+            sh_w[col_w][woff + 2] = sh_e2m1_h2[(w8.x >> 16) & 255u];
+            sh_w[col_w][woff + 3] = sh_e2m1_h2[w8.x >> 24];
+            sh_w[col_w][woff + 4] = sh_e2m1_h2[w8.y & 255u];
+            sh_w[col_w][woff + 5] = sh_e2m1_h2[(w8.y >> 8) & 255u];
+            sh_w[col_w][woff + 6] = sh_e2m1_h2[(w8.y >> 16) & 255u];
+            sh_w[col_w][woff + 7] = sh_e2m1_h2[w8.y >> 24];
+
+            if (half_w == 0) sh_sb[col_w] = cok_w[cls] ? mx_e8m0(srow_t[k >> 5]) : 0.f;
+            if (tid < 16) sh_act[tid] = (sh_ar[tid] >= 0) ? as[(long)sh_ar[tid] * m.asr + (k >> 7)] : 0.f;
+            __syncthreads();
+
+            float sub[2][4];
+#pragma unroll
+            for (int ri = 0; ri < 2; ++ri)
+#pragma unroll
+                for (int ci = 0; ci < 4; ++ci) sub[ri][ci] = 0.f;
+
+            const int r_base = ty * 2;
+            const int c_base = tx * 4;
+#pragma unroll
+            for (int k2 = 0; k2 < 16; ++k2) {
+                const uint32_t a0 = sh_a[r_base + 0][k2];
+                const uint32_t a1 = sh_a[r_base + 1][k2];
+                const uint32_t wc0 = sh_w[c_base + 0][k2];
+                const uint32_t wc1 = sh_w[c_base + 1][k2];
+                const uint32_t wc2 = sh_w[c_base + 2][k2];
+                const uint32_t wc3 = sh_w[c_base + 3][k2];
+                sub[0][0] = mx_fdot2(sub[0][0], a0, wc0);
+                sub[0][1] = mx_fdot2(sub[0][1], a0, wc1);
+                sub[0][2] = mx_fdot2(sub[0][2], a0, wc2);
+                sub[0][3] = mx_fdot2(sub[0][3], a0, wc3);
+                sub[1][0] = mx_fdot2(sub[1][0], a1, wc0);
+                sub[1][1] = mx_fdot2(sub[1][1], a1, wc1);
+                sub[1][2] = mx_fdot2(sub[1][2], a1, wc2);
+                sub[1][3] = mx_fdot2(sub[1][3], a1, wc3);
+            }
+
+            const float act0 = sh_act[r_base + 0];
+            const float act1 = sh_act[r_base + 1];
+#pragma unroll
+            for (int ci = 0; ci < 4; ++ci) {
+                const float sb = sh_sb[c_base + ci];
+                total[0][ci] += (sub[0][ci] * act0) * sb;
+                total[1][ci] += (sub[1][ci] * act1) * sb;
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            const int r = r0 + ty * 2 + ri;
+            if (r < rs || r >= re) continue;
+            const bool a_ok = sh_ar[ty * 2 + ri] >= 0;
+#pragma unroll
+            for (int ci = 0; ci < 4; ++ci) {
+                const int n = n0 + tx * 4 + ci;
+                if (n < m.N)
+                    y[(long)r * m.yr + n] = (sh_cok[tx * 4 + ci] && a_ok)
+                        ? r2d::f32_to_bf16(total[ri][ci])
+                        : (uint16_t)0;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/* Large-batch / prefill 16x64 r2d::mma kernel (kept for reference / fallback). */
+[[maybe_unused]] __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
     uint16_t* __restrict__ y, MxMeta m) {
@@ -311,7 +523,7 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
  * Each 32-K E8M0 scale group cooperatively loads the 8 activation rows once into LDS (sh_a[8][32])
  * via a 256-entry E4M3 LUT, then each wave multiplies against 4 weight columns decoded via a
  * 16-entry E2M1 LUT in native F32 with exact (sub * act) * sb order. */
-__global__ __launch_bounds__(128) void mx_moe_tiled_f32_kernel(
+[[maybe_unused]] __global__ __launch_bounds__(128) void mx_moe_tiled_f32_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
     uint16_t* __restrict__ y, MxMeta m) {
@@ -864,7 +1076,7 @@ int mx_body(const RadArgs* a, RadStream stream) {
     hipStream_t st = (hipStream_t)stream;
     const bool dec_narrow = m.N <= 2048;
     const long gy_dec = dec_narrow ? (((long)m.N + 3) / 4) : (((long)m.N + 7) / 8);
-    if (m.T <= 128 && m.experts <= 256 && gy_dec >= 1 && gy_dec <= 65535L) {
+    if ((long)m.T <= 4L * (long)m.experts && m.experts <= 256 && gy_dec >= 1 && gy_dec <= 65535L) {
         if (dec_narrow) {
             hipLaunchKernelGGL((mx_moe_decode_kernel<1>),
                                dim3((unsigned)(m.experts + 1), (unsigned)gy_dec), dim3(128), 0, st,
@@ -878,20 +1090,12 @@ int mx_body(const RadArgs* a, RadStream stream) {
                                s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
                                (const int*)off->data, (uint16_t*)y->data, m);
         }
-    } else if ((long)m.T <= 6L * (long)m.experts) {
-        const long gx = ((long)m.T + MX_RM_F32 - 1) / MX_RM_F32;
-        const long gy = ((long)m.N + MX_BN_F32 - 1) / MX_BN_F32;
-        if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return R2D_NO(RAD_E_SHAPE);
-        hipLaunchKernelGGL(mx_moe_tiled_f32_kernel, dim3((unsigned)gx, (unsigned)gy), dim3(128), 0,
-                           st, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
-                           s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
-                           (const int*)off->data, (uint16_t*)y->data, m);
     } else {
         const long gx = ((long)m.T + MX_RM - 1) / MX_RM;
         const long gy = ((long)m.N + MX_BN - 1) / MX_BN;
         if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return R2D_NO(RAD_E_SHAPE);
-        hipLaunchKernelGGL(mx_moe_kernel, dim3((unsigned)gx, (unsigned)gy), dim3(32 * MX_WAVES), 0,
-                           st, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
+        hipLaunchKernelGGL(mx_moe_prefill_fdot2_kernel, dim3((unsigned)gx, (unsigned)gy), dim3(128),
+                           0, st, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                            s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
                            (const int*)off->data, (uint16_t*)y->data, m);
     }

@@ -118,31 +118,56 @@ __global__ __launch_bounds__(256) void wide_res_read_rmsnorm_kernel(
     __syncthreads();
 
     float ss = 0.0f;
-    for (int d = tid; d < n; d += 256) {
-        float acc = 0.0f;
-        for (int s = 0; s < S; ++s)
-            acc += sf[s] * nc_ld(r, (long)m * rr + (long)(s * n + d) * rc, r_bf16 != 0);
-        ss += acc * acc;
-    }
-
-    ss = r2d_wave_sum(ss);
-    if (lane == 0) wsum[wave] = ss;
-    __syncthreads();
-
-    if (wave == 0) {
-        float total_ss = lane < 8 ? wsum[lane] : 0.0f;
-        total_ss = r2d_wave_sum(total_ss);
-        if (lane == 0) wsum[0] = rsqrtf(total_ss / (float)n + eps);
-    }
-    __syncthreads();
-    const float inv = wsum[0];
-
-    for (int d = tid; d < n; d += 256) {
-        float acc = 0.0f;
-        for (int s = 0; s < S; ++s)
-            acc += sf[s] * nc_ld(r, (long)m * rr + (long)(s * n + d) * rc, r_bf16 != 0);
-        const float wv = nc_ld(nw, (long)d * nws, nw_bf16 != 0);
-        nc_st(y, (long)m * yr + (long)d * yc, acc * inv * wv, y_bf16 != 0);
+    if (n <= 6144) {
+        /* Cache the weighted sum in registers (<= 24 floats/thread) so r[m, S*n] is read ONCE. */
+        float vals[24];
+        int k = 0;
+        for (int d = tid; d < n; d += 256, ++k) {
+            float acc = 0.0f;
+            for (int s = 0; s < S; ++s)
+                acc += sf[s] * nc_ld(r, (long)m * rr + (long)(s * n + d) * rc, r_bf16 != 0);
+            vals[k] = acc;
+            ss += acc * acc;
+        }
+        ss = r2d_wave_sum(ss);
+        if (lane == 0) wsum[wave] = ss;
+        __syncthreads();
+        if (wave == 0) {
+            float total_ss = lane < 8 ? wsum[lane] : 0.0f;
+            total_ss = r2d_wave_sum(total_ss);
+            if (lane == 0) wsum[0] = rsqrtf(total_ss / (float)n + eps);
+        }
+        __syncthreads();
+        const float inv = wsum[0];
+        k = 0;
+        for (int d = tid; d < n; d += 256, ++k) {
+            const float wv = nc_ld(nw, (long)d * nws, nw_bf16 != 0);
+            nc_st(y, (long)m * yr + (long)d * yc, vals[k] * inv * wv, y_bf16 != 0);
+        }
+    } else {
+        for (int d = tid; d < n; d += 256) {
+            float acc = 0.0f;
+            for (int s = 0; s < S; ++s)
+                acc += sf[s] * nc_ld(r, (long)m * rr + (long)(s * n + d) * rc, r_bf16 != 0);
+            ss += acc * acc;
+        }
+        ss = r2d_wave_sum(ss);
+        if (lane == 0) wsum[wave] = ss;
+        __syncthreads();
+        if (wave == 0) {
+            float total_ss = lane < 8 ? wsum[lane] : 0.0f;
+            total_ss = r2d_wave_sum(total_ss);
+            if (lane == 0) wsum[0] = rsqrtf(total_ss / (float)n + eps);
+        }
+        __syncthreads();
+        const float inv = wsum[0];
+        for (int d = tid; d < n; d += 256) {
+            float acc = 0.0f;
+            for (int s = 0; s < S; ++s)
+                acc += sf[s] * nc_ld(r, (long)m * rr + (long)(s * n + d) * rc, r_bf16 != 0);
+            const float wv = nc_ld(nw, (long)d * nws, nw_bf16 != 0);
+            nc_st(y, (long)m * yr + (long)d * yc, acc * inv * wv, y_bf16 != 0);
+        }
     }
 }
 
@@ -154,7 +179,16 @@ __global__ __launch_bounds__(256) void wide_res_write_kernel(
     int M, int n, int S, float max_forget,
     long rr, long rc, long ur, long uc, long wls, long rets,
     int r_bf16, int u_bf16) {
-    const long idx = (long)blockIdx.x * 256 + (long)threadIdx.x;
+    __shared__ float sw[8];
+    __shared__ float srho[8];
+    const int tid = (int)threadIdx.x;
+    if (tid < S) {
+        sw[tid]   = 2.0f * nc_sigmoid(wl[(long)tid * wls]);
+        srho[tid] = 1.0f - max_forget * nc_sigmoid(-ret[(long)tid * rets]);
+    }
+    __syncthreads();
+
+    const long idx = (long)blockIdx.x * 256 + (long)tid;
     const long total = (long)M * n;
     if (idx >= total) return;
     const int m = (int)(idx / n);
@@ -162,11 +196,9 @@ __global__ __launch_bounds__(256) void wide_res_write_kernel(
 
     const float uv = nc_ld(u, (long)m * ur + (long)d * uc, u_bf16 != 0);
     for (int s = 0; s < S; ++s) {
-        const float w   = 2.0f * nc_sigmoid(wl[(long)s * wls]);
-        const float rho = 1.0f - max_forget * nc_sigmoid(-ret[(long)s * rets]);
-        const long ri   = (long)m * rr + (long)(s * n + d) * rc;
-        const float rv  = nc_ld(r, ri, r_bf16 != 0);
-        nc_st(r, ri, rho * rv + w * uv, r_bf16 != 0);
+        const long ri  = (long)m * rr + (long)(s * n + d) * rc;
+        const float rv = nc_ld(r, ri, r_bf16 != 0);
+        nc_st(r, ri, srho[s] * rv + sw[s] * uv, r_bf16 != 0);
     }
 }
 
