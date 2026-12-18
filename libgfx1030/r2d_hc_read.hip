@@ -3490,26 +3490,28 @@ __device__ __forceinline__ void hcb_quant_kernel_body(
     const uint2 xv = *(const uint2*)(x + m * xrow + gc);
     const float xf[4] = { bf16w_lo(xv.x), bf16w_hi(xv.x), bf16w_lo(xv.y), bf16w_hi(xv.y) };
 
-    float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
-    am = r2d_wave_max(am);
-    uint32_t qw = 0u;
-    if (i8) {
-        const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
-        if (lane == 0) qs[m * srow + g] = s8;
-        const float inv = 1.0f / s8;
+    if (q) {
+        float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+        am = r2d_wave_max(am);
+        uint32_t qw = 0u;
+        if (i8) {
+            const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+            if (lane == 0) qs[m * srow + g] = s8;
+            const float inv = 1.0f / s8;
 #pragma unroll
-        for (int e = 0; e < 4; ++e)
-            qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
-                  << (8 * e);
-    } else {
-        const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
-        if (lane == 0) qs[m * srow + g] = s8;
-        const float inv = 1.0f / s8;
+            for (int e = 0; e < 4; ++e)
+                qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
+                      << (8 * e);
+        } else {
+            const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
+            if (lane == 0) qs[m * srow + g] = s8;
+            const float inv = 1.0f / s8;
 #pragma unroll
-        for (int e = 0; e < 4; ++e)
-            qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+            for (int e = 0; e < 4; ++e)
+                qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+        }
+        *(uint32_t*)(q + m * qrow + gc) = qw;
     }
-    *(uint32_t*)(q + m * qrow + gc) = qw;
     if (!rq) return;
 
     float r0 = xf[0], r1 = xf[1], r2 = xf[2], r3 = xf[3];
@@ -3765,7 +3767,7 @@ static int hcb_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     P, pslice, pw, S, upp, Nf, xp, xrow, (int)rows, (int)n);
         }
 
-        if (qp)
+        if (qp || rqp)
             hcb_quant_kernel<CH><<<dim3((unsigned)(n / 128), (unsigned)rows), 32, 0, st>>>(
                 xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow, i8);
     };
@@ -3912,11 +3914,12 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t) 
             rq_r < rows || rs_r < rows)
             return R2D_NO(RAD_E_STRIDE);
     }
+    const int i8 = ((q ? q->dtype : (rq ? rq->dtype : 0)) == RAD_I8) ? 1 : 0;
     hc_mix_kernel<<<dim3((unsigned)(n / 128), (unsigned)rows), 128, 0, st>>>(
         Nbuf, ubuf, (uint16_t*)r2d_p(x),
         q ? (uint8_t*)r2d_p(q) : nullptr, q ? (float*)r2d_p(qs) : nullptr,
         rq ? (uint8_t*)r2d_p(rq) : nullptr, rs ? (float*)r2d_p(rs) : nullptr,
-        n, HN, (int)hc, xrow, qrow, srow, (q && q->dtype == RAD_I8) ? 1 : 0);
+        n, HN, (int)hc, xrow, qrow, srow, i8);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
