@@ -579,10 +579,11 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 }
 
 /* ---- Pass 1: decode all IQR weight units once into row-major int8 scratch [N, K] ------------- */
-template <class F>
+template <class F, class CH = R2dUnchained>
 __global__ __launch_bounds__(256)
 void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint32_t nunits,
                              uint32_t rt0) {
+    if constexpr (CH::on) r2d_chain_wait();
     using D = Dec<F>;
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
     if constexpr (!D::MAD) {
@@ -592,14 +593,16 @@ void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint
     }
     const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & (kWave - 1u);
     const uint32_t uid = blockIdx.x * 8u + wave;
-    if (uid >= nunits) return;
-    const uint32_t rt_local = uid / c.nkb, rt = rt0 + rt_local, kb = uid % c.nkb;
-    const typename D::Raw raw = D::fetch(c, rt, kb, lane, true);
-    uint32_t w[16];
-    D::rows(raw, c, 1.0f, w);
-    int8_t* dst = W_out + (size_t)(rt_local * 16u) * K + kb * kBlock + 4u * lane;
+    if (uid < nunits) {
+        const uint32_t rt_local = uid / c.nkb, rt = rt0 + rt_local, kb = uid % c.nkb;
+        const typename D::Raw raw = D::fetch(c, rt, kb, lane, true);
+        uint32_t w[16];
+        D::rows(raw, c, 1.0f, w);
+        int8_t* dst = W_out + (size_t)(rt_local * 16u) * K + kb * kBlock + 4u * lane;
 #pragma unroll
-    for (uint32_t q = 0; q < 16u; ++q) *(uint32_t*)(dst + (size_t)q * K) = w[q];
+        for (uint32_t q = 0; q < 16u; ++q) *(uint32_t*)(dst + (size_t)q * K) = w[q];
+    }
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 /* ---- Pass 2: full-rate non-DPP v_dot4c_i32_i8 prefill GEMM (64x128x64, 8 waves/SIMD) --------- */
@@ -609,13 +612,14 @@ typedef __attribute__((address_space(1))) const iqr_v2u*  iqr_g2u;
 typedef __attribute__((address_space(1))) iqr_v2u*        iqr_g2uw;
 
 
-template <class F, bool SPLIT = false>
+template <class F, bool SPLIT = false, class CH = R2dUnchained>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __restrict__ XS,
                         const int8_t* __restrict__ W_i8, uint16_t* __restrict__ Y,
                         uint32_t M, uint32_t K, uint32_t N, uint32_t x_ld, uint32_t xs_ld,
                         uint32_t n_off, float* __restrict__ partial = nullptr, uint32_t sk = 1u,
                         uint32_t ns = 0u) {
+    if constexpr (CH::on) r2d_chain_wait();
     constexpr bool ROWF = F::SC == kRowF32;
     __shared__ __attribute__((aligned(16))) uint32_t sA[16][64];
     __shared__ __attribute__((aligned(16))) uint32_t sW[16][128];
@@ -798,6 +802,7 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
                 *(float4*)(pp + lc1) = make_float4(v[4], v[5], v[6], v[7]);
             }
         }
+        if constexpr (CH::on) r2d_chain_done();
         return;
     }
 
@@ -841,43 +846,47 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
             }
         }
     }
+    if constexpr (CH::on) r2d_chain_done();
 }
 
-template <class F>
+template <class F, class CH = R2dUnchained>
 __global__ __launch_bounds__(256)
 void iqr_pf_splitk_reduce_kernel(Ctx c, const float* __restrict__ partial, uint16_t* __restrict__ Y,
                                  uint32_t M, uint32_t N, uint32_t ns, uint32_t n_off,
                                  uint32_t sk) {
+    if constexpr (CH::on) r2d_chain_wait();
     constexpr bool ROWF = F::SC == kRowF32;
     const uint32_t c0 = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
     const uint32_t m = blockIdx.y;
-    if (c0 >= ns || m >= M) return;
-
-    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (uint32_t ks = 0u; ks < sk; ++ks) {
-        const float4 p = *(const float4*)(partial + ((size_t)ks * M + m) * ns + c0);
-        s.x += p.x; s.y += p.y; s.z += p.z; s.w += p.w;
+    if (c0 < ns && m < M) {
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint32_t ks = 0u; ks < sk; ++ks) {
+            const float4 p = *(const float4*)(partial + ((size_t)ks * M + m) * ns + c0);
+            s.x += p.x; s.y += p.y; s.z += p.z; s.w += p.w;
+        }
+        if constexpr (ROWF) {
+            const float4 r = *(const float4*)((const float*)c.S + n_off + c0);
+            s.x *= r.x; s.y *= r.y; s.z *= r.z; s.w *= r.w;
+        }
+        *(iqr_g2uw)(Y + (size_t)m * N + n_off + c0) =
+            iqr_v2u{ bf16x2_rne(s.x, s.y), bf16x2_rne(s.z, s.w) };
     }
-    if constexpr (ROWF) {
-        const float4 r = *(const float4*)((const float*)c.S + n_off + c0);
-        s.x *= r.x; s.y *= r.y; s.z *= r.z; s.w *= r.w;
-    }
-    *(iqr_g2uw)(Y + (size_t)m * N + n_off + c0) =
-        iqr_v2u{ bf16x2_rne(s.x, s.y), bf16x2_rne(s.z, s.w) };
+    if constexpr (CH::on) r2d_chain_done();
 }
 
-template <class F>
+template <class F, class CH = R2dUnchained>
 __global__ __launch_bounds__(128)
 void iqr_pf_splitk_reduce_gated_kernel(Ctx c, const float* __restrict__ partial,
                                        uint8_t* __restrict__ q, float* __restrict__ s_out,
                                        uint16_t* __restrict__ yb, uint32_t M, uint32_t n,
                                        uint32_t sk, uint32_t yb_ld, uint32_t q_ld, uint32_t s_ld) {
+    if constexpr (CH::on) r2d_chain_wait();
     constexpr bool ROWF = F::SC == kRowF32;
     const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const uint32_t g = blockIdx.x * 4u + wave;
     const uint32_t m = blockIdx.y;
     const uint32_t n_groups = n / 128u;
-    if (g >= n_groups || m >= M) return;
+    if (g < n_groups && m < M) {
 
     const uint32_t c0 = g * 128u + lane * 4u;
     const uint32_t N = 2u * n;
@@ -917,6 +926,8 @@ void iqr_pf_splitk_reduce_gated_kernel(Ctx c, const float* __restrict__ partial,
     if (lane == 0u) s_out[(size_t)m * s_ld + g] = sc;
     const uint32_t pk = q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
     *(uint32_t*)(q + (size_t)m * q_ld + c0) = pk;
+    }
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 /* libr4d's measurement: the GEMV wins at one token on every width and at two on 2- and 3-bit
@@ -941,7 +952,7 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
     const bool wide = N >= 2048u;
     Operands gc = g;
     gc.chain = g.chain && M <= 64u;   /* r2d_chain.h's decode heights */
-    if (M >= 64u && (N % 128u) == 0u && g.K >= kFK && (g.K % kFK) == 0 && !g.chain &&
+    if (M >= 33u && (N % 128u) == 0u && g.K >= kFK && (g.K % kFK) == 0 &&
         g.scratch && g.scratch_bytes >= (long long)align256(128LL * g.K)) {
         const uint32_t n_cap = (uint32_t)(((64ull << 20) / (size_t)g.K) & ~127ull);
         const uint32_t n_buf = (uint32_t)((((size_t)g.scratch_bytes) / (size_t)g.K) & ~127ull);
@@ -951,47 +962,51 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
             const long long w_bytes = align256((long long)n_chunk * g.K);
             float* partial = (float*)((char*)g.scratch + w_bytes);
             const long long p_avail = g.scratch_bytes > w_bytes ? g.scratch_bytes - w_bytes : 0;
-            for (uint32_t n0 = 0u; n0 < N; n0 += n_chunk) {
-                const uint32_t ns = std::min(n_chunk, N - n0);
-                const uint32_t nunits = (ns / 16u) * c.nkb;
-                rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F>), dim3((nunits + 7u) / 8u),
-                              dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits, n0 / 16u);
-                if (rc != RAD_OK) break;
-                uint32_t sk = iqr_pf_sk(M, ns, c.nkb);
-                if (sk > 1u && p_avail < align256((long long)sk * M * ns * (long long)sizeof(float)))
-                    sk = 1u;
-                if (sk > 1u) {
-                    const dim3 pgrid(ns / 128u, (M + 63u) / 64u, sk);
-                    rc = R2D_EMIT(stream, (iqr_pf_dot4_kernel<F, true>), pgrid, dim3(256), 0, c, x,
-                                  xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0, partial, sk,
-                                  ns);
+            auto pf_emit = [&](auto ch_tag) -> int {
+                using CH = decltype(ch_tag);
+                for (uint32_t n0 = 0u; n0 < N; n0 += n_chunk) {
+                    const uint32_t ns = std::min(n_chunk, N - n0);
+                    const uint32_t nunits = (ns / 16u) * c.nkb;
+                    rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F, CH>), dim3((nunits + 7u) / 8u),
+                                  dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits, n0 / 16u);
                     if (rc != RAD_OK) break;
-                    if (gout && n_chunk == N) {
-                        const uint32_t n_half = N / 2u;
-                        const dim3 rgrid(((n_half / 128u) + 3u) / 4u, M);
-                        rc = R2D_EMIT(stream, (iqr_pf_splitk_reduce_gated_kernel<F>), rgrid,
-                                      dim3(128), 0, c, partial, gout->q, gout->sc, gout->yb, M,
-                                      n_half, sk, gout->yb_ld, gout->q_ld, gout->s_ld);
-                        if (rc == RAD_OK && hipGetLastError() == hipSuccess) {
-                            if (fused_done) *fused_done = true;
-                            return RAD_OK;
+                    uint32_t sk = iqr_pf_sk(M, ns, c.nkb);
+                    if (sk > 1u && p_avail < align256((long long)sk * M * ns * (long long)sizeof(float)))
+                        sk = 1u;
+                    if (sk > 1u) {
+                        const dim3 pgrid(ns / 128u, (M + 63u) / 64u, sk);
+                        rc = R2D_EMIT(stream, (iqr_pf_dot4_kernel<F, true, CH>), pgrid, dim3(256), 0, c, x,
+                                      xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0, partial, sk,
+                                      ns);
+                        if (rc != RAD_OK) break;
+                        if (gout && n_chunk == N) {
+                            const uint32_t n_half = N / 2u;
+                            const dim3 rgrid(((n_half / 128u) + 3u) / 4u, M);
+                            rc = R2D_EMIT(stream, (iqr_pf_splitk_reduce_gated_kernel<F, CH>), rgrid,
+                                          dim3(128), 0, c, partial, gout->q, gout->sc, gout->yb, M,
+                                          n_half, sk, gout->yb_ld, gout->q_ld, gout->s_ld);
+                            if (rc == RAD_OK && hipGetLastError() == hipSuccess) {
+                                if (fused_done) *fused_done = true;
+                                return RAD_OK;
+                            }
+                            return R2D_NO(RAD_E_DEVICE);
+                        } else {
+                            const dim3 rgrid(((ns / 4u) + 255u) / 256u, M);
+                            rc = R2D_EMIT(stream, (iqr_pf_splitk_reduce_kernel<F, CH>), rgrid, dim3(256), 0,
+                                          c, partial, y, M, N, ns, n0, sk);
+                            if (rc != RAD_OK) break;
                         }
-                        return R2D_NO(RAD_E_DEVICE);
                     } else {
-                        const dim3 rgrid(((ns / 4u) + 255u) / 256u, M);
-                        rc = R2D_EMIT(stream, (iqr_pf_splitk_reduce_kernel<F>), rgrid, dim3(256), 0,
-                                      c, partial, y, M, N, ns, n0, sk);
+                        const dim3 pgrid(ns / 128u, (M + 63u) / 64u);
+                        rc = R2D_EMIT(stream, (iqr_pf_dot4_kernel<F, false, CH>), pgrid, dim3(256), 0, c, x,
+                                      xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0, nullptr, 1u,
+                                      0u);
                         if (rc != RAD_OK) break;
                     }
-                } else {
-                    const dim3 pgrid(ns / 128u, (M + 63u) / 64u);
-                    rc = R2D_EMIT(stream, (iqr_pf_dot4_kernel<F, false>), pgrid, dim3(256), 0, c, x,
-                                  xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0, nullptr, 1u,
-                                  0u);
-                    if (rc != RAD_OK) break;
                 }
-            }
-            return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+                return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+            };
+            return gc.chain ? pf_emit(r4dchain{}) : pf_emit(R2dUnchained{});
         }
     }
     if (M <= gemv_max<F>()) {
