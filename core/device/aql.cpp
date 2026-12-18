@@ -6247,7 +6247,9 @@ hipError_t hipLaunchKernel(const void* f, dim3 g, dim3 b, void** args, size_t sh
         g_hip_streams_used.store(true, std::memory_order_relaxed);
         return real().launch ? real().launch(f, g, b, args, shm, st) : hipErrorNotSupported;
     }
-    const uint8_t fence = t_next_fence | (t_peer ? (kFenceAcquireSystem | kFenceReleaseSystem) : 0);
+    const uint8_t fence = (t_next_fence & kFenceOverridePeer)
+        ? (uint8_t)(t_next_fence & (kFenceAcquireSystem | kFenceReleaseSystem))
+        : (uint8_t)(t_next_fence | (t_peer ? (kFenceAcquireSystem | kFenceReleaseSystem) : 0));
     t_next_fence = 0;
     std::string why;
     KernelRec* k = kernel_for(f, s->ord, &why);
@@ -6328,6 +6330,7 @@ hipError_t hipEventRecord(hipEvent_t e, hipStream_t st) {
 }
 
 int rad_aql_owns_stream(void* st) { return ours(st) ? 1 : 0; }
+void rad_aql_set_next_fence(uint8_t f) { t_next_fence = f; }
 
 hipError_t hipStreamWaitEvent(hipStream_t st, hipEvent_t e, unsigned flags) {
     if (!ours(st)) return real().wait_ev ? real().wait_ev(st, e, flags) : hipErrorNotSupported;

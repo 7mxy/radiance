@@ -346,7 +346,7 @@ __global__ __launch_bounds__(512) void r2d_ar_gather4_push_kernel(
     const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
     int4* dst = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
     for (int k = start + tid; k < end; k += 512)
-      dst[k] = in4[r2d_g_src_ws(k, row16, n16, sp16)];
+      r2d_ar_store_nt_i4(&dst[k], r2d_ar_load_nt_i4(&in4[r2d_g_src_ws(k, row16, n16, sp16)]));
   }
 }
 
@@ -407,7 +407,8 @@ __global__ __launch_bounds__(512) void r2d_ar_gather4_place_kernel(
     const int k0 = r2d_g_src_ws(k, row16, n16, sp16);
 #pragma unroll
     for (int r = 0; r < 4; ++r)
-      out4[r2d_g_dst_ws(k, row16, n16, r, dp16)] = src[r][r == rank ? k0 : k];
+      out4[r2d_g_dst_ws(k, row16, n16, r, dp16)] =
+          (r == rank) ? src[r][k0] : r2d_ar_load_nt_i4(&src[r][k]);
   }
 }
 
@@ -475,15 +476,18 @@ extern "C" void r2d_ar_gather_4rank_coarse(
     if (err != hipSuccess)
       throw std::runtime_error(std::string("all_gather coarse: ") + hipGetErrorString(err));
   };
+  r2d_ar_aql_next_fence(st, kR2dArFenceRelSys);
   r2d_ar_gather4_push_kernel<<<nb, 512, 0, st>>>(
       (const int4*)inp, peers, (const unsigned int*)seq_ctrs, n16, (int)slot_stride16,
       (int)rank, row16, sp16);
   chk_launch();
   r2d_ar_hip_sys_fence(st);
+  r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
   r2d_ar_gather4_barrier_kernel<<<1, 32, 0, st>>>(
       peers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank, (long long*)gate);
   chk_launch();
   r2d_ar_hip_sys_fence(st);
+  r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
   r2d_ar_gather4_place_kernel<<<nb, 512, 0, st>>>(
       (const int4*)inp, (const int4*)my_scratch, (int4*)out,
       (const unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank, row16, dp16, sp16);
@@ -517,7 +521,7 @@ __global__ __launch_bounds__(512) void r2d_ar_gather4_pack_push_kernel(
       const int lo = start > s0 ? start : s0;
       const int hi = end < s1 ? end : s1;
       const int4* src = pk.in[s];
-      for (int k = lo + tid; k < hi; k += 512) dst[k] = src[k - s0];
+      for (int k = lo + tid; k < hi; k += 512) r2d_ar_store_nt_i4(&dst[k], r2d_ar_load_nt_i4(&src[k - s0]));
     }
   }
 }
@@ -551,7 +555,8 @@ __global__ __launch_bounds__(512) void r2d_ar_gather4_pack_place_kernel(
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
         if (r == rank && self_in_place) continue;
-        out[(size_t)r * len + rel] = (r == rank) ? in_self[rel] : pbase[r][k];
+        out[(size_t)r * len + rel] =
+            (r == rank) ? in_self[rel] : r2d_ar_load_nt_i4(&pbase[r][k]);
       }
     }
   }
@@ -617,14 +622,17 @@ extern "C" void r2d_ar_gather_pack_4rank_coarse(
     if (err != hipSuccess)
       throw std::runtime_error(std::string("all_gather_pack coarse: ") + hipGetErrorString(err));
   };
+  r2d_ar_aql_next_fence(st, kR2dArFenceRelSys);
   r2d_ar_gather4_pack_push_kernel<<<nb, 512, 0, st>>>(
       pk, peers, (const unsigned int*)seq_ctrs, (int)slot_stride16, (int)rank);
   chk_launch();
   r2d_ar_hip_sys_fence(st);
+  r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
   r2d_ar_gather4_barrier_kernel<<<1, 32, 0, st>>>(
       peers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank, (long long*)gate);
   chk_launch();
   r2d_ar_hip_sys_fence(st);
+  r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
   r2d_ar_gather4_pack_place_kernel<<<nb, 512, 0, st>>>(
       pk, (const int4*)my_scratch, (const unsigned int*)seq_ctrs, (int)slot_stride16, (int)rank);
   chk_launch();

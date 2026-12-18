@@ -2585,7 +2585,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     auto rp  = [&](int64_t p) { return r0(p) + (int64_t)g.rank * sr(p); };
     auto issue_rs = [&](int64_t p) {
         const int64_t nn = rn_pad(p);
-        RAD_ISSUE_N(c, p == 0 ? m.op_rs_ov : m.op_rs_fast, nn * g.n_embd,
+        RAD_ISSUE_N(c, m.op_rs_ov, nn * g.n_embd,
                     brow_slice(m.a_x.x, r0(p), nn, g.n_embd),
                     brow_slice(m.b_sp_x, sp0(p), sr(p), g.n_embd));
     };

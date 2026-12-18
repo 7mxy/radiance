@@ -69,7 +69,7 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
  *
  * Extra fence scope for the next dispatch on this thread, beyond the agent scope every kernel
  * gets. Set by the backend around its own blits; cleared by the dispatch that consumes it. */
-enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2 };
+enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2, kFenceOverridePeer = 4 };
 
 /* ------------------------------------------------------------------ test hooks */
 

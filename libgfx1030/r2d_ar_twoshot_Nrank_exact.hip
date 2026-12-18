@@ -435,7 +435,7 @@ __global__ __launch_bounds__(512) void r2d_ar_ts4_exact_push1_kernel(
     const int p = (owner < rank) ? owner : (owner - 1);
     const int4* s1 = in4 + (size_t)owner * sh;
     int4* dst = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
-    for (int k = w0 + tid; k < w1; k += 512) dst[k] = s1[k];
+    for (int k = w0 + tid; k < w1; k += 512) r2d_ar_store_nt_i4(&dst[k], s1[k]);
   }
 }
 
@@ -475,7 +475,7 @@ __global__ __launch_bounds__(512) void r2d_ar_ts4_exact_reduce_push2_kernel(
       for (int l = 0; l < LANES; ++l) acc[l] = 0.0f;
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
-        const int4 v = src[r][k];
+        const int4 v = (r == rank) ? src[r][k] : r2d_ar_load_nt_i4(&src[r][k]);
         const T* pv = reinterpret_cast<const T*>(&v);
 #pragma unroll
         for (int l = 0; l < LANES; ++l) acc[l] += r2d_ar_to_f(pv[l]);
@@ -492,7 +492,7 @@ __global__ __launch_bounds__(512) void r2d_ar_ts4_exact_reduce_push2_kernel(
       const int dst_rank = rank ^ step;
       const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
       int4* dstB = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16 + sh;
-      if (tid < cnt) dstB[k0 + tid] = s_out[tid];
+      if (tid < cnt) r2d_ar_store_nt_i4(&dstB[k0 + tid], s_out[tid]);
     }
     __syncthreads();
   }
@@ -518,7 +518,7 @@ __global__ __launch_bounds__(512) void r2d_ar_ts4_exact_assemble_kernel(
     const int4* srcB =
         my_base + ((size_t)parity * 4 + owner) * (size_t)slot_stride16 + sh;
     int4* dst = out4 + (size_t)owner * sh;
-    for (int k = w0 + tid; k < w1; k += 512) dst[k] = srcB[k];
+    for (int k = w0 + tid; k < w1; k += 512) dst[k] = r2d_ar_load_nt_i4(&srcB[k]);
   }
 }
 
@@ -577,20 +577,25 @@ void r2d_ar_twoshot_4rank_exact_coarse(long peer_scratch0, long peer_scratch1, l
   hipStream_t st = (hipStream_t)stream;
 #define R2D_TS4_EXACT_C_LAUNCH(T, LN)                                                            \
   do {                                                                                           \
+    r2d_ar_aql_next_fence(st, kR2dArFenceRelSys);                                                \
     r2d_ar_ts4_exact_push1_kernel<<<nb, 512, 0, st>>>(                                           \
         (const int4*)inp, peers, (const unsigned int*)seq_ctrs, sh, (int)slot_stride16,          \
         (int)rank);                                                                              \
     r2d_ar_hip_sys_fence(st);                                                                    \
+    r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                                 \
     r2d_ar_ts4_exact_barrier1_kernel<<<1, 32, 0, st>>>(                                          \
         peers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank);                     \
     r2d_ar_hip_sys_fence(st);                                                                    \
+    r2d_ar_aql_next_fence(st, kR2dArFenceBothSys);                                               \
     r2d_ar_ts4_exact_reduce_push2_kernel<T, LN><<<nb, 512, 0, st>>>(                             \
         (const int4*)inp, peers, (const int4*)my_scratch, (int4*)out,                            \
         (const unsigned int*)seq_ctrs, sh, (int)slot_stride16, (int)rank);                       \
     r2d_ar_hip_sys_fence(st);                                                                    \
+    r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                                 \
     r2d_ar_ts4_exact_barrier2_kernel<<<1, 32, 0, st>>>(                                          \
         peers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank, (long long*)gate);    \
     r2d_ar_hip_sys_fence(st);                                                                    \
+    r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);                                                \
     r2d_ar_ts4_exact_assemble_kernel<<<nb, 512, 0, st>>>(                                        \
         (const int4*)my_scratch, (int4*)out, (const unsigned int*)seq_ctrs, sh,                  \
         (int)slot_stride16, (int)rank);                                                          \
@@ -697,21 +702,26 @@ void r2d_ar_twoshot_4rank_exact_coded_coarse(long peer_scratch0, long peer_scrat
   }
 
   hipStream_t st = (hipStream_t)stream;
+  r2d_ar_aql_next_fence(st, kR2dArFenceRelSys);
   r2d_coded4::coded4_coarse_push1_kernel<<<nb, 512, 0, st>>>(
       (const int4*)inp, peers, (const unsigned int*)seq_ctrs, sh, slot_stride_bytes,
       base_off, shad_off, (int)rank);
   r2d_ar_hip_sys_fence(st);
+  r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
   r2d_ar_ts4_exact_barrier1_kernel<<<1, 32, 0, st>>>(
       bpeers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank);
   r2d_ar_hip_sys_fence(st);
+  r2d_ar_aql_next_fence(st, kR2dArFenceBothSys);
   r2d_coded4::coded4_coarse_reduce2_kernel<<<nb, 512, 0, st>>>(
       (const int4*)inp, peers, (const char*)my_scratch, (int4*)out,
       (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off,
       (int)rank);
   r2d_ar_hip_sys_fence(st);
+  r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
   r2d_ar_ts4_exact_barrier2_kernel<<<1, 32, 0, st>>>(
       bpeers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank, (long long*)gate);
   r2d_ar_hip_sys_fence(st);
+  r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
   r2d_coded4::coded4_coarse_assemble_kernel<<<nb, 512, 0, st>>>(
       (const char*)my_scratch, (int4*)out, (const unsigned int*)seq_ctrs, sh,
       slot_stride_bytes, base_off, shad_off, b_off, (int)rank);
@@ -782,13 +792,16 @@ void r2d_ar_rs_4rank_exact_coded_coarse(long peer_scratch0, long peer_scratch1,
   }
 
   hipStream_t st = (hipStream_t)stream;
+  r2d_ar_aql_next_fence(st, kR2dArFenceRelSys);
   r2d_coded4::coded4_coarse_push1_kernel<<<nb, 512, 0, st>>>(
       (const int4*)inp, peers, (const unsigned int*)seq_ctrs, sh, slot_stride_bytes,
       base_off, shad_off, (int)rank);
   r2d_ar_hip_sys_fence(st);
+  r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
   r2d_ar_ts4_exact_barrier1_kernel<<<1, 32, 0, st>>>(
       bpeers, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)rank, (long long*)gate);
   r2d_ar_hip_sys_fence(st);
+  r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
   r2d_coded4::coded4_coarse_reduce_local_kernel<<<nb, 512, 0, st>>>(
       (const int4*)inp, (const char*)my_scratch, (int4*)out,
       (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, (int)rank);

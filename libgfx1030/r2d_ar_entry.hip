@@ -1008,7 +1008,7 @@ extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
-    const int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 16 : 48);
+    const int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 8 : 16);
     const long gate = link_gate(a);
     R2D_TRY("ar_gather_pack_4rank_coarse",
         r2d_ar_gather_pack_4rank_coarse(
@@ -1037,7 +1037,7 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
-    const int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 16 : 48);
+    const int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 8 : 16);
     const long gate = link_gate(a);
     R2D_TRY("ar_rs_4rank_exact_coded_coarse",
         r2d_ar_rs_4rank_exact_coded_coarse(
@@ -1199,7 +1199,7 @@ static int launch_4rank_exact_twoshot(const RadArgs* a, const ArCall& c, RadStre
         r2d_cfg_ar(a, &cfgv);
         if (r2d_geti_or(a, "coded", 1) != 0 &&
             r2d_ar_twoshot_coded_ok(c.numel, in->dtype, 4, in->slot16, weights)) {
-            int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 16 : 48);
+            int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 8 : 16);
             R2D_TRY("ar_twoshot_4rank_exact_coded_coarse",
                 r2d_ar_twoshot_4rank_exact_coded_coarse(
                     in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],

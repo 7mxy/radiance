@@ -547,24 +547,24 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
       auto enc_t = [&](int t, unsigned& b32) -> Coded4Enc {
         const int g = c * kCg + t * kGpw + gw;
         const bool live = (g < g_len);
-        const int4 v = live ? src[(size_t)g * kLpg + lig] : make_int4(0, 0, 0, 0);
+        const int4 v = live ? r2d_ar_load_nt_i4(&src[(size_t)g * kLpg + lig]) : make_int4(0, 0, 0, 0);
         Coded4Enc e = coded4_enc_dpp(v, live);
         b32 = pack_wave_bases(e.base);
         if (live && e.base == 0xFFu) {
           e.w[0] = (unsigned)v.x; e.w[1] = (unsigned)v.y; e.w[2] = (unsigned)v.z;
-          dst_spill[((size_t)c * 4 + t) * kWave + lane] = (unsigned)v.w;
+          r2d_ar_store_nt_u1(&dst_spill[((size_t)c * 4 + t) * kWave + lane], (unsigned)v.w);
         }
         return e;
       };
       unsigned b0, b1, b2, b3;
       const Coded4Enc e0 = enc_t(0, b0);
       const Coded4Enc e1 = enc_t(1, b1);
-      dst_pay[cbase + 0 * kWave] = make_uint4(e0.w[0], e0.w[1], e0.w[2], e1.w[0]);
+      r2d_ar_store_nt_u4(&dst_pay[cbase + 0 * kWave], make_uint4(e0.w[0], e0.w[1], e0.w[2], e1.w[0]));
       const Coded4Enc e2 = enc_t(2, b2);
-      dst_pay[cbase + 1 * kWave] = make_uint4(e1.w[1], e1.w[2], e2.w[0], e2.w[1]);
+      r2d_ar_store_nt_u4(&dst_pay[cbase + 1 * kWave], make_uint4(e1.w[1], e1.w[2], e2.w[0], e2.w[1]));
       const Coded4Enc e3 = enc_t(3, b3);
-      dst_pay[cbase + 2 * kWave] = make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]);
-      if (lane == 0) dst_base[c] = make_uint4(b0, b1, b2, b3);
+      r2d_ar_store_nt_u4(&dst_pay[cbase + 2 * kWave], make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]));
+      if (lane == 0) r2d_ar_store_nt_u4(&dst_base[c], make_uint4(b0, b1, b2, b3));
     }
   }
 }
@@ -618,13 +618,13 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
     const long cbase = (long)c * (kNu4 * kWave) + lane;
     uint4 pbase[NPEERS];
 #pragma unroll
-    for (int p = 0; p < NPEERS; ++p) pbase[p] = peer_base[peers.rank[p]][c];
+    for (int p = 0; p < NPEERS; ++p) pbase[p] = r2d_ar_load_nt_u4(&peer_base[peers.rank[p]][c]);
 
     auto push_u4 = [&](int u, uint4 q) {
 #pragma unroll
       for (int i = 0; i < NPEERS; ++i) {
         const int p = (i + rank) % NPEERS;
-        ((uint4*)pslot[p])[cbase + u * kWave] = q;
+        r2d_ar_store_nt_u4(&((uint4*)pslot[p])[cbase + u * kWave], q);
       }
     };
 
@@ -649,7 +649,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
                                 (t == 2) ? pbase[pi].z : pbase[pi].w;
             const unsigned base = (bw >> (gw * 8)) & 0xFFu;
             if (base == 0xFFu) {
-              v = make_int4((int)w0[pi], (int)w1[pi], (int)w2[pi], (int)peer_spill[r][sh_idx]);
+              v = make_int4((int)w0[pi], (int)w1[pi], (int)w2[pi], (int)r2d_ar_load_nt_u1(&peer_spill[r][sh_idx]));
             } else {
               v = coded4_dec_fast(w0[pi], w1[pi], w2[pi], base);
             }
@@ -667,7 +667,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
 #pragma unroll
         for (int i = 0; i < NPEERS; ++i) {
           const int p = (i + rank) % NPEERS;
-          ((unsigned int*)(pslot[p] + shad_off_bytes))[sh_idx] = (unsigned)o.w;
+          r2d_ar_store_nt_u1(&((unsigned int*)(pslot[p] + shad_off_bytes))[sh_idx], (unsigned)o.w);
         }
       }
       return e;
@@ -678,8 +678,8 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
     unsigned b0, b1, b2, b3;
 #pragma unroll
     for (int p = 0; p < NPEERS; ++p) {
-      qA[p] = peer_pay[peers.rank[p]][cbase + 0 * kWave];
-      qB[p] = peer_pay[peers.rank[p]][cbase + 1 * kWave];
+      qA[p] = r2d_ar_load_nt_u4(&peer_pay[peers.rank[p]][cbase + 0 * kWave]);
+      qB[p] = r2d_ar_load_nt_u4(&peer_pay[peers.rank[p]][cbase + 1 * kWave]);
     }
     for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].x; w1[p] = qA[p].y; w2[p] = qA[p].z; }
     const Coded4Enc e0 = do_t(0, w0, w1, w2, b0);
@@ -687,7 +687,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
     const Coded4Enc e1 = do_t(1, w0, w1, w2, b1);
     push_u4(0, make_uint4(e0.w[0], e0.w[1], e0.w[2], e1.w[0]));
 #pragma unroll
-    for (int p = 0; p < NPEERS; ++p) qA[p] = peer_pay[peers.rank[p]][cbase + 2 * kWave];
+    for (int p = 0; p < NPEERS; ++p) qA[p] = r2d_ar_load_nt_u4(&peer_pay[peers.rank[p]][cbase + 2 * kWave]);
     for (int p = 0; p < NPEERS; ++p) { w0[p] = qB[p].z; w1[p] = qB[p].w; w2[p] = qA[p].x; }
     const Coded4Enc e2 = do_t(2, w0, w1, w2, b2);
     push_u4(1, make_uint4(e1.w[1], e1.w[2], e2.w[0], e2.w[1]));
@@ -699,7 +699,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
 #pragma unroll
       for (int i = 0; i < NPEERS; ++i) {
         const int p = (i + rank) % NPEERS;
-        ((uint4*)(pslot[p] + base_off_bytes))[c] = bu;
+        r2d_ar_store_nt_u4(&((uint4*)(pslot[p] + base_off_bytes))[c], bu);
       }
     }
   }
@@ -738,7 +738,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
     int4* dst = out4 + (size_t)sh.off[owner] * kLpg;
     for (int c = cA + wid; c < cE; c += nwarp) {
       const long cbase = (long)c * (kNu4 * kWave) + lane;
-      const uint4 bu = src_base[c];
+      const uint4 bu = r2d_ar_load_nt_u4(&src_base[c]);
       auto dec_t = [&](int t, unsigned bw, unsigned int w0, unsigned int w1, unsigned int w2) {
         const int g = c * kCg + t * kGpw + gw;
         if (g < g_len) {
@@ -746,18 +746,18 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
           int4 v;
           if (base == 0xFFu) {
             v = make_int4((int)w0, (int)w1, (int)w2,
-                          (int)src_spill[((size_t)c * 4 + t) * kWave + lane]);
+                          (int)r2d_ar_load_nt_u1(&src_spill[((size_t)c * 4 + t) * kWave + lane]));
           } else {
             v = coded4_dec_fast(w0, w1, w2, base);
           }
           dst[(size_t)g * kLpg + lig] = v;
         }
       };
-      const uint4 q0 = src_pay[cbase + 0 * kWave];
-      const uint4 q1 = src_pay[cbase + 1 * kWave];
+      const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase + 0 * kWave]);
+      const uint4 q1 = r2d_ar_load_nt_u4(&src_pay[cbase + 1 * kWave]);
       dec_t(0, bu.x, q0.x, q0.y, q0.z);
       dec_t(1, bu.y, q0.w, q1.x, q1.y);
-      const uint4 q2 = src_pay[cbase + 2 * kWave];
+      const uint4 q2 = r2d_ar_load_nt_u4(&src_pay[cbase + 2 * kWave]);
       dec_t(2, bu.z, q1.z, q1.w, q2.x);
       dec_t(3, bu.w, q2.y, q2.z, q2.w);
     }
@@ -809,7 +809,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
     const long cbase = (long)c * (kNu4 * kWave) + lane;
     uint4 pbase[NPEERS];
 #pragma unroll
-    for (int p = 0; p < NPEERS; ++p) pbase[p] = peer_base[peer_ranks[p]][c];
+    for (int p = 0; p < NPEERS; ++p) pbase[p] = r2d_ar_load_nt_u4(&peer_base[peer_ranks[p]][c]);
 
     auto do_t = [&](int t, const unsigned int w0[NPEERS], const unsigned int w1[NPEERS],
                     const unsigned int w2[NPEERS]) {
@@ -831,7 +831,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
                               (t == 2) ? pbase[pi].z : pbase[pi].w;
           const unsigned base = (bw >> (gw * 8)) & 0xFFu;
           if (base == 0xFFu) {
-            v = make_int4((int)w0[pi], (int)w1[pi], (int)w2[pi], (int)peer_spill[r][sh_idx]);
+            v = make_int4((int)w0[pi], (int)w1[pi], (int)w2[pi], (int)r2d_ar_load_nt_u1(&peer_spill[r][sh_idx]));
           } else {
             v = coded4_dec_fast(w0[pi], w1[pi], w2[pi], base);
           }
@@ -845,15 +845,15 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce_local_kernel(
     unsigned int w0[NPEERS], w1[NPEERS], w2[NPEERS];
 #pragma unroll
     for (int p = 0; p < NPEERS; ++p) {
-      qA[p] = peer_pay[peer_ranks[p]][cbase + 0 * kWave];
-      qB[p] = peer_pay[peer_ranks[p]][cbase + 1 * kWave];
+      qA[p] = r2d_ar_load_nt_u4(&peer_pay[peer_ranks[p]][cbase + 0 * kWave]);
+      qB[p] = r2d_ar_load_nt_u4(&peer_pay[peer_ranks[p]][cbase + 1 * kWave]);
     }
     for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].x; w1[p] = qA[p].y; w2[p] = qA[p].z; }
     do_t(0, w0, w1, w2);
     for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].w; w1[p] = qB[p].x; w2[p] = qB[p].y; }
     do_t(1, w0, w1, w2);
 #pragma unroll
-    for (int p = 0; p < NPEERS; ++p) qA[p] = peer_pay[peer_ranks[p]][cbase + 2 * kWave];
+    for (int p = 0; p < NPEERS; ++p) qA[p] = r2d_ar_load_nt_u4(&peer_pay[peer_ranks[p]][cbase + 2 * kWave]);
     for (int p = 0; p < NPEERS; ++p) { w0[p] = qB[p].z; w1[p] = qB[p].w; w2[p] = qA[p].x; }
     do_t(2, w0, w1, w2);
     for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].y; w1[p] = qA[p].z; w2[p] = qA[p].w; }
