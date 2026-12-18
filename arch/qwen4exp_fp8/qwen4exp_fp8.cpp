@@ -1165,7 +1165,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * activation by 256 bytes, which on Flash-Next at four ranks slows the MoE gather by 73 % and
      * a prefill by 3 %. Every step that reads it rewrites it (pipe_bounds). */
     if (m.span_on)
-        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {16});
+        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {24});
     /* Under a span every connection reads a step wider than a pass a pass at a time
      * (HyperConn::read_pieces, and the pipelined step's own reads), so the reads are declared no
      * wider than a pass and their scratch is sized for that band. */
@@ -2523,6 +2523,20 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
                         rad_memcpy_async(d + 9, sp1p, 2 * sizeof(int32_t), s) != RAD_OK)
                         return nullptr;
                 }
+                const int64_t ph = m.ple.c.hist();
+                if (m.ple_layer >= 0 && ph > 0) {
+                    const int64_t ple_l0 = (m.g.rank == 0) ? sr0 : (sr0 + ph);
+                    const int64_t ple_l1 = (sr1v > 0) ? (sr1v + ph) : 1;
+                    const int32_t* p0 = pair_for(ple_l0);
+                    const int32_t* p1 = pair_for(ple_l1);
+                    const int32_t* ph_p = pair_for(ph);
+                    if (p0 && p1 && ph_p) {
+                        if (rad_memcpy_async(d + 16, p0, 2 * sizeof(int32_t), s) != RAD_OK ||
+                            rad_memcpy_async(d + 18, p1, 2 * sizeof(int32_t), s) != RAD_OK ||
+                            rad_memcpy_async(d + 20, ph_p, 2 * sizeof(int32_t), s) != RAD_OK)
+                            return nullptr;
+                    }
+                }
             }
         }
         const Layer* ql = nullptr;
@@ -3019,7 +3033,18 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             }
         }
         if (ple_next) {
-            m.ple.step(c, batch);
+            const int64_t ph = m.ple.c.hist();
+            const bool can_sp_ple = sp_hc_ok && li + 1 == sp_start && !nx->full &&
+                                    pcu != nullptr && ph > 0 && sr(0) >= ph &&
+                                    r0(1) >= ph && T >= ph &&
+                                    (sr(0) + ph) <= m.piece_rows && (sr(1) + ph) <= m.piece_rows &&
+                                    (batch->ckpt_cut <= 0 || batch->ckpt_cut >= ph);
+            if (can_sp_ple) {
+                m.ple.step_sp(c, batch, rp(0), sr(0), rp(1), sr(1),
+                              pcu + 16, pcu + 18, pcu + 20, pcu + 0);
+            } else {
+                m.ple.step(c, batch);
+            }
             if (sp_hc_ok && li + 1 == sp_start && !nx->full) {
                 ArPieces nx_pc{};
                 nx_pc.rows = R; nx_pc.done = mix_ar_piece; nx_pc.cu = gcu; nx_pc.cu_ck = gcu_ck;
