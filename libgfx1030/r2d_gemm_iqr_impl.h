@@ -1347,7 +1347,7 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                     }
                 } else {
                     const uint32_t g128 = (ns / 128u) * ((M + 127u) / 128u);
-                    if (M >= 128u && ns >= 3072u && ns <= 4096u && g128 >= 108u) {
+                    if (M >= 128u && g128 >= 108u) {
                         const dim3 pgrid(ns / 128u, (M + 127u) / 128u);
                         rc = R2D_EMIT(stream, (iqr_pf_dot4_128_kernel<F, CH>), pgrid, dim3(256), 0,
                                       c, x, xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0);
@@ -1407,7 +1407,7 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                         }
                     } else {
                         const uint32_t g128 = (ns / 128u) * ((M + 127u) / 128u);
-                        if (M >= 128u && ns >= 3072u && ns <= 4096u && g128 >= 108u) {
+                        if (M >= 128u && g128 >= 108u) {
                             const dim3 pgrid(ns / 128u, (M + 127u) / 128u);
                             rc = R2D_EMIT(stream, (iqr_pf_dot4_128_kernel<F, CH>), pgrid, dim3(256), 0,
                                           c, x, xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0);
