@@ -28,6 +28,7 @@
  *   - Vocab (tok_embeddings, output) is row-sharded with all-reduce after embed_lookup.
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_expert_split.h>
 
 #include <algorithm>
 #include <climits>
@@ -400,16 +401,32 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     if (has_moe) {
         if (c.n_expert_all < 2 || c.top_k < 1 || c.top_k > c.n_expert_all ||
-            (c.n_expert_all % g.world) != 0 || (c.expert_latent_dim % 32) != 0 ||
-            (c.expert_hidden_dim % 32) != 0) {
+            (c.expert_latent_dim % 32) != 0 || (c.expert_hidden_dim % 32) != 0) {
             fprintf(stderr, "radiance: nemochonk: invalid MoE config (E=%lld, top_k=%lld, "
                             "world=%d, lat=%lld, exp_ff=%lld)\n",
                     (long long)c.n_expert_all, (long long)c.top_k, g.world,
                     (long long)c.expert_latent_dim, (long long)c.expert_hidden_dim);
             return RAD_E_UNSUPPORTED;
         }
-        m.n_expert_local = c.n_expert_all / g.world;
-        m.expert_base    = m.n_expert_local * g.rank;
+        bool split_given = false;
+        if (!rad_expert_split(c.n_expert_all, g.world, g.rank, /*step=*/2,
+                              ctx ? ctx->expert_split : nullptr,
+                              &m.n_expert_local, &m.expert_base, &split_given)) {
+            if (split_given) {
+                fprintf(stderr, "radiance: nemochonk: --expert-split '%s' does not match "
+                                "E=%lld across world=%d (counts must be even and sum to E)\n",
+                        ctx->expert_split, (long long)c.n_expert_all, g.world);
+                return RAD_E_INVAL;
+            }
+            if ((c.n_expert_all % g.world) != 0) {
+                fprintf(stderr, "radiance: nemochonk: E=%lld not divisible by world=%d\n",
+                        (long long)c.n_expert_all, g.world);
+                return RAD_E_UNSUPPORTED;
+            }
+            /* Small synthetic single-expert-per-rank test fallback */
+            m.n_expert_local = c.n_expert_all / g.world;
+            m.expert_base    = m.n_expert_local * g.rank;
+        }
     }
 
     /* ---- KV & linear state groups ---- */
