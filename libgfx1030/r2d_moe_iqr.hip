@@ -856,8 +856,11 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
 
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
-    const uint32_t A_mad = ab[0], B_mad = ab[1];
+    const uint32_t A_mad = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[0]);
+    const uint32_t B_mad = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[1]);
+    const uint32_t m3f   = r2d_mask_3f();
     const float R2D_IQR_GADDR* cf = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
+    const float* cf_u = uniform(cf);
 
     const uint32_t wm = wave >> 2, wn = wave & 3u;
     const uint32_t ty = lane >> 3, tx = lane & 7u;
@@ -934,8 +937,8 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
 #pragma unroll
                     for (uint32_t ec = 0; ec < 4u; ++ec) {
                         const uint32_t st = D::state(cw, mw, q, ec);
-                        const uint32_t h = (__umul24(st, A_mad) + B_mad) & 0x3F3F3F3Fu;
-                        v[ec] = (uint32_t)r2d_sdot4((int)h, 0x01010101, -126);
+                        const uint32_t h = r2d_mad_u24_ss(st, A_mad, B_mad) & m3f;
+                        v[ec] = (uint32_t)r2d_udot4((int)h, 0x01010101, -126);
                     }
                     w4[3u - u] = pack4(pack2(v[0], v[1]), pack2(v[2], v[3]));
                 }
@@ -956,6 +959,7 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
         if (tid < 16u) s_xs[tid] = xs_pre;
         lds_barrier();
 
+        const float fb = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__float_as_int(cf_u[kb])));
         if (kb + 1u < c.nkb) {
             const uint32_t kbn = kb + 1u;
             if (sp_ok) {
@@ -975,28 +979,30 @@ void moe_iqr_pf_i8_16_kernel(R2D_MOEIQR_PARAMS) {
                 for (uint32_t cc = 0; cc < 4u; ++cc) acc[r][cc] = kRbBias;
             const uint32_t abase = wm * 8u + ty * 2u;
             const uint32_t bbase = wn * 32u + tx * 4u;
-            v2u av = *(const v2u*)&sA[0u][abase];
-            v4u b0 = *(const v4u*)&sW[0u][bbase];
-#pragma unroll 1
-            for (uint32_t kp = 0; kp < 31u; ++kp) {
-                const uint32_t kpn = kp + 1u;
-                const uint32_t xora = (kpn & 28u) >> 1, xorb = (kpn & 7u) << 2;
-                const v2u av_n = *(const v2u*)&sA[kpn][abase ^ xora];
-                const v4u b0_n = *(const v4u*)&sW[kpn][bbase ^ xorb];
+            auto mma16 = [&](const v2u& av, const v4u& b0) {
 #pragma unroll
                 for (uint32_t r = 0; r < 2u; ++r)
 #pragma unroll
                     for (uint32_t cc = 0; cc < 4u; ++cc)
                         acc[r][cc] = r2d_sdot4((int)av[r], (int)b0[cc], acc[r][cc]);
-                av = av_n;
-                b0 = b0_n;
+            };
+            v2u av0 = *(const v2u*)&sA[0u][abase];
+            v4u b00 = *(const v4u*)&sW[0u][bbase];
+#pragma unroll 1
+            for (uint32_t kp = 0u; kp < 32u; kp += 2u) {
+                const uint32_t kp1 = kp + 1u;
+                const uint32_t xora1 = (kp1 & 28u) >> 1, xorb1 = (kp1 & 7u) << 2;
+                const v2u av1 = *(const v2u*)&sA[kp1][abase ^ xora1];
+                const v4u b01 = *(const v4u*)&sW[kp1][bbase ^ xorb1];
+                mma16(av0, b00);
+                if (kp1 + 1u < 32u) {
+                    const uint32_t kp2 = kp1 + 1u;
+                    const uint32_t xora2 = (kp2 & 28u) >> 1, xorb2 = (kp2 & 7u) << 2;
+                    av0 = *(const v2u*)&sA[kp2][abase ^ xora2];
+                    b00 = *(const v4u*)&sW[kp2][bbase ^ xorb2];
+                }
+                mma16(av1, b01);
             }
-#pragma unroll
-            for (uint32_t r = 0; r < 2u; ++r)
-#pragma unroll
-                for (uint32_t cc = 0; cc < 4u; ++cc)
-                    acc[r][cc] = r2d_sdot4((int)av[r], (int)b0[cc], acc[r][cc]);
-            const float fb = cf[kb];
             const uint32_t rbase = wm * 8u + ty * 2u;
 #pragma unroll
             for (uint32_t r = 0; r < 2u; ++r) {
@@ -1143,8 +1149,11 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
 
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
-    const uint32_t A_mad = ab[0], B_mad = ab[1];
+    const uint32_t A_mad = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[0]);
+    const uint32_t B_mad = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[1]);
+    const uint32_t m3f   = r2d_mask_3f();
     const float R2D_IQR_GADDR* cf = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
+    const float* cf_u = uniform(cf);
 
     const uint32_t wm = wave >> 1, wn = wave & 1u;
     const uint32_t ty = lane >> 4, tx = lane & 15u;
@@ -1221,8 +1230,8 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
 #pragma unroll
                     for (uint32_t ec = 0; ec < 4u; ++ec) {
                         const uint32_t st = D::state(cw, mw, q, ec);
-                        const uint32_t h = (__umul24(st, A_mad) + B_mad) & 0x3F3F3F3Fu;
-                        v[ec] = (uint32_t)r2d_sdot4((int)h, 0x01010101, -126);
+                        const uint32_t h = r2d_mad_u24_ss(st, A_mad, B_mad) & m3f;
+                        v[ec] = (uint32_t)r2d_udot4((int)h, 0x01010101, -126);
                     }
                     w4[3u - u] = pack4(pack2(v[0], v[1]), pack2(v[2], v[3]));
                 }
@@ -1241,6 +1250,7 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
         if (tid < 32u) s_xs[tid] = xs_pre;
         lds_barrier();
 
+        const float fb = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__float_as_int(cf_u[kb])));
         if (kb + 1u < c.nkb) {
             const uint32_t kbn = kb + 1u;
             if (sp_ok) {
@@ -1260,29 +1270,31 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
                 for (uint32_t cc = 0; cc < 4u; ++cc) acc[r][cc] = kRbBias;
             const uint32_t abase = wm * 8u + ty * 4u;
             const uint32_t bbase = wn * 64u + tx * 4u;
-            v4u av = *(const v4u*)&sA[0u][abase];
-            v4u bv = *(const v4u*)&sW[0u][bbase];
-#pragma unroll 1
-            for (uint32_t kp = 0; kp < 31u; ++kp) {
-                const uint32_t kpn = kp + 1u;
-                const uint32_t xora = kpn & 28u, xorb = (kpn & 7u) << 2;
-                const v4u av_n = *(const v4u*)&sA[kpn][abase ^ xora];
-                const v4u bv_n = *(const v4u*)&sW[kpn][bbase ^ xorb];
+            auto mma32 = [&](const v4u& av, const v4u& bv) {
 #pragma unroll
                 for (uint32_t r = 0; r < 4u; ++r)
 #pragma unroll
                     for (uint32_t cc = 0; cc < 4u; ++cc)
                         acc[r][cc] = r2d_sdot4((int)av[r], (int)bv[cc], acc[r][cc]);
-                av = av_n;
-                bv = bv_n;
+            };
+            v4u av0 = *(const v4u*)&sA[0u][abase];
+            v4u bv0 = *(const v4u*)&sW[0u][bbase];
+#pragma unroll 1
+            for (uint32_t kp = 0u; kp < 32u; kp += 2u) {
+                const uint32_t kp1 = kp + 1u;
+                const uint32_t xora1 = kp1 & 28u, xorb1 = (kp1 & 7u) << 2;
+                const v4u av1 = *(const v4u*)&sA[kp1][abase ^ xora1];
+                const v4u bv1 = *(const v4u*)&sW[kp1][bbase ^ xorb1];
+                mma32(av0, bv0);
+                if (kp1 + 1u < 32u) {
+                    const uint32_t kp2 = kp1 + 1u;
+                    const uint32_t xora2 = kp2 & 28u, xorb2 = (kp2 & 7u) << 2;
+                    av0 = *(const v4u*)&sA[kp2][abase ^ xora2];
+                    bv0 = *(const v4u*)&sW[kp2][bbase ^ xorb2];
+                }
+                mma32(av1, bv1);
             }
-#pragma unroll
-            for (uint32_t r = 0; r < 4u; ++r)
-#pragma unroll
-                for (uint32_t cc = 0; cc < 4u; ++cc)
-                    acc[r][cc] = r2d_sdot4((int)av[r], (int)bv[cc], acc[r][cc]);
 
-            const float fb = cf[kb];
             const uint32_t rbase = wm * 8u + ty * 4u;
 #pragma unroll
             for (uint32_t r = 0; r < 4u; ++r) {
@@ -1434,8 +1446,11 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
 
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
-    const uint32_t A_mad = ab[0], B_mad = ab[1];
+    const uint32_t A_mad = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[0]);
+    const uint32_t B_mad = (uint32_t)__builtin_amdgcn_readfirstlane((int)ab[1]);
+    const uint32_t m3f   = r2d_mask_3f();
     const float R2D_IQR_GADDR* cf = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
+    const float* cf_u = uniform(cf);
 
     const uint32_t wm = wave, ty = lane >> 4, tx = lane & 15u;
     const bool w_act = (wm * 8u < nrows);
@@ -1515,8 +1530,8 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
 #pragma unroll
                     for (uint32_t ec = 0; ec < 4u; ++ec) {
                         const uint32_t st = D::state(cw, mw, q, ec);
-                        const uint32_t h = (__umul24(st, A_mad) + B_mad) & 0x3F3F3F3Fu;
-                        v[ec] = (uint32_t)r2d_sdot4((int)h, 0x01010101, -126);
+                        const uint32_t h = r2d_mad_u24_ss(st, A_mad, B_mad) & m3f;
+                        v[ec] = (uint32_t)r2d_udot4((int)h, 0x01010101, -126);
                     }
                     w4[3u - u] = pack4(pack2(v[0], v[1]), pack2(v[2], v[3]));
                 }
@@ -1539,6 +1554,7 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
         if (tid < 64u) s_xs[tid] = xs_pre;
         lds_barrier();
 
+        const float fb = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__float_as_int(cf_u[kb])));
         if (kb + 1u < c.nkb) {
             const uint32_t kbn = kb + 1u;
             if (sp_ok) {
@@ -1560,12 +1576,10 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
             for (uint32_t r = 0; r < 4u; ++r)
 #pragma unroll
                 for (uint32_t cc = 0; cc < 8u; ++cc) acc[r][cc] = kRbBias;
-#pragma unroll 1
-            for (uint32_t kp = 0; kp < 32u; ++kp) {
-                const uint32_t xora = kp & 24u, xorb = (kp & 7u) << 2;
-                const v4u av = *(const v4u*)&sA[kp][(wm * 8u + ty * 4u) ^ xora];
-                const v4u b0 = *(const v4u*)&sW[kp][(tx * 4u) ^ xorb];
-                const v4u b1 = *(const v4u*)&sW[kp][(tx * 4u + 64u) ^ xorb];
+            const uint32_t a_row_base = wm * 8u + ty * 4u;
+            const uint32_t w_col0 = tx * 4u;
+            const uint32_t w_col1 = w_col0 + 64u;
+            auto mma_step = [&](const v4u& av, const v4u& b0, const v4u& b1) {
                 const uint32_t au[4] = { av[0], av[1], av[2], av[3] };
                 const uint32_t bu[8] = { b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3] };
 #pragma unroll
@@ -1573,8 +1587,32 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
 #pragma unroll
                     for (uint32_t cc = 0; cc < 8u; ++cc)
                         acc[r][cc] = r2d_sdot4((int)au[r], (int)bu[cc], acc[r][cc]);
+            };
+            v4u av0 = *(const v4u*)&sA[0][a_row_base];
+            v4u b00 = *(const v4u*)&sW[0][w_col0];
+            v4u b10 = *(const v4u*)&sW[0][w_col1];
+#pragma unroll 1
+            for (uint32_t kp = 0u; kp < 30u; kp += 2u) {
+                const uint32_t kp1 = kp + 1u;
+                const uint32_t xora1 = kp1 & 24u, xorb1 = (kp1 & 7u) << 2;
+                const v4u av1 = *(const v4u*)&sA[kp1][a_row_base ^ xora1];
+                const v4u b01 = *(const v4u*)&sW[kp1][w_col0 ^ xorb1];
+                const v4u b11 = *(const v4u*)&sW[kp1][w_col1 ^ xorb1];
+                mma_step(av0, b00, b10);
+                const uint32_t kp2 = kp + 2u;
+                const uint32_t xora2 = kp2 & 24u, xorb2 = (kp2 & 7u) << 2;
+                av0 = *(const v4u*)&sA[kp2][a_row_base ^ xora2];
+                b00 = *(const v4u*)&sW[kp2][w_col0 ^ xorb2];
+                b10 = *(const v4u*)&sW[kp2][w_col1 ^ xorb2];
+                mma_step(av1, b01, b11);
             }
-            const float fb = cf[kb];
+            {
+                const v4u av1 = *(const v4u*)&sA[31u][a_row_base ^ 24u];
+                const v4u b01 = *(const v4u*)&sW[31u][w_col0 ^ 28u];
+                const v4u b11 = *(const v4u*)&sW[31u][w_col1 ^ 28u];
+                mma_step(av0, b00, b10);
+                mma_step(av1, b01, b11);
+            }
             const uint32_t rbase = wm * 8u + ty * 4u;
 #pragma unroll
             for (uint32_t r = 0; r < 4u; ++r) {

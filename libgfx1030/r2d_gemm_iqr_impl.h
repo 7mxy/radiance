@@ -677,8 +677,6 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
     r2d_u32x4 rw0 = *(iqr_g4u)wp0;
     r2d_u32x4 rw1 = *(iqr_g4u)wp1;
     float rs = (tid < 64u) ? sp[g0] : 0.0f;
-    iqr_v2u rws0 = ROWF ? iqr_v2u{ 0u, 0u } : *(iqr_g2u)(wsp0 + (size_t)g0 * 16u);
-    iqr_v2u rws1 = ROWF ? iqr_v2u{ 0u, 0u } : *(iqr_g2u)(wsp1 + (size_t)g0 * 16u);
 
     const uint32_t a_col0 = wm * 32u + lm * 4u;
     const uint32_t w_col0 = wn * 32u + ln * 4u;
@@ -686,7 +684,7 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
 
     uint32_t nflush = 0u;
     for (uint32_t kt = kt0; kt < kt1; ++kt) {
-        lds_barrier();
+        if (kt > kt0) lds_barrier();
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
             sA[ag * 4u + (uint32_t)t][asw_col] = ra[t];
@@ -706,16 +704,7 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
             if (((kt + 1u) & 1u) == 0u && tid < 64u) rs = sp[(kt + 1u) >> 1];
         }
 
-        r2d_u32x4 a4 = *(const r2d_u32x4*)(&sA[0][a_col0]);
-        r2d_u32x4 w0 = *(const r2d_u32x4*)(&sW[0][w_col0]);
-        r2d_u32x4 w1 = *(const r2d_u32x4*)(&sW[0][w_col1]);
-#pragma unroll 1
-        for (uint32_t step = 0u; step < 15u; ++step) {
-            const uint32_t sn = step + 1u;
-            const uint32_t kg_n = sn >> 2, t_n = sn & 3u, sw_n = kg_n << 3;
-            const r2d_u32x4 a4_n = *(const r2d_u32x4*)(&sA[kg_n * 4u + t_n][a_col0 ^ sw_n]);
-            const r2d_u32x4 w0_n = *(const r2d_u32x4*)(&sW[kg_n * 4u + t_n][w_col0 ^ sw_n]);
-            const r2d_u32x4 w1_n = *(const r2d_u32x4*)(&sW[kg_n * 4u + t_n][w_col1 ^ sw_n]);
+        auto dot_step = [&](const r2d_u32x4& a4, const r2d_u32x4& w0, const r2d_u32x4& w1) {
 #pragma unroll
             for (int im = 0; im < 4; ++im) {
 #pragma unroll
@@ -724,15 +713,31 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
                     tmp[im][in + 4] = r2d_sdot4((int)a4[im], (int)w1[in], tmp[im][in + 4]);
                 }
             }
-            a4 = a4_n; w0 = w0_n; w1 = w1_n;
+        };
+        r2d_u32x4 a4_0 = *(const r2d_u32x4*)(&sA[0][a_col0]);
+        r2d_u32x4 w0_0 = *(const r2d_u32x4*)(&sW[0][w_col0]);
+        r2d_u32x4 w1_0 = *(const r2d_u32x4*)(&sW[0][w_col1]);
+#pragma unroll 1
+        for (uint32_t r = 0u; r < 14u; r += 2u) {
+            const uint32_t r1 = r + 1u;
+            const uint32_t sw1 = (r1 >> 2) << 3;
+            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[r1][a_col0 ^ sw1]);
+            const r2d_u32x4 w0_1 = *(const r2d_u32x4*)(&sW[r1][w_col0 ^ sw1]);
+            const r2d_u32x4 w1_1 = *(const r2d_u32x4*)(&sW[r1][w_col1 ^ sw1]);
+            dot_step(a4_0, w0_0, w1_0);
+            const uint32_t r2 = r + 2u;
+            const uint32_t sw2 = (r2 >> 2) << 3;
+            a4_0 = *(const r2d_u32x4*)(&sA[r2][a_col0 ^ sw2]);
+            w0_0 = *(const r2d_u32x4*)(&sW[r2][w_col0 ^ sw2]);
+            w1_0 = *(const r2d_u32x4*)(&sW[r2][w_col1 ^ sw2]);
+            dot_step(a4_1, w0_1, w1_1);
         }
-#pragma unroll
-        for (int im = 0; im < 4; ++im) {
-#pragma unroll
-            for (int in = 0; in < 4; ++in) {
-                tmp[im][in]     = r2d_sdot4((int)a4[im], (int)w0[in], tmp[im][in]);
-                tmp[im][in + 4] = r2d_sdot4((int)a4[im], (int)w1[in], tmp[im][in + 4]);
-            }
+        {
+            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[15u][a_col0 ^ 24u]);
+            const r2d_u32x4 w0_1 = *(const r2d_u32x4*)(&sW[15u][w_col0 ^ 24u]);
+            const r2d_u32x4 w1_1 = *(const r2d_u32x4*)(&sW[15u][w_col1 ^ 24u]);
+            dot_step(a4_0, w0_0, w1_0);
+            dot_step(a4_1, w0_1, w1_1);
         }
 
         if (kt & 1u) {
@@ -760,27 +765,20 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
                     nflush = 0u;
                 }
             } else {
-                float ws[8];
-                ws[0] = __uint_as_float(rws0[0] << 16);
-                ws[1] = __uint_as_float(rws0[0] & 0xFFFF0000u);
-                ws[2] = __uint_as_float(rws0[1] << 16);
-                ws[3] = __uint_as_float(rws0[1] & 0xFFFF0000u);
-                ws[4] = __uint_as_float(rws1[0] << 16);
-                ws[5] = __uint_as_float(rws1[0] & 0xFFFF0000u);
-                ws[6] = __uint_as_float(rws1[1] << 16);
-                ws[7] = __uint_as_float(rws1[1] & 0xFFFF0000u);
-                if (kt + 1u < kt1) {
-                    const uint32_t gnext = (kt + 1u) >> 1;
-                    rws0 = *(iqr_g2u)(wsp0 + (size_t)gnext * 16u);
-                    rws1 = *(iqr_g2u)(wsp1 + (size_t)gnext * 16u);
-                }
+                const iqr_v2u rws0 = *(iqr_g2u)(wsp0 + (size_t)g * 16u);
+                const iqr_v2u rws1 = *(iqr_g2u)(wsp1 + (size_t)g * 16u);
+                const uint32_t rw_arr[4] = { rws0[0], rws0[1], rws1[0], rws1[1] };
 #pragma unroll
                 for (int im = 0; im < 4; ++im) {
                     const float as = sS[a_col0 + (uint32_t)im];
 #pragma unroll
-                    for (int in = 0; in < 8; ++in) {
-                        acc[im][in] = __builtin_fmaf((float)tmp[im][in], as * ws[in], acc[im][in]);
-                        tmp[im][in] = 0;
+                    for (int p = 0; p < 4; ++p) {
+                        const float w_lo = __uint_as_float(rw_arr[p] << 16);
+                        const float w_hi = __uint_as_float(rw_arr[p] & 0xFFFF0000u);
+                        acc[im][2 * p]     = __builtin_fmaf((float)tmp[im][2 * p],     as * w_lo, acc[im][2 * p]);
+                        acc[im][2 * p + 1] = __builtin_fmaf((float)tmp[im][2 * p + 1], as * w_hi, acc[im][2 * p + 1]);
+                        tmp[im][2 * p] = 0;
+                        tmp[im][2 * p + 1] = 0;
                     }
                 }
             }
