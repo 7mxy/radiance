@@ -256,7 +256,7 @@ long long direct_granule(int fd, const uint8_t* map_lo, long long map_off, const
  * committed only as slots fill. */
 struct RowCache {
     static constexpr int      kWays = 8;
-    static constexpr uint64_t kRows = 1ull << 19;
+    static constexpr uint64_t kRows = 1ull << 21;
     enum : uint64_t { EMPTY = 0, LOADING = 1, READY = 2 };
 
     long long              n        = 0;
@@ -941,7 +941,7 @@ int stream_read_and_publish_one(const TableFile& tf, RowCache& rc, ReadRing& rr,
 /* Non-blocking 4-worker helper pool so TP4 prefill gathers drive 8 parallel io_uring rings (4 rank
  * threads + 4 helpers) without ever blocking or deadlocking if all helpers are busy. */
 struct PrefillIoPool {
-    static constexpr int kWorkers = 4;
+    static constexpr int kWorkers = 8;
     struct Completion {
         std::mutex              mu;
         std::condition_variable cv;
@@ -1398,7 +1398,7 @@ constexpr size_t kJobRows = 8192;
 
 /* Reads the reader has in the drive at once. A drive serves a batch in arrival order, so this is
  * the most a decode step's reads can find ahead of them; 128 still keeps an NVMe queue busy. */
-constexpr size_t kReaderBatch = 128;
+constexpr size_t kReaderBatch = 256;
 
 /* The reader's claimed rows `reads[0, total)` (each with a slot), with at most `depth` in the drive
  * at once, a new read submitted as each completes, and each row published READY as it lands:
@@ -1689,7 +1689,7 @@ void ahead_drop_file(const OpenFile* f) {
 AheadReader* ahead_reader() {
     static AheadReader* const r = [] {
         AheadReader* a = new AheadReader();
-        for (int t = 0; t < 2; ++t) std::thread([a] { a->run(); }).detach();
+        for (int t = 0; t < 4; ++t) std::thread([a] { a->run(); }).detach();
         g_reader.store(a, std::memory_order_release);
         return a;
     }();

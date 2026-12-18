@@ -202,6 +202,32 @@ int gated_launch(const RadArgs* a, RadStream stream) {
 
 }  // namespace
 
+extern "C" int r2d_init_iqr_wcache(const RadParam*, int, int rank, int, void** out) {
+    if (!out) return RAD_E_INVAL;
+    auto* inst = new (std::nothrow) IqrWCacheInst();
+    if (!inst) return RAD_E_NOMEM;
+    inst->rank = rank;
+    *out = inst;
+    return RAD_OK;
+}
+
+extern "C" void r2d_fini_iqr_wcache(void* inst_v) {
+    auto* inst = static_cast<IqrWCacheInst*>(inst_v);
+    if (!inst) return;
+    int prev_dev = 0;
+    (void)hipGetDevice(&prev_dev);
+    {
+        std::lock_guard<std::mutex> lk(inst->mu);
+        for (const auto& kv : inst->map) {
+            (void)hipSetDevice(kv.second.dev);
+            (void)hipFree(kv.second.ptr);
+        }
+        inst->map.clear();
+    }
+    (void)hipSetDevice(prev_dev);
+    delete inst;
+}
+
 extern "C" int r2d_rad_gemm_iqr_gated(const RadArgs* a, RadStream s) { return gated_launch(a, s); }
 extern "C" int64_t r2d_rad_gemm_iqr_scratch(const RadArgs* a);
 extern "C" int64_t r2d_rad_gemm_iqr_gated_scratch(const RadArgs* a) {

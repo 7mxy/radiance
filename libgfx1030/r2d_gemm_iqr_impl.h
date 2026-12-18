@@ -16,6 +16,10 @@
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
 
 
 namespace r2d_iqr_impl {
@@ -50,10 +54,47 @@ struct Operands {
     const RadTensor *a, *as, *b, *bs, *y;
     void* scratch;
     long long scratch_bytes;
+    void* instance;
     long long M, N, K, nkb, a_ld, sa_ld;
     uint32_t word;
     bool chain;   /* the chained forms (r2d_chain.h): the engine resolved the row with chain = 1 */
 };
+
+struct IqrWCacheKey {
+    const void* w;
+    const void* s;
+    uint32_t N, K, word;
+    bool operator==(const IqrWCacheKey& o) const {
+        return w == o.w && s == o.s && N == o.N && K == o.K && word == o.word;
+    }
+};
+
+struct IqrWCacheHash {
+    size_t operator()(const IqrWCacheKey& k) const {
+        size_t h = std::hash<const void*>{}(k.w);
+        h ^= std::hash<const void*>{}(k.s) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= (size_t)k.N * 1315423911ULL ^ ((size_t)k.K << 16) ^ k.word;
+        return h;
+    }
+};
+
+struct IqrWCacheEntry {
+    int dev;
+    int8_t* ptr;
+    uint32_t* done_flag;
+    size_t bytes;
+};
+
+struct IqrWCacheInst {
+    std::mutex mu;
+    int rank = -1;
+    std::unordered_map<IqrWCacheKey, IqrWCacheEntry, IqrWCacheHash> map;
+};
+
+inline bool iqr_wcache_enabled() {
+    const char* e = std::getenv("RADIANCE_IQR_W_CACHE");
+    return !(e && e[0] == '0');
+}
 
 inline int operands(const RadArgs* a, Operands* g) {
     g->a = r2d_opt(a, 0);
@@ -63,6 +104,7 @@ inline int operands(const RadArgs* a, Operands* g) {
     g->y = r2d_opt(a, 4);
     g->scratch = a->scratch;
     g->scratch_bytes = a->scratch_bytes;
+    g->instance = a->instance;
     g->chain = r2d_geti_or(a, "chain", 0) != 0;   /* used at decode heights (launch_form) */
     if (!g->a || !g->as || !g->b || !g->bs || !g->y) return R2D_NO(RAD_E_INVAL);
     if (!is_weight_dtype(g->b->dtype) || !is_scale_dtype(g->bs->dtype)) return R2D_NO(RAD_E_DTYPE);
@@ -582,8 +624,12 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 template <class F, class CH = R2dUnchained>
 __global__ __launch_bounds__(256)
 void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint32_t nunits,
-                             uint32_t rt0) {
+                             uint32_t rt0, uint32_t* __restrict__ done_flag = nullptr) {
     if constexpr (CH::on) r2d_chain_wait();
+    if (done_flag && __builtin_amdgcn_readfirstlane(*(const volatile uint32_t*)done_flag) != 0u) {
+        if constexpr (CH::on) r2d_chain_done();
+        return;
+    }
     using D = Dec<F>;
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
     __shared__ __attribute__((aligned(16))) uint32_t sP[8][32][4];
@@ -621,6 +667,16 @@ void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint
             int8_t* dst = W_out + (size_t)(rt_local * 16u) * K + kb * kBlock + 4u * lane;
 #pragma unroll
             for (uint32_t q = 0; q < 16u; ++q) *(uint32_t*)(dst + (size_t)q * K) = w[q];
+        }
+    }
+    if (done_flag) {
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            __threadfence();
+            if (atomicAdd(done_flag + 1u, 1u) + 1u == gridDim.x) {
+                __threadfence();
+                *(volatile uint32_t*)done_flag = 1u;
+            }
         }
     }
     if constexpr (CH::on) r2d_chain_done();
@@ -1207,6 +1263,95 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
     gc.chain = g.chain && M <= 64u;   /* r2d_chain.h's decode heights */
     if (M >= 33u && (N % 128u) == 0u && g.K >= kFK && (g.K % kFK) == 0 &&
         g.scratch && g.scratch_bytes >= (long long)align256(128LL * g.K)) {
+        int8_t* cached_w = nullptr;
+        uint32_t* cached_flag = nullptr;
+        if (g.instance && iqr_wcache_enabled()) {
+            auto* inst = static_cast<IqrWCacheInst*>(g.instance);
+            const IqrWCacheKey key{ c.W, c.S, N, (uint32_t)g.K, g.word };
+            std::lock_guard<std::mutex> lk(inst->mu);
+            auto it = inst->map.find(key);
+            if (it != inst->map.end()) {
+                cached_w = it->second.ptr;
+                cached_flag = it->second.done_flag;
+            } else {
+                const size_t w_bytes_aligned = align256((size_t)N * (size_t)g.K);
+                const size_t alloc_bytes = w_bytes_aligned + 256;
+                int prev_dev = 0;
+                (void)hipGetDevice(&prev_dev);
+                const int target_dev = (inst->rank >= 0) ? inst->rank : prev_dev;
+                if (target_dev != prev_dev) (void)hipSetDevice(target_dev);
+                size_t free_b = 0, tot_b = 0;
+                if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
+                    free_b >= alloc_bytes + (1536ull << 20)) {
+                    int8_t* ptr = nullptr;
+                    if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
+                        uint32_t* dflag = (uint32_t*)(ptr + w_bytes_aligned);
+                        if (hipMemset(dflag, 0, 8) == hipSuccess) {
+                            inst->map.emplace(key, IqrWCacheEntry{ target_dev, ptr, dflag, alloc_bytes });
+                            cached_w = ptr;
+                            cached_flag = dflag;
+                        } else {
+                            (void)hipFree(ptr);
+                        }
+                    }
+                }
+                if (target_dev != prev_dev) (void)hipSetDevice(prev_dev);
+            }
+        }
+        if (cached_w) {
+            int8_t* w_i8 = cached_w;
+            float* partial = (float*)g.scratch;
+            const long long p_avail = g.scratch_bytes;
+            auto pf_emit_cached = [&](auto ch_tag) -> int {
+                using CH = decltype(ch_tag);
+                const uint32_t nunits = (N / 16u) * c.nkb;
+                rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F, CH>), dim3((nunits + 7u) / 8u),
+                              dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits, 0u, cached_flag);
+                if (rc != RAD_OK) return R2D_NO(RAD_E_DEVICE);
+                const uint32_t ns = N;
+                const uint32_t n0 = 0u;
+                uint32_t sk = iqr_pf_sk(M, ns, c.nkb);
+                if (sk > 1u && p_avail < align256((long long)sk * M * ns * (long long)sizeof(float)))
+                    sk = 1u;
+                if (sk > 1u) {
+                    const dim3 pgrid(ns / 128u, (M + 63u) / 64u, sk);
+                    rc = R2D_EMIT(stream, (iqr_pf_dot4_kernel<F, true, CH>), pgrid, dim3(256), 0, c, x,
+                                  xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0, partial, sk,
+                                  ns);
+                    if (rc != RAD_OK) return R2D_NO(RAD_E_DEVICE);
+                    if (gout) {
+                        const uint32_t n_half = N / 2u;
+                        const dim3 rgrid(((n_half / 128u) + 3u) / 4u, M);
+                        rc = R2D_EMIT(stream, (iqr_pf_splitk_reduce_gated_kernel<F, CH>), rgrid,
+                                      dim3(128), 0, c, partial, gout->q, gout->sc, gout->yb, M,
+                                      n_half, sk, gout->yb_ld, gout->q_ld, gout->s_ld);
+                        if (rc == RAD_OK && hipGetLastError() == hipSuccess) {
+                            if (fused_done) *fused_done = true;
+                            return RAD_OK;
+                        }
+                        return R2D_NO(RAD_E_DEVICE);
+                    } else {
+                        const dim3 rgrid(((ns / 4u) + 255u) / 256u, M);
+                        rc = R2D_EMIT(stream, (iqr_pf_splitk_reduce_kernel<F, CH>), rgrid, dim3(256), 0,
+                                      c, partial, y, M, N, ns, n0, sk);
+                    }
+                } else {
+                    const uint32_t g128 = (ns / 128u) * ((M + 127u) / 128u);
+                    if (M >= 128u && g128 >= 108u) {
+                        const dim3 pgrid(ns / 128u, (M + 127u) / 128u);
+                        rc = R2D_EMIT(stream, (iqr_pf_dot4_128_kernel<F, CH>), pgrid, dim3(256), 0,
+                                      c, x, xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0);
+                    } else {
+                        const dim3 pgrid(ns / 128u, (M + 63u) / 64u);
+                        rc = R2D_EMIT(stream, (iqr_pf_dot4_kernel<F, false, CH>), pgrid, dim3(256), 0, c, x,
+                                      xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0, nullptr, 1u,
+                                      0u);
+                    }
+                }
+                return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+            };
+            return gc.chain ? pf_emit_cached(r4dchain{}) : pf_emit_cached(R2dUnchained{});
+        }
         const uint32_t n_cap = (uint32_t)(((64ull << 20) / (size_t)g.K) & ~127ull);
         const uint32_t n_buf = (uint32_t)((((size_t)g.scratch_bytes) / (size_t)g.K) & ~127ull);
         const uint32_t n_chunk = std::min(N, std::min(n_cap, n_buf));
@@ -1221,7 +1366,8 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                     const uint32_t ns = std::min(n_chunk, N - n0);
                     const uint32_t nunits = (ns / 16u) * c.nkb;
                     rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F, CH>), dim3((nunits + 7u) / 8u),
-                                  dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits, n0 / 16u);
+                                  dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits, n0 / 16u,
+                                  (uint32_t*)nullptr);
                     if (rc != RAD_OK) break;
                     uint32_t sk = iqr_pf_sk(M, ns, c.nkb);
                     if (sk > 1u && p_avail < align256((long long)sk * M * ns * (long long)sizeof(float)))

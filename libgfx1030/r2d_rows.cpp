@@ -5456,7 +5456,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "factor a 128-K block (IQR-V4's form), bf16 C; the product within f32 rounding",
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_FP8_M16,
   ROW(cGemmNtIqrM64), NOTUNE,
-  nullptr, nullptr, r2d_rad_gemm_iqr_m64, r2d_rad_gemm_iqr_scratch,
+  r2d_init_iqr_wcache, r2d_fini_iqr_wcache, r2d_rad_gemm_iqr_m64, r2d_rad_gemm_iqr_scratch,
   r2d_rad_layout_iqr, r2d_rad_relayout_iqr,
   nullptr, r2d_rad_unrelayout_iqr },
 
@@ -5480,7 +5480,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "with an f32 scale per (row, 128) and an optional bf16 product: the pair's bytes by construction",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cGemmNtQGatedIqr), NOTUNE,
-  nullptr, nullptr, r2d_rad_gemm_iqr_gated, r2d_rad_gemm_iqr_gated_scratch,
+  r2d_init_iqr_wcache, r2d_fini_iqr_wcache, r2d_rad_gemm_iqr_gated, r2d_rad_gemm_iqr_gated_scratch,
   r2d_rad_layout_iqr, r2d_rad_relayout_iqr, nullptr, r2d_rad_unrelayout_iqr },
 
 { "gemm_iqr_tiled", "gemm_nt_q", "gemm",
@@ -5490,7 +5490,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "as gemm_iqr_nt_m64",
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_FP8_TILED,
   ROW(cGemmNtIqrTiled), NOTUNE,
-  nullptr, nullptr, r2d_rad_gemm_iqr_tiled, r2d_rad_gemm_iqr_scratch,
+  r2d_init_iqr_wcache, r2d_fini_iqr_wcache, r2d_rad_gemm_iqr_tiled, r2d_rad_gemm_iqr_scratch,
   r2d_rad_layout_iqr, r2d_rad_relayout_iqr,
   nullptr, r2d_rad_unrelayout_iqr },
 

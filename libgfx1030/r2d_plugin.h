@@ -689,6 +689,8 @@ int     r2d_rad_moe_gemm_i8a8_mod4   (const RadArgs*, RadStream);
 int     r2d_rad_moe_gemm_w4a8i8      (const RadArgs*, RadStream);
 int     r2d_rad_moe_gemm_w4a8i8_mod4 (const RadArgs*, RadStream);
 /* IQR weights (r2d_gemm_iqr.hip, r2d_moe_iqr.hip) and their layouts (r2d_iqr_layout.cpp). */
+int     r2d_init_iqr_wcache    (const RadParam*, int, int, int, void**);
+void    r2d_fini_iqr_wcache    (void*);
 int     r2d_rad_gemm_iqr_m64   (const RadArgs*, RadStream);
 int     r2d_rad_gemm_iqr_multi (const RadArgs*, RadStream);
 int     r2d_rad_gemm_iqr_tiled (const RadArgs*, RadStream);
