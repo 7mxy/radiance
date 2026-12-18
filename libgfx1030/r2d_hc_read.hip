@@ -1544,6 +1544,169 @@ void hcf_down_i8_kernel(
     }
 }
 
+/* 64x64 double-buffered tile (128 threads = 2M x 2N waves, 17 KiB LDS -> 7 blocks/WGP = 7 waves/SIMD):
+ * 1 lds_barrier() per kt, 16-VGPR half-step overlap, bit-identical K_slice accumulation. */
+template <int KS = kHcfPfS>
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(4, 8)))
+void hcf_down_i8_64_kernel(
+    const int8_t* __restrict__ Nf_q, const float* __restrict__ Nf_s,
+    const int8_t* __restrict__ Wdn_q, const float* __restrict__ Wdn_s,
+    float* __restrict__ P, long pslice_pf, int rows, int HN, int lr) {
+    __shared__ __attribute__((aligned(16))) uint32_t sA[2][16][64];
+    __shared__ __attribute__((aligned(16))) uint32_t sB[2][16][64];
+    __shared__ __attribute__((aligned(16))) float sSA[2][64];
+    __shared__ __attribute__((aligned(16))) float sSB[2][64];
+
+    const int n0 = (int)blockIdx.x * 64;
+    const int m0 = (int)blockIdx.y * 64;
+    const int s  = (int)blockIdx.z;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31;
+    const int wm = wave >> 1, wn = wave & 1;
+    const int lm = lane >> 2, ln = lane & 3;
+    const int a_col0 = wm * 32 + lm * 4;
+    const int b_col0 = wn * 32 + ln * 4;
+    const int b_col1 = b_col0 + 16;
+
+    const int K_slice = HN / KS;
+    const int lr0 = tid >> 2, lr1 = lr0 + 32, lk = tid & 3;
+    const long kc = (long)s * K_slice + lk * 16;
+    const int8_t* ap0 = Nf_q  + (long)min(m0 + lr0, rows - 1) * HN + kc;
+    const int8_t* ap1 = Nf_q  + (long)min(m0 + lr1, rows - 1) * HN + kc;
+    const int8_t* bp0 = Wdn_q + (long)(n0 + lr0) * HN + kc;
+    const int8_t* bp1 = Wdn_q + (long)(n0 + lr1) * HN + kc;
+
+    float acc[4][8];
+    int tmp[4][8];
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int c = 0; c < 8; ++c) { acc[r][c] = 0.0f; tmp[r][c] = 0; }
+
+    const int xa0 = lr0 ^ (lk << 3);
+    const int xa1 = lr1 ^ (lk << 3);
+    const int kba = lk << 2;
+    const int nk  = K_slice >> 6;
+
+    {
+        const uint4 ra0 = *(const uint4*)ap0;
+        const uint4 ra1 = *(const uint4*)ap1;
+        const uint4 rb0 = *(const uint4*)bp0;
+        const uint4 rb1 = *(const uint4*)bp1;
+        sA[0][kba + 0][xa0] = ra0.x; sA[0][kba + 1][xa0] = ra0.y;
+        sA[0][kba + 2][xa0] = ra0.z; sA[0][kba + 3][xa0] = ra0.w;
+        sA[0][kba + 0][xa1] = ra1.x; sA[0][kba + 1][xa1] = ra1.y;
+        sA[0][kba + 2][xa1] = ra1.z; sA[0][kba + 3][xa1] = ra1.w;
+        sB[0][kba + 0][xa0] = rb0.x; sB[0][kba + 1][xa0] = rb0.y;
+        sB[0][kba + 2][xa0] = rb0.z; sB[0][kba + 3][xa0] = rb0.w;
+        sB[0][kba + 0][xa1] = rb1.x; sB[0][kba + 1][xa1] = rb1.y;
+        sB[0][kba + 2][xa1] = rb1.z; sB[0][kba + 3][xa1] = rb1.w;
+        const int g_k = (s * K_slice) >> 7;
+        if (tid < 64) sSA[0][tid] = Nf_s[(long)min(m0 + tid, rows - 1) * (HN >> 7) + g_k];
+        else          sSB[0][tid - 64] = Wdn_s[(long)g_k * lr + n0 + (tid - 64)];
+    }
+    lds_barrier();
+
+    uint4 ra0{}, ra1{}, rb0{}, rb1{};
+    if (nk > 1) {
+        ap0 += 64; ap1 += 64; bp0 += 64; bp1 += 64;
+        ra0 = *(const uint4*)ap0;
+        ra1 = *(const uint4*)ap1;
+        rb0 = *(const uint4*)bp0;
+        rb1 = *(const uint4*)bp1;
+    }
+
+    for (int kt = 0; kt < nk; ++kt) {
+        const int buf = kt & 1, nxt = buf ^ 1, sbuf = (kt >> 1) & 1;
+
+        auto dot_half = [&](const r2d_u32x4& a4, const r2d_u32x4& b, int coff) {
+#pragma unroll
+            for (int im = 0; im < 4; ++im)
+#pragma unroll
+                for (int in = 0; in < 4; ++in)
+                    tmp[im][coff + in] = r2d_sdot4((int)a4[im], (int)b[in], tmp[im][coff + in]);
+        };
+        r2d_u32x4 a4_0 = *(const r2d_u32x4*)(&sA[buf][0][a_col0]);
+        r2d_u32x4 b0   = *(const r2d_u32x4*)(&sB[buf][0][b_col0]);
+#pragma unroll 1
+        for (int r = 0; r < 14; r += 2) {
+            const int sw0 = (r >> 2) << 3;
+            r2d_u32x4 b1 = *(const r2d_u32x4*)(&sB[buf][r][b_col1 ^ sw0]);
+            dot_half(a4_0, b0, 0);
+            const int r1 = r + 1, sw1 = (r1 >> 2) << 3;
+            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[buf][r1][a_col0 ^ sw1]);
+            b0 = *(const r2d_u32x4*)(&sB[buf][r1][b_col0 ^ sw1]);
+            dot_half(a4_0, b1, 4);
+            b1 = *(const r2d_u32x4*)(&sB[buf][r1][b_col1 ^ sw1]);
+            dot_half(a4_1, b0, 0);
+            const int r2 = r + 2, sw2 = (r2 >> 2) << 3;
+            a4_0 = *(const r2d_u32x4*)(&sA[buf][r2][a_col0 ^ sw2]);
+            b0   = *(const r2d_u32x4*)(&sB[buf][r2][b_col0 ^ sw2]);
+            dot_half(a4_1, b1, 4);
+        }
+        {
+            r2d_u32x4 b1 = *(const r2d_u32x4*)(&sB[buf][14][b_col1 ^ 24]);
+            dot_half(a4_0, b0, 0);
+            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[buf][15][a_col0 ^ 24]);
+            b0 = *(const r2d_u32x4*)(&sB[buf][15][b_col0 ^ 24]);
+            dot_half(a4_0, b1, 4);
+            b1 = *(const r2d_u32x4*)(&sB[buf][15][b_col1 ^ 24]);
+            dot_half(a4_1, b0, 0);
+            dot_half(a4_1, b1, 4);
+        }
+        if ((kt & 1) == 1) {
+            const float4 sb0 = *(const float4*)&sSB[sbuf][b_col0];
+            const float4 sb1 = *(const float4*)&sSB[sbuf][b_col1];
+            const float sbf[8] = { sb0.x, sb0.y, sb0.z, sb0.w, sb1.x, sb1.y, sb1.z, sb1.w };
+#pragma unroll
+            for (int im = 0; im < 4; ++im) {
+                const float sa_r = sSA[sbuf][a_col0 + im];
+#pragma unroll
+                for (int in = 0; in < 8; ++in) {
+                    acc[im][in] = fmaf((float)tmp[im][in], sa_r * sbf[in], acc[im][in]);
+                    tmp[im][in] = 0;
+                }
+            }
+        }
+        if (kt + 1 < nk) {
+            sA[nxt][kba + 0][xa0] = ra0.x; sA[nxt][kba + 1][xa0] = ra0.y;
+            sA[nxt][kba + 2][xa0] = ra0.z; sA[nxt][kba + 3][xa0] = ra0.w;
+            sA[nxt][kba + 0][xa1] = ra1.x; sA[nxt][kba + 1][xa1] = ra1.y;
+            sA[nxt][kba + 2][xa1] = ra1.z; sA[nxt][kba + 3][xa1] = ra1.w;
+            sB[nxt][kba + 0][xa0] = rb0.x; sB[nxt][kba + 1][xa0] = rb0.y;
+            sB[nxt][kba + 2][xa0] = rb0.z; sB[nxt][kba + 3][xa0] = rb0.w;
+            sB[nxt][kba + 0][xa1] = rb1.x; sB[nxt][kba + 1][xa1] = rb1.y;
+            sB[nxt][kba + 2][xa1] = rb1.z; sB[nxt][kba + 3][xa1] = rb1.w;
+            if (((kt + 1) & 1) == 0) {
+                const int g_k = (s * K_slice >> 7) + ((kt + 1) >> 1);
+                const int snxt = sbuf ^ 1;
+                if (tid < 64) sSA[snxt][tid] = Nf_s[(long)min(m0 + tid, rows - 1) * (HN >> 7) + g_k];
+                else          sSB[snxt][tid - 64] = Wdn_s[(long)g_k * lr + n0 + (tid - 64)];
+            }
+            lds_barrier();
+            if (kt + 2 < nk) {
+                ap0 += 64; ap1 += 64; bp0 += 64; bp1 += 64;
+                ra0 = *(const uint4*)ap0;
+                ra1 = *(const uint4*)ap1;
+                rb0 = *(const uint4*)bp0;
+                rb1 = *(const uint4*)bp1;
+            }
+        }
+    }
+
+    float* Ps = P + (long)s * pslice_pf;
+    const int col0 = n0 + b_col0;
+    const int col1 = n0 + b_col1;
+#pragma unroll
+    for (int im = 0; im < 4; ++im) {
+        const int m = m0 + a_col0 + im;
+        if (m < rows) {
+            *(float4*)(Ps + (long)m * lr + col0) = make_float4(acc[im][0], acc[im][1], acc[im][2], acc[im][3]);
+            *(float4*)(Ps + (long)m * lr + col1) = make_float4(acc[im][4], acc[im][5], acc[im][6], acc[im][7]);
+        }
+    }
+}
+
 /* 64x160 tile for lr == 320 (320 threads, 2M x 5N waves, 14.9 KB LDS). */
 template <int KS = kHcfPfS>
 __global__ __launch_bounds__(320) __attribute__((amdgpu_waves_per_eu(4, 8)))
@@ -1732,7 +1895,7 @@ __global__ __launch_bounds__(256) void hcf_dsum_i8_kernel(
 }
 
 /* Up product via native full-rate int8 v_dot4c_i32_i8: BM=64, BN=128, BK=64, 256 threads (8 waves, 8x4 tile),
- * D_q staged once into LDS (20 KiB), c-outer streaming Wup_q (8 KiB) -> 28.25 KiB LDS (2 WGs/CU). */
+ * D_q staged once into LDS (20 KiB), c-outer streaming Wup_q (8 KiB) -> 28.25 KiB LDS (4 blocks/WGP = 8 waves/SIMD). */
 template <int LR>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void hcf_upmix_i8_kernel(
@@ -3092,8 +3255,8 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                         hs, hrow, wp, wadd, ip, pf_sm, pf_Nf_q, pf_Nf_s,
                         injp ? injp + r0 * irow : nullptr, irow, (int)n, eps);
                 }
-                if (lr == 320) {
-                    hcf_down_i8_160_kernel<kHcfPfS><<<dim3((unsigned)(lr / 160), (unsigned)((sr + 63) / 64), (unsigned)kHcfPfS), 320, 0, st>>>(
+                if ((lr % 64) == 0) {
+                    hcf_down_i8_64_kernel<kHcfPfS><<<dim3((unsigned)(lr / 64), (unsigned)((sr + 63) / 64), (unsigned)kHcfPfS), 128, 0, st>>>(
                         pf_Nf_q, pf_Nf_s, pf_Wdn_q, pf_Wdn_s, pf_P, pslice_pf, sr, (int)HN, (int)lr);
                 } else {
                     hcf_down_i8_kernel<kHcfPfS><<<dim3((unsigned)((lr + 127) / 128), (unsigned)((sr + 63) / 64), (unsigned)kHcfPfS), 256, 0, st>>>(
