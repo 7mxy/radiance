@@ -66,38 +66,6 @@ __device__ __forceinline__ const uint8_t* mx_entry(const void* base, long step, 
     return step ? (const uint8_t*)base + (long)e * step : ((const uint8_t* const*)base)[e];
 }
 
-/* One e2m1 code and its block's exponent shift as an exact bf16 bit pattern: value (2+m) * 2^(E-2)
- * with E = mag>>1 and m = mag&1, times 2^ediff. Zero keeps its sign and stays zero. */
-__device__ __forceinline__ unsigned mx_e2m1_bf16(unsigned code, int ediff) {
-    const unsigned mag = code & 7u;
-    if (!mag) return (code & 8u) << 12;
-    unsigned e = mag >> 1, mm = mag & 1u;
-    if (mag == 1) mm = 0;   /* 0.5 is (1 + 0) * 2^-1, not (1 + 1/2) * 2^-1 */
-    const unsigned ef = e + (unsigned)(ediff + 126);
-    return ((code & 8u) << 12) | (ef << 7) | (mm << 6);
-}
-
-/* 2^120, the factor that cancels r2d::deq16_e4m3's 2^-120 on the activation side. The largest
- * weight is 6 * 2^120, far inside bf16's range. */
-#define MX_WSCALE 120
-
-/* Sixteen consecutive k of this lane's column: the two packed dwords holding them, low nibble
- * first, to sixteen bf16. */
-__device__ __forceinline__ v16bf mx_wfrag(unsigned dw0, unsigned dw1) {
-    union { uint32_t u[8]; v16bf f; } q;
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const unsigned dw = j < 8 ? dw0 : dw1;
-        const unsigned code = (dw >> (4 * (j & 7))) & 15u;
-        const unsigned w = mx_e2m1_bf16(code, MX_WSCALE);
-        if ((j & 1) == 0)
-            q.u[j >> 1] = w;
-        else
-            q.u[j >> 1] |= w << 16;
-    }
-    return q.f;
-}
-
 /* An E8M0 byte: 2^(e - 127), code 0 is 2^-127 (a subnormal f32), 255 is NaN -- libref's
  * e8m0_to_f32, and libr4d's bit pattern for both ends. */
 __device__ __forceinline__ float mx_e8m0(unsigned e) {
@@ -126,98 +94,78 @@ __device__ __forceinline__ float mx_e2m1_f32(uint32_t code) {
     return __uint_as_float(s | (((mag >> 1) + 126u) << 23) | ((mag & 1u) << 22));
 }
 
-/* The bits of a bf16 half as f32: bf16 is an f32's top half, so the widening is a shift. */
-__device__ __forceinline__ float mx_bf(uint32_t bits) {
-    return __uint_as_float((bits & 0xFFFFu) << 16);
-}
-
-/* One 32-value group of this lane's column against the eight rows it accumulates, the exact
- * product sum in F32 ascending k -- the chain libref's quant_dot forms.
- *
- * It exists because gfx1151's bf16 WMMA dot product rounds at about one ulp of its own result:
- * benign against any real scale, but a group whose E8M0 exponent is far from 127 multiplies that
- * residue by up to 2^128, and the reference -- whose 32-value sum is exact, the products of an
- * e2m1 code and an e4m3 byte always being exactly representable -- would hold a zero or a
- * subnormal there. The lanes' A values are one row a lane, so the eight rows come from the wave;
- * each lane's own column supplies the codes. Every product below is exact, so the sum is
- * too. */
-__device__ __forceinline__ void mx_exact8(const uint32_t fa[2][8], const uint32_t fw[2][8], int h,
-                                          float* sub) {
-    float wf[32];
-#pragma unroll
-    for (int c = 0; c < 2; ++c)
-#pragma unroll
-        for (int j = 0; j < 16; ++j) wf[16 * c + j] = mx_bf(fw[c][j >> 1] >> (16 * (j & 1)));
-#pragma unroll
-    for (int ee = 0; ee < 8; ++ee) {
-        const int r = 2 * ee + h;
-        float s = 0.f;
-#pragma unroll
-        for (int c = 0; c < 2; ++c)
-#pragma unroll
-            for (int d = 0; d < 8; ++d) {
-                const uint32_t dw = __shfl_sync(0xFFFFFFFFFFFFFFFFull, fa[c][d], r);
-                s = __fmaf_rn(mx_bf(dw), wf[16 * c + 2 * d], s);
-                s = __fmaf_rn(mx_bf(dw >> 16), wf[16 * c + 2 * d + 1], s);
-            }
-        sub[ee] = s;
-    }
-}
-
 constexpr int MX_AS_GROUP = 128;            /* K per activation f32 scale      */
-constexpr int MX_BN = 64;                   /* output columns a block owns     */
-constexpr int MX_RM = 16;                   /* sorted rows a block owns        */
-constexpr int MX_WAVES = MX_BN / 16;        /* one 16x16 tile a wave           */
+constexpr int MX_RM_F32   = 8;              /* sorted rows a prefill block owns */
+constexpr int MX_COLS_W   = 4;              /* output columns per wave          */
+constexpr int MX_WAVES_F32 = 4;             /* 4 waves (128 threads) per block  */
+constexpr int MX_BN_F32   = MX_WAVES_F32 * MX_COLS_W; /* 16 output columns/block */
 
-/* A block: MX_RM sorted rows by MX_BN columns, walking the expert runs its rows cover.
- *
- * Lane l of a wave holds row (l & 15) of the A fragment and column (l & 15) of the B fragment
- * (r2d_wmma.h: gfx1151 keeps the whole 16-wide k run in a lane), so the A gather is one 16-byte
- * chunk of one activation row a lane and needs no cross-lane step; the D fragment hands that lane
- * eight rows -- 2*e + (l >> 4) -- of its one column, which is the shape of the epilogue below. */
-__global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
+/* Native gfx1030 F32 tiled prefill/batched MXFP4 MoE kernel (replaces emulated BF16 WMMA):
+ * 4 waves x 32 lanes = 128 threads own MX_RM_F32 (8) sorted rows by MX_BN_F32 (16) output cols.
+ * Each 32-K E8M0 scale group cooperatively loads the 8 activation rows once into LDS (sh_a[8][32])
+ * via a 256-entry E4M3 LUT, then each wave multiplies against 4 weight columns decoded via a
+ * 16-entry E2M1 LUT in native F32 with exact (sub * act) * sb order. */
+__global__ __launch_bounds__(128) void mx_moe_tiled_f32_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
     uint16_t* __restrict__ y, MxMeta m) {
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-    const int h = lane >> 4, c = lane & 15;
-    const int r0 = blockIdx.x * MX_RM, rend = min(r0 + MX_RM, m.T);
-    const int n = blockIdx.y * MX_BN + 16 * wave + c;
-    /* This lane's column: which part it belongs to, which of the class's rows that part's tile
-     * holds, and whether the column exists for each class at all. A tail block's columns past N
-     * are simply not written; a column past a narrower class's width keeps the zero it is given. */
-    const bool col_in = n < m.N;
-    const int fy = m.N / m.parts;
-    const int part = col_in ? n / fy : 0, within = col_in ? n % fy : 0;
-    int fc[2], wn[2];
-    bool cok[2];
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        fc[q] = m.n[q] / m.parts;
-        wn[q] = part * fc[q] + within;
-        cok[q] = col_in && within < fc[q];
-    }
-    /* Live rows stop at off[m.experts]; trailing rows [live, m.T) are dropped slots that belong
-     * to no expert on this rank and must be zeroed without dereferencing expert m.experts - 1
-     * (which FileStager points at its 8 MiB zero_region_ when unrouted). Rows below off[0] belong
-     * to an earlier cohort and must be left untouched. */
+    __shared__ float sh_e4m3[256];
+    __shared__ float sh_e2m1[16];
+    __shared__ float sh_a[MX_RM_F32][32];
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+
+    sh_e4m3[tid]       = mx_e4m3_f32((uint32_t)tid);
+    sh_e4m3[tid + 128] = mx_e4m3_f32((uint32_t)(tid + 128));
+    if (tid < 16) sh_e2m1[tid] = mx_e2m1_f32((uint32_t)tid);
+    __syncthreads();
+
+    const int r0 = (int)blockIdx.x * MX_RM_F32;
+    const int rend = min(r0 + MX_RM_F32, m.T);
+    const int n_base = (int)blockIdx.y * MX_BN_F32 + wave * MX_COLS_W;
+
     const int live = max(0, min(off[m.experts], m.T));
     const int lrend = min(rend, live);
-    if (col_in && rend > lrend) {
+    if (rend > lrend && lane == 0) {
+        for (int r = lrend; r < rend; ++r) {
 #pragma unroll
-        for (int ee = 0; ee < 8; ++ee) {
-            const int r = r0 + 2 * ee + h;
-            if (r >= lrend && r < rend) y[(long)r * m.yr + n] = (uint16_t)0;
+            for (int nc = 0; nc < MX_COLS_W; ++nc) {
+                const int n = n_base + nc;
+                if (n < m.N) y[(long)r * m.yr + n] = (uint16_t)0;
+            }
         }
     }
     const int first_live = max(0, min(off[0], live));
     if (lrend <= first_live) return;
-    /* The expert whose run holds this block's first live row: the last e with off[e] <= r0. */
+
+    const int fy = m.N / m.parts;
+    int fc[2];
+    fc[0] = m.n[0] / m.parts;
+    fc[1] = m.n[1] / m.parts;
+
+    int wn[2][MX_COLS_W];
+    bool cok[2][MX_COLS_W];
+#pragma unroll
+    for (int nc = 0; nc < MX_COLS_W; ++nc) {
+        const int n = n_base + nc;
+        const bool cin = n < m.N;
+        const int part = cin ? (n / fy) : 0;
+        const int within = cin ? (n % fy) : 0;
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            wn[q][nc] = part * fc[q] + within;
+            cok[q][nc] = cin && within < fc[q];
+        }
+    }
+
     int lo = 0, hi = m.experts;
     while (lo + 1 < hi) {
         const int mid = (lo + hi) >> 1;
         if (off[mid] <= r0) lo = mid; else hi = mid;
     }
+
     for (int e = lo; e < m.experts; ++e) {
         const int s = off[e];
         const int end = min(off[e + 1], live);
@@ -225,124 +173,122 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
         if (end <= r0) continue;
         const int rs = max(s, r0), re = min(end, lrend);
         if (re <= rs) continue;
-        const int cls = e & 1, kc = m.k[cls];
-        /* The A fragment's row is (lane & 15) of the tile; a row outside this run, a dropped slot
-         * and a row past the activation's own row count all read as zeros. */
-        const int ra = r0 + c;
-        int ar = -1;
-        if (ra >= rs && ra < re) {
-            const int sv = sorted[ra];
-            if (sv >= 0) {
-                const int t = m.sorted_a ? ra : sv / m.topk;
-                if (t < m.Arows) ar = t;
-            }
-        }
-        const uint8_t* ap = ar >= 0 ? aq + (long)ar * m.ar : nullptr;
-        /* The activation scale of each of the eight rows this lane accumulates, per 128 of K. */
-        int asrow[8];
+
+        const int cls = e & 1;
+        const int kc = m.k[cls];
+        const int ee0 = rs - r0;
+        const int ee1 = re - r0;
+
+        int asrow[MX_RM_F32];
+        const uint8_t* ap[MX_RM_F32];
 #pragma unroll
-        for (int ee = 0; ee < 8; ++ee) {
-            const int r = r0 + 2 * ee + h;
+        for (int ee = 0; ee < MX_RM_F32; ++ee) {
             int t = -1;
-            if (r >= rs && r < re) {
+            if (ee >= ee0 && ee < ee1) {
+                const int r = r0 + ee;
                 const int sv = sorted[r];
                 if (sv >= 0) {
-                    const int tt = m.sorted_a ? r : sv / m.topk;
+                    const int tt = m.sorted_a ? r : (sv / m.topk);
                     if (tt < m.Arows) t = tt;
                 }
             }
             asrow[ee] = t;
+            ap[ee] = t >= 0 ? (aq + (long)t * m.ar) : nullptr;
         }
-        const uint8_t* wrow = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1) +
-                              (long)(cok[cls] ? wn[cls] : 0) * m.wrow[cls];
-        const uint8_t* srow = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1) +
-                              (long)(cok[cls] ? wn[cls] : 0) * m.srow[cls];
-        float total[8];
+
+        const uint8_t* wbase = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
+        const uint8_t* sbase = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
+        const uint8_t* wrow[MX_COLS_W];
+        const uint8_t* srow[MX_COLS_W];
 #pragma unroll
-        for (int ee = 0; ee < 8; ++ee) total[ee] = 0.f;
+        for (int nc = 0; nc < MX_COLS_W; ++nc) {
+            const int wi = cok[cls][nc] ? wn[cls][nc] : 0;
+            wrow[nc] = wbase + (long)wi * m.wrow[cls];
+            srow[nc] = sbase + (long)wi * m.srow[cls];
+        }
+
+        float total[MX_RM_F32][MX_COLS_W];
+#pragma unroll
+        for (int ee = 0; ee < MX_RM_F32; ++ee)
+#pragma unroll
+            for (int nc = 0; nc < MX_COLS_W; ++nc) total[ee][nc] = 0.0f;
+
         for (int kb = 0; kb < kc; kb += 128) {
-            float act[8];
+            float act[MX_RM_F32];
 #pragma unroll
-            for (int ee = 0; ee < 8; ++ee)
-                act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + kb / 128] : 1.f;
-            unsigned exps = 0x7f7f7f7fu;
-            __builtin_memcpy(&exps, srow + kb / 32, 4);
-            float amax = 0.f;
+            for (int ee = 0; ee < MX_RM_F32; ++ee)
+                act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + (kb >> 7)] : 0.0f;
+
+            unsigned exps[MX_COLS_W];
+            uint32_t wword[MX_COLS_W];
 #pragma unroll
-            for (int ee = 0; ee < 8; ++ee) amax = max(amax, act[ee]);
+            for (int nc = 0; nc < MX_COLS_W; ++nc) {
+                exps[nc] = 0x7f7f7f7fu;
+                wword[nc] = 0u;
+                if (cok[cls][nc]) {
+                    __builtin_memcpy(&exps[nc], srow[nc] + (kb >> 5), 4);
+                    if (lane < 16) __builtin_memcpy(&wword[nc], wrow[nc] + (kb >> 1) + 4 * lane, 4);
+                }
+            }
+
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
-                /* The fragments of the group's two 16-wide k steps, and its codes. */
-                uint32_t fa[2][8], fw[2][8];
+                /* 4 waves cooperatively load 8 activation rows x 32 K-elements into LDS. */
 #pragma unroll
-                for (int t = 0; t < 2; ++t) {
-                    const int k = kb + 32 * g + 16 * t;
-                    uint4 av = make_uint4(0, 0, 0, 0);
-                    if (ap) __builtin_memcpy(&av, ap + k, 16);
-                    const uint32_t a4[4] = { av.x, av.y, av.z, av.w };
-                    unsigned dw0, dw1;
-                    __builtin_memcpy(&dw0, wrow + (k >> 1), 4);
-                    __builtin_memcpy(&dw1, wrow + (k >> 1) + 4, 4);
-                    union { v16bf f; uint32_t u[8]; } qa, qw;
-                    qa.f = r2d::deq16_e4m3(a4);
-                    qw.f = mx_wfrag(dw0, dw1);
-#pragma unroll
-                    for (int d = 0; d < 8; ++d) {
-                        fa[t][d] = qa.u[d];
-                        fw[t][d] = qw.u[d];
-                    }
+                for (int u = 0; u < 2; ++u) {
+                    const int ee = wave * 2 + u;
+                    sh_a[ee][lane] = ap[ee] ? sh_e4m3[ap[ee][kb + 32 * g + lane]] : 0.0f;
                 }
-                const float sb = mx_e8m0((exps >> (8 * g)) & 0xFFu);
-                /* The two 16-wide k steps go to separate accumulators, added in F32 rather than
-                 * chained through the mma's own C: the products are exact, and a pair that
-                 * cancels then cancels in the reference's terms. A scale large enough to magnify
-                 * the mma's last-bit rounding past the tolerance takes the exact fold. */
-                v8f sub;
-                if (__any(sb * amax > 1.f)) {
-                    union { float f[8]; v8f v; } q;
-                    mx_exact8(fa, fw, h, q.f);
-                    sub = q.v;
-                } else {
-                    union { float f[8]; v8f v; } q;
-                    q.v = (v8f)(0.f);
+                __syncthreads();
+
+                float af_row[MX_RM_F32];
 #pragma unroll
-                    for (int t = 0; t < 2; ++t) {
-                        union { uint32_t u[8]; v16bf f; } ua, uw;
+                for (int ee = 0; ee < MX_RM_F32; ++ee)
+                    af_row[ee] = (ee >= ee0 && ee < ee1) ? sh_a[ee][lane] : 0.0f;
+
 #pragma unroll
-                        for (int d = 0; d < 8; ++d) {
-                            ua.u[d] = fa[t][d];
-                            uw.u[d] = fw[t][d];
+                for (int nc = 0; nc < MX_COLS_W; ++nc) {
+                    if (!cok[cls][nc]) continue;
+                    const uint32_t wg = (uint32_t)__shfl((int)wword[nc], 4 * g + (lane >> 3), 32);
+                    const float wf = sh_e2m1[(wg >> (4u * (lane & 7))) & 15u];
+                    const float sb = mx_e8m0((exps[nc] >> (8 * g)) & 0xFFu);
+                    for (int ee = ee0; ee < ee1; ++ee) {
+                        if (asrow[ee] >= 0) {
+                            const float sub = r2d_wave_sum(wf * af_row[ee]);
+                            total[ee][nc] += (sub * act[ee]) * sb;
                         }
-                        q.v += r2d::mma(ua.f, uw.f, (v8f)(0.f));
                     }
-                    sub = q.v;
                 }
-                /* libref's quant_dot order, (sub * sa) * sb, so the numbers are its numbers. */
-#pragma unroll
-                for (int ee = 0; ee < 8; ++ee) total[ee] += (sub[ee] * act[ee]) * sb;
+                __syncthreads();
             }
         }
+
+        if (lane == 0) {
+            for (int ee = ee0; ee < ee1; ++ee) {
+                const int r = r0 + ee;
 #pragma unroll
-        for (int ee = 0; ee < 8; ++ee) {
-            const int r = r0 + 2 * ee + h;
-            if (r < rs || r >= re || !col_in) continue;
-            /* A dropped slot inside a live run keeps the zero: its fold is 0 * scale, and a
-             * column whose E8M0 byte is 255 makes that 0 * NaN. Column past the class's width
-             * in this part likewise. */
-            y[(long)r * m.yr + n] = (cok[cls] && asrow[ee] >= 0) ? r2d::f32_to_bf16(total[ee])
-                                                                 : (uint16_t)0;
+                for (int nc = 0; nc < MX_COLS_W; ++nc) {
+                    const int n = n_base + nc;
+                    if (n < m.N)
+                        y[(long)r * m.yr + n] = (cok[cls][nc] && asrow[ee] >= 0)
+                            ? r2d::f32_to_bf16(total[ee][nc])
+                            : (uint16_t)0;
+                }
+            }
         }
     }
 }
 
 /* Native gfx1030 wave32 F32 decode kernel for small/decode batches (m.T <= 128 && m.experts <= 128):
  * 4 waves x 32 lanes = 128 threads; each wave computes 1 output column n across 32 K-elements
- * (one MXFP4 E8M0 scale group) per step in native F32 with DPP wave-sum, bypassing emulated WMMA
- * and mx_exact8 fallback while keeping exact (sub * act) * sb accumulation order. */
+ * (one MXFP4 E8M0 scale group) per step in native F32 with LDS LUTs and DPP wave-sum,
+ * keeping exact (sub * act) * sb accumulation order. */
 __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
     uint16_t* __restrict__ y, MxMeta m) {
+    __shared__ float sh_e4m3[256];
+    __shared__ float sh_e2m1[16];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int n = (int)blockIdx.y * 4 + wave;
     const bool col_in = n < m.N;
@@ -353,11 +299,17 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
         }
         return;
     }
-    if (!col_in) return;
     const int e = (int)blockIdx.x;
     const int s = max(0, off[e]);
     const int end = min(off[e + 1], live);
     if (end <= s) return;
+
+    sh_e4m3[tid]       = mx_e4m3_f32((uint32_t)tid);
+    sh_e4m3[tid + 128] = mx_e4m3_f32((uint32_t)(tid + 128));
+    if (tid < 16) sh_e2m1[tid] = mx_e2m1_f32((uint32_t)tid);
+    __syncthreads();
+
+    if (!col_in) return;
 
     const int cls = e & 1, kc = m.k[cls];
     const int fy = m.N / m.parts;
@@ -401,12 +353,12 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 const uint32_t wg = (uint32_t)__shfl((int)wword, 4 * g + (lane >> 3), 32);
-                const float wf = mx_e2m1_f32((wg >> (4u * (lane & 7))) & 15u);
+                const float wf = sh_e2m1[(wg >> (4u * (lane & 7))) & 15u];
                 const float sb = mx_e8m0((exps >> (8 * g)) & 0xFFu);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     if (ap[i]) {
-                        const float af = mx_e4m3_f32((uint32_t)ap[i][kb + 32 * g + lane]);
+                        const float af = sh_e4m3[ap[i][kb + 32 * g + lane]];
                         const float sub = r2d_wave_sum(wf * af);
                         total[i] += (sub * act[i]) * sb;
                     }
@@ -507,9 +459,10 @@ int mx_body(const RadArgs* a, RadStream stream) {
                            w[0]->data, s[0]->data, w[1]->data, s[1]->data,
                            (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
     } else {
-        const long gx = ((long)m.T + MX_RM - 1) / MX_RM, gy = ((long)m.N + MX_BN - 1) / MX_BN;
+        const long gx = ((long)m.T + MX_RM_F32 - 1) / MX_RM_F32;
+        const long gy = ((long)m.N + MX_BN_F32 - 1) / MX_BN_F32;
         if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return R2D_NO(RAD_E_SHAPE);
-        hipLaunchKernelGGL(mx_moe_kernel, dim3((unsigned)gx, (unsigned)gy), dim3(32 * MX_WAVES), 0,
+        hipLaunchKernelGGL(mx_moe_tiled_f32_kernel, dim3((unsigned)gx, (unsigned)gy), dim3(128), 0,
                            st, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                            s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
                            (const int*)off->data, (uint16_t*)y->data, m);

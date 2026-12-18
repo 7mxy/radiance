@@ -110,7 +110,7 @@ struct GdpBlock {
     rad_weight a_log = 0, dt_bias = 0, o_norm = 0, wo = 0;
     rad_op op_wq = 0, op_wk = 0, op_wv = 0, op_wog = 0, op_wdec = 0, op_wbeta = 0;
     rad_op op_qconv = 0, op_kconv = 0, op_vconv = 0;
-    rad_op op_rec = 0, op_onorm = 0, op_wo = 0;
+    rad_op op_rec = 0, op_onorm = 0, op_wo = 0, op_ar = 0;
 };
 
 struct DsaBlock {
@@ -124,12 +124,12 @@ struct DsaBlock {
     rad_op op_q_in_norm = 0, op_idx_wqb = 0, op_idx_qq = 0;
     rad_op op_idx_wk = 0, op_idx_knorm = 0, op_idx_kq = 0, op_idx_store = 0;
     rad_op op_idx_gate = 0, op_score = 0, op_select = 0;
-    rad_op op_attn = 0, op_wo = 0;
+    rad_op op_attn = 0, op_wo = 0, op_ar = 0;
 };
 
 struct DenseFfnBlock {
     rad_weight w1 = 0, w2 = 0;
-    rad_op op_w1 = 0, op_act = 0, op_w2 = 0;
+    rad_op op_w1 = 0, op_act = 0, op_w2 = 0, op_ar = 0;
 };
 
 struct MoeBlock {
@@ -153,7 +153,7 @@ struct MoeBlock {
 
     /* Shared expert */
     rad_weight sh_w1 = 0, sh_w2 = 0;
-    rad_op     op_sh_w1 = 0, op_sh_act = 0, op_sh_w2 = 0, op_add_sh = 0;
+    rad_op     op_sh_w1 = 0, op_sh_act = 0, op_sh_w2 = 0, op_sh_ar = 0, op_add_sh = 0;
 };
 
 struct Block {
@@ -445,10 +445,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.dsa_score_cols = ((g.max_ctx + m.kv_block_size - 1) / m.kv_block_size) * m.kv_block_size;
     }
 
-    const int64_t gdp_q_dim = c.gdp_n_heads * c.gdp_k_dim;
-    const int64_t gdp_k_dim = c.gdp_n_heads * c.gdp_nh * c.gdp_k_dim;
-    const int64_t gdp_v_dim = c.gdp_n_heads * c.gdp_nh * c.gdp_v_dim;
-    const int64_t gdp_o_dim = c.gdp_n_heads * c.gdp_v_dim;
+    const bool tp_gdp    = g.world > 1 && (c.gdp_n_heads % g.world) == 0;
+    const bool tp_dsa    = g.world > 1 && (c.n_head % g.world) == 0;
+    const bool tp_dense  = g.world > 1 && (c.hidden_dim % g.world) == 0;
+    const bool tp_shared = g.world > 1 && c.num_shared_experts > 0 &&
+                           (c.expert_hidden_dim % g.world) == 0;
+
+    const int64_t gdp_h_loc = tp_gdp    ? (c.gdp_n_heads / g.world)      : c.gdp_n_heads;
+    const int64_t dsa_h_loc = tp_dsa    ? (c.n_head / g.world)           : c.n_head;
+    const int64_t dff_loc   = tp_dense  ? (c.hidden_dim / g.world)       : c.hidden_dim;
+    const int64_t sh_loc    = tp_shared ? (c.expert_hidden_dim / g.world) : c.expert_hidden_dim;
+
+    const int64_t gdp_q_dim = gdp_h_loc * c.gdp_k_dim;
+    const int64_t gdp_k_dim = gdp_h_loc * c.gdp_nh * c.gdp_k_dim;
+    const int64_t gdp_v_dim = gdp_h_loc * c.gdp_nh * c.gdp_v_dim;
+    const int64_t gdp_o_dim = gdp_h_loc * c.gdp_v_dim;
 
     if (has_gdp) {
         auto decl_conv_grp = [&](const char* name, int64_t ch) -> rad_kvgroup {
@@ -467,7 +478,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RadKVGroupDecl sd{};
         sd.kind         = RAD_KV_LINEAR;
         sd.dtype        = RAD_F32;
-        sd.n_head_kv    = c.gdp_n_heads;
+        sd.n_head_kv    = gdp_h_loc;
         sd.state_dim[0] = c.gdp_v_dim;
         sd.state_dim[1] = c.gdp_k_dim;
         m.kv_gdp_st     = rad_decl_kv_group(b, nm.f("kv_gdp_state"), &sd);
@@ -490,14 +501,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.gdp_k     = decl_b(b, nm.f("gdp.k"), RAD_BF16, { T, gdp_k_dim });
         m.gdp_v     = decl_b(b, nm.f("gdp.v"), RAD_BF16, { T, gdp_v_dim });
         m.gdp_z     = decl_b(b, nm.f("gdp.z"), RAD_BF16, { T, gdp_o_dim });
-        m.gdp_a     = decl_b(b, nm.f("gdp.a"), RAD_BF16, { T, c.gdp_n_heads });
-        m.gdp_b     = decl_b(b, nm.f("gdp.b"), RAD_BF16, { T, c.gdp_n_heads * c.gdp_nh });
+        m.gdp_a     = decl_b(b, nm.f("gdp.a"), RAD_BF16, { T, gdp_h_loc });
+        m.gdp_b     = decl_b(b, nm.f("gdp.b"), RAD_BF16, { T, gdp_h_loc * c.gdp_nh });
         m.gdp_o     = decl_b(b, nm.f("gdp.o"), RAD_BF16, { T, gdp_o_dim });
         m.gdp_on    = decl_b(b, nm.f("gdp.on"), RAD_BF16, { T, gdp_o_dim });
     }
 
     if (has_dsa) {
-        const int64_t qd = c.n_head * c.head_dim;
+        const int64_t qd = dsa_h_loc * c.head_dim;
         m.dsa_q      = decl_b(b, nm.f("dsa.q"), RAD_BF16, { T, qd });
         m.dsa_k      = decl_b(b, nm.f("dsa.k"), RAD_BF16, { T, c.head_dim });
         m.dsa_v      = decl_b(b, nm.f("dsa.v"), RAD_BF16, { T, c.head_dim });
@@ -517,8 +528,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     if (has_dense) {
-        m.dff_mid = decl_b(b, nm.f("dff.mid"), RAD_BF16, { T, c.hidden_dim });
-        m.dff_act = decl_b(b, nm.f("dff.act"), RAD_BF16, { T, c.hidden_dim });
+        m.dff_mid = decl_b(b, nm.f("dff.mid"), RAD_BF16, { T, dff_loc });
+        m.dff_act = decl_b(b, nm.f("dff.act"), RAD_BF16, { T, dff_loc });
     }
 
     if (has_moe) {
@@ -545,8 +556,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.moe_z_norm = decl_b(b, nm.f("moe.z_norm"), RAD_BF16, { T, c.expert_latent_dim });
 
         if (c.num_shared_experts > 0) {
-            m.moe_sh1    = decl_b(b, nm.f("moe.sh1"), RAD_BF16, { T, c.expert_hidden_dim });
-            m.moe_sha    = decl_b(b, nm.f("moe.sha"), RAD_BF16, { T, c.expert_hidden_dim });
+            m.moe_sh1    = decl_b(b, nm.f("moe.sh1"), RAD_BF16, { T, sh_loc });
+            m.moe_sha    = decl_b(b, nm.f("moe.sha"), RAD_BF16, { T, sh_loc });
             m.moe_sh_out = decl_b(b, nm.f("moe.sh_out"), RAD_BF16, { T, D });
         }
     }
@@ -632,32 +643,34 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_bind_layer_kv(b, gb.kv_layer, m.kv_gdp_cv));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, gb.kv_layer, m.kv_gdp_st));
 
+            const int gdp_sh_r = tp_gdp ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+            const int gdp_sh_c = tp_gdp ? RAD_SHARD_COL : RAD_SHARD_NONE;
             auto mw_bf16 = [&](const char* rname, const char* ckpt_sfx,
-                               std::initializer_list<int64_t> sh) -> rad_weight {
+                               std::initializer_list<int64_t> sh, int shard) -> rad_weight {
                 const char* rn = nm.f("blk.%d.%s", bi, rname);
                 if (map_copy(b, rn, nm.ckpt("layers.%d.attention.%s", mi, ckpt_sfx)) < 0) return 0;
-                return decl_w(b, rn, RAD_BF16, sh, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
+                return decl_w(b, rn, RAD_BF16, sh, RAD_ACCESS_PER_TOKEN, shard, wg);
             };
             auto mw_f32 = [&](const char* rname, const char* ckpt_sfx,
-                              std::initializer_list<int64_t> sh) -> rad_weight {
+                              std::initializer_list<int64_t> sh, int shard) -> rad_weight {
                 const char* rn = nm.f("blk.%d.%s", bi, rname);
                 if (map_copy(b, rn, nm.ckpt("layers.%d.attention.%s", mi, ckpt_sfx)) < 0) return 0;
-                return decl_w(b, rn, RAD_F32, sh, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
+                return decl_w(b, rn, RAD_F32, sh, RAD_ACCESS_PER_TOKEN, shard, wg);
             };
 
-            gb.wq      = mw_bf16("gdp_wq.weight", "wq.weight", { gdp_q_dim, D });
-            gb.wk      = mw_bf16("gdp_wk.weight", "wk.weight", { gdp_k_dim, D });
-            gb.wv      = mw_bf16("gdp_wv.weight", "wv.weight", { gdp_v_dim, D });
-            gb.wo_gate = mw_bf16("gdp_wog.weight", "wo_gate.weight", { gdp_o_dim, D });
-            gb.w_decay = mw_bf16("gdp_wdec.weight", "w_decay.weight", { c.gdp_n_heads, D });
-            gb.w_beta  = mw_bf16("gdp_wbeta.weight", "w_beta.weight", { c.gdp_n_heads * c.gdp_nh, D });
-            gb.q_conv  = mw_bf16("gdp_qconv.weight", "q_conv1d.weight", { gdp_q_dim, c.gdp_conv_k });
-            gb.k_conv  = mw_bf16("gdp_kconv.weight", "k_conv1d.weight", { gdp_k_dim, c.gdp_conv_k });
-            gb.v_conv  = mw_bf16("gdp_vconv.weight", "v_conv1d.weight", { gdp_v_dim, c.gdp_conv_k });
-            gb.a_log   = mw_f32 ("gdp_alog.weight", "decay.A_log", { c.gdp_n_heads });
-            gb.dt_bias = mw_f32 ("gdp_dtbias.weight", "decay.dt_bias", { c.gdp_n_heads });
-            gb.o_norm  = mw_f32 ("gdp_onorm.weight", "o_norm.weight", { gdp_o_dim });
-            gb.wo      = mw_bf16("gdp_wo.weight", "wo.weight", { D, gdp_o_dim });
+            gb.wq      = mw_bf16("gdp_wq.weight", "wq.weight", { gdp_q_dim, D }, gdp_sh_r);
+            gb.wk      = mw_bf16("gdp_wk.weight", "wk.weight", { gdp_k_dim, D }, gdp_sh_r);
+            gb.wv      = mw_bf16("gdp_wv.weight", "wv.weight", { gdp_v_dim, D }, gdp_sh_r);
+            gb.wo_gate = mw_bf16("gdp_wog.weight", "wo_gate.weight", { gdp_o_dim, D }, gdp_sh_r);
+            gb.w_decay = mw_bf16("gdp_wdec.weight", "w_decay.weight", { gdp_h_loc, D }, gdp_sh_r);
+            gb.w_beta  = mw_bf16("gdp_wbeta.weight", "w_beta.weight", { gdp_h_loc * c.gdp_nh, D }, gdp_sh_r);
+            gb.q_conv  = mw_bf16("gdp_qconv.weight", "q_conv1d.weight", { gdp_q_dim, c.gdp_conv_k }, gdp_sh_r);
+            gb.k_conv  = mw_bf16("gdp_kconv.weight", "k_conv1d.weight", { gdp_k_dim, c.gdp_conv_k }, gdp_sh_r);
+            gb.v_conv  = mw_bf16("gdp_vconv.weight", "v_conv1d.weight", { gdp_v_dim, c.gdp_conv_k }, gdp_sh_r);
+            gb.a_log   = mw_f32 ("gdp_alog.weight", "decay.A_log", { gdp_h_loc }, gdp_sh_r);
+            gb.dt_bias = mw_f32 ("gdp_dtbias.weight", "decay.dt_bias", { gdp_h_loc }, gdp_sh_r);
+            gb.o_norm  = mw_f32 ("gdp_onorm.weight", "o_norm.weight", { gdp_o_dim }, gdp_sh_r);
+            gb.wo      = mw_bf16("gdp_wo.weight", "wo.weight", { D, gdp_o_dim }, gdp_sh_c);
             if (!gb.wq || !gb.wk || !gb.wv || !gb.wo_gate || !gb.w_decay || !gb.w_beta ||
                 !gb.q_conv || !gb.k_conv || !gb.v_conv || !gb.a_log || !gb.dt_bias ||
                 !gb.o_norm || !gb.wo)
@@ -667,8 +680,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             gb.op_wk    = decl_gemm_bf16(b, T, gdp_k_dim, D, gb.wk, m.h_attn, m.gdp_k_raw);
             gb.op_wv    = decl_gemm_bf16(b, T, gdp_v_dim, D, gb.wv, m.h_attn, m.gdp_v_raw);
             gb.op_wog   = decl_gemm_bf16(b, T, gdp_o_dim, D, gb.wo_gate, m.h_attn, m.gdp_z);
-            gb.op_wdec  = decl_gemm_bf16(b, T, c.gdp_n_heads, D, gb.w_decay, m.h_attn, m.gdp_a);
-            gb.op_wbeta = decl_gemm_bf16(b, T, c.gdp_n_heads * c.gdp_nh, D, gb.w_beta, m.h_attn, m.gdp_b);
+            gb.op_wdec  = decl_gemm_bf16(b, T, gdp_h_loc, D, gb.w_decay, m.h_attn, m.gdp_a);
+            gb.op_wbeta = decl_gemm_bf16(b, T, gdp_h_loc * c.gdp_nh, D, gb.w_beta, m.h_attn, m.gdp_b);
 
             auto decl_conv_op = [&](int64_t ch, rad_weight w, rad_buf in, rad_buf out) {
                 return rw(b, RAD_OP(b, "gdp_conv_step",
@@ -683,7 +696,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             gb.op_vconv = decl_conv_op(gdp_v_dim, gb.v_conv, m.gdp_v_raw, m.gdp_v);
 
             gb.op_rec = rw(b, RAD_OP(b, "gdp_recurrence",
-                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_heads", c.gdp_n_heads),
+                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_heads", gdp_h_loc),
                                          RAD_INT("k_dim", c.gdp_k_dim), RAD_INT("v_dim", c.gdp_v_dim),
                                          RAD_INT("num_householder", c.gdp_nh),
                                          RAD_INT("seqs", g.max_seqs),
@@ -694,13 +707,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                            { m.gdp_q, m.gdp_k, m.gdp_v, m.gdp_a, m.gdp_b }, { m.gdp_o });
 
             gb.op_onorm = rw(b, RAD_OP(b, "gdp_rmsnorm_gated",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_heads", c.gdp_n_heads),
+                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_heads", gdp_h_loc),
                                            RAD_INT("head_dim", c.gdp_v_dim),
                                            RAD_F64("eps", c.norm_eps), RAD_STR("dtype", "bf16")),
                                 RAD_WEIGHTS(gb.o_norm)),
                              { m.gdp_o, m.gdp_z }, { m.gdp_on });
 
             gb.op_wo = decl_gemm_bf16(b, T, D, gdp_o_dim, gb.wo, m.gdp_on, m.u_out);
+            if (tp_gdp) gb.op_ar = decl_all_reduce_exact(b, g, m.u_out);
         } else {
             /* DSA Sparse MQA + Lightning Indexer */
             DsaBlock& db = blk.dsa;
@@ -708,12 +722,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_bind_layer_kv(b, db.kv_layer, m.kv_dsa_kv));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, db.kv_layer, m.kv_dsa_idx));
 
-            const int64_t qd = c.n_head * c.head_dim;
+            const int64_t qd = dsa_h_loc * c.head_dim;
+            const int dsa_sh_r = tp_dsa ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+            const int dsa_sh_c = tp_dsa ? RAD_SHARD_COL : RAD_SHARD_NONE;
             auto mw_bf16 = [&](const char* rname, const char* ckpt_sfx,
-                               std::initializer_list<int64_t> sh) -> rad_weight {
+                               std::initializer_list<int64_t> sh,
+                               int shard = RAD_SHARD_NONE) -> rad_weight {
                 const char* rn = nm.f("blk.%d.%s", bi, rname);
                 if (map_copy(b, rn, nm.ckpt("layers.%d.attention.%s", mi, ckpt_sfx)) < 0) return 0;
-                return decl_w(b, rn, RAD_BF16, sh, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
+                return decl_w(b, rn, RAD_BF16, sh, RAD_ACCESS_PER_TOKEN, shard, wg);
             };
             auto mw_f32 = [&](const char* rname, const char* ckpt_sfx,
                               std::initializer_list<int64_t> sh) -> rad_weight {
@@ -722,10 +739,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 return decl_w(b, rn, RAD_F32, sh, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
             };
 
-            db.wq = mw_bf16("dsa_wq.weight", "wq.weight", { qd, D });
+            db.wq = mw_bf16("dsa_wq.weight", "wq.weight", { qd, D }, dsa_sh_r);
             db.wk = mw_bf16("dsa_wk.weight", "wk.weight", { c.head_dim, D });
             db.wv = mw_bf16("dsa_wv.weight", "wv.weight", { c.head_dim, D });
-            db.wo = mw_bf16("dsa_wo.weight", "wo.weight", { D, qd });
+            db.wo = mw_bf16("dsa_wo.weight", "wo.weight", { D, qd }, dsa_sh_c);
 
             db.q_in_norm_w = mw_f32("dsa_idx_qnorm.weight", "indexer.q_input_norm.weight", { D });
             db.q_in_norm_b = mw_f32("dsa_idx_qnorm.bias", "indexer.q_input_norm.bias", { D });
@@ -804,7 +821,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                  RAD_NOWEIGHTS),
                               { m.dsa_scores }, { m.dsa_slots, m.dsa_len });
             db.op_attn = rw(b, RAD_OP(b, "sparse_mqa_attn",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_head", c.n_head),
+                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_head", dsa_h_loc),
                                           RAD_INT("head_dim", c.head_dim),
                                           RAD_INT("max_sel", c.dsa_topk),
                                           RAD_INT("block_size", m.kv_block_size),
@@ -814,6 +831,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_NOWEIGHTS),
                             { m.dsa_q, m.dsa_slots, m.dsa_len }, { m.dsa_o });
             db.op_wo = decl_gemm_bf16(b, T, D, qd, db.wo, m.dsa_o, m.u_out);
+            if (tp_dsa) db.op_ar = decl_all_reduce_exact(b, g, m.u_out);
         }
 
         /* ---- FFN: Dense or Shortcut Latent MoE ---- */
@@ -830,17 +848,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const char* w2_nm = nm.f("blk.%d.dff_w2.weight", bi);
             RAD_ARCH_TRY(map_copy(b, w1_nm, nm.ckpt("layers.%d.ffn.ffn.w1.weight", fi)));
             RAD_ARCH_TRY(map_copy(b, w2_nm, nm.ckpt("layers.%d.ffn.ffn.w2.weight", fi)));
-            df.w1 = decl_w(b, w1_nm, RAD_BF16, { c.hidden_dim, D }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
-            df.w2 = decl_w(b, w2_nm, RAD_BF16, { D, c.hidden_dim }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
+            df.w1 = decl_w(b, w1_nm, RAD_BF16, { dff_loc, D }, RAD_ACCESS_PER_TOKEN,
+                           tp_dense ? RAD_SHARD_ROW : RAD_SHARD_NONE, wg);
+            df.w2 = decl_w(b, w2_nm, RAD_BF16, { D, dff_loc }, RAD_ACCESS_PER_TOKEN,
+                           tp_dense ? RAD_SHARD_COL : RAD_SHARD_NONE, wg);
             if (!df.w1 || !df.w2) return RAD_E_INVAL;
-            df.op_w1 = decl_gemm_bf16(b, T, c.hidden_dim, D, df.w1, m.h_ffn, m.dff_mid);
+            df.op_w1 = decl_gemm_bf16(b, T, dff_loc, D, df.w1, m.h_ffn, m.dff_mid);
             df.op_act = rw(b, RAD_OP(b, "clamped_relu2",
-                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", c.hidden_dim),
+                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", dff_loc),
                                          RAD_F64("clamp_scale", c.clamp_scale),
                                          RAD_STR("dtype", "bf16")),
                               RAD_NOWEIGHTS),
                            { m.dff_mid }, { m.dff_act });
-            df.op_w2 = decl_gemm_bf16(b, T, D, c.hidden_dim, df.w2, m.dff_act, m.u_out);
+            df.op_w2 = decl_gemm_bf16(b, T, D, dff_loc, df.w2, m.dff_act, m.u_out);
+            if (tp_dense) df.op_ar = decl_all_reduce_exact(b, g, m.u_out);
         } else if (blk.spec.ffn == FFN_MOE) {
             const int fi = blk.spec.ffn_ckpt_idx; /* == mi */
             RAD_ARCH_TRY(decl_wide_conn(
@@ -1004,16 +1025,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 const char* sw2 = nm.f("blk.%d.moe_sh_w2.weight", bi);
                 RAD_ARCH_TRY(map_copy(b, sw1, nm.ckpt("layers.%d.shared_experts.w1.weight", fi)));
                 RAD_ARCH_TRY(map_copy(b, sw2, nm.ckpt("layers.%d.shared_experts.w2.weight", fi)));
-                mb.sh_w1 = decl_w(b, sw1, RAD_BF16, { DE, D }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
-                mb.sh_w2 = decl_w(b, sw2, RAD_BF16, { D, DE }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
-                mb.op_sh_w1 = decl_gemm_bf16(b, T, DE, D, mb.sh_w1, m.h_ffn, m.moe_sh1);
+                mb.sh_w1 = decl_w(b, sw1, RAD_BF16, { sh_loc, D }, RAD_ACCESS_PER_TOKEN,
+                                  tp_shared ? RAD_SHARD_ROW : RAD_SHARD_NONE, wg);
+                mb.sh_w2 = decl_w(b, sw2, RAD_BF16, { D, sh_loc }, RAD_ACCESS_PER_TOKEN,
+                                  tp_shared ? RAD_SHARD_COL : RAD_SHARD_NONE, wg);
+                mb.op_sh_w1 = decl_gemm_bf16(b, T, sh_loc, D, mb.sh_w1, m.h_ffn, m.moe_sh1);
                 mb.op_sh_act = rw(b, RAD_OP(b, "clamped_relu2",
-                                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", DE),
+                                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", sh_loc),
                                                  RAD_F64("clamp_scale", c.clamp_scale),
                                                  RAD_STR("dtype", "bf16")),
                                       RAD_NOWEIGHTS),
                                   { m.moe_sh1 }, { m.moe_sha });
-                mb.op_sh_w2 = decl_gemm_bf16(b, T, D, DE, mb.sh_w2, m.moe_sha, m.moe_sh_out);
+                mb.op_sh_w2 = decl_gemm_bf16(b, T, D, sh_loc, mb.sh_w2, m.moe_sha, m.moe_sh_out);
+                if (tp_shared) mb.op_sh_ar = decl_all_reduce_exact(b, g, m.moe_sh_out);
                 mb.op_add_sh = rw(b, RAD_OP(b, "add",
                                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
                                                  RAD_STR("dtype", "bf16")),
@@ -1116,6 +1140,7 @@ static void step(RadCtx* ctx, const RadBatch* batch) {
             RAD_ISSUE_N(ctx, gb.op_onorm, T, brows(m.gdp_o, T), brows(m.gdp_z, T),
                         RAD_W(gb.o_norm), brows(m.gdp_on, T));
             RAD_ISSUE_N(ctx, gb.op_wo, T, brows(m.gdp_on, T), RAD_W(gb.wo), brows(m.u_out, T));
+            if (gb.op_ar) RAD_ISSUE_N(ctx, gb.op_ar, T * c.n_embd, brows(m.u_out, T), RAD_NONE);
         } else {
             const DsaBlock& db = blk.dsa;
             const auto* kb = kv_batch(batch, m.kv_dsa_kv);
@@ -1166,6 +1191,7 @@ static void step(RadCtx* ctx, const RadBatch* batch) {
             RAD_ISSUE_N(ctx, db.op_attn, T, brows(m.dsa_q, T), kv_cache(m.kv_dsa_kv, db.kv_layer),
                         brows(m.dsa_slots, T), brows(m.dsa_len, T), brows(m.dsa_o, T));
             RAD_ISSUE_N(ctx, db.op_wo, T, brows(m.dsa_o, T), RAD_W(db.wo), brows(m.u_out, T));
+            if (db.op_ar) RAD_ISSUE_N(ctx, db.op_ar, T * c.n_embd, brows(m.u_out, T), RAD_NONE);
         }
 
         /* 3. Write mixer output into wide residual streams. */
@@ -1181,6 +1207,7 @@ static void step(RadCtx* ctx, const RadBatch* batch) {
             RAD_ISSUE_N(ctx, df.op_w1, T, brows(m.h_ffn, T), RAD_W(df.w1), brows(m.dff_mid, T));
             RAD_ISSUE_N(ctx, df.op_act, T, brows(m.dff_mid, T), brows(m.dff_act, T));
             RAD_ISSUE_N(ctx, df.op_w2, T, brows(m.dff_act, T), RAD_W(df.w2), brows(m.u_out, T));
+            if (df.op_ar) RAD_ISSUE_N(ctx, df.op_ar, T * c.n_embd, brows(m.u_out, T), RAD_NONE);
             RAD_ISSUE_N(ctx, blk.ffn_conn.op_write, T, brows(m.r_buf, T), brows(m.u_out, T),
                         RAD_W(blk.ffn_conn.write_logit), RAD_W(blk.ffn_conn.ret_logit));
         } else if (blk.spec.ffn == FFN_MOE) {
@@ -1231,6 +1258,8 @@ static void step(RadCtx* ctx, const RadBatch* batch) {
                 RAD_ISSUE_N(ctx, mb.op_sh_act, T, brows(m.moe_sh1, T), brows(m.moe_sha, T));
                 RAD_ISSUE_N(ctx, mb.op_sh_w2, T, brows(m.moe_sha, T), RAD_W(mb.sh_w2),
                             brows(m.moe_sh_out, T));
+                if (mb.op_sh_ar)
+                    RAD_ISSUE_N(ctx, mb.op_sh_ar, T * c.n_embd, brows(m.moe_sh_out, T), RAD_NONE);
                 RAD_ISSUE_N(ctx, mb.op_add_sh, T, brows(m.u_out, T), brows(m.moe_sh_out, T),
                             brows(m.u_out, T));
             }
@@ -1255,14 +1284,29 @@ static void step(RadCtx* ctx, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
+    out->kv_fp8_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;
+}
+
+static const RadChatFormat* chat_format(const RadModelMeta*) {
+    static const RadChatFormat f = [] {
+        RadChatFormat x{};
+        x.struct_size = sizeof(x);
+        x.name = "plugin:nemochonk";
+        x.reasoning_open = "[THINK]";
+        x.reasoning_close = "[/THINK]";
+        x.reasoning_in_prompt = RAD_CHAT_THINK_FROM_PROMPT;
+        return x;
+    }();
+    return &f;
 }
 
 }  /* namespace nemochonk */
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(nemochonk)
+RAD_ARCH_CHAT_FORMAT(nemochonk)
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN(nemochonk, "nemochonk", "", "0.1.0",
                 "Mistral 5 / NemoChonk (GDP linear attention + NoPE Sparse MQA + Wide Residual + "

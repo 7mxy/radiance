@@ -7111,7 +7111,7 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
   "bf16/f32 q/out, bf16/fp8_e4m3 paged kv, i32 slots/len, fp32 softmax",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cNcSparseMqa), NOTUNE,
-  nullptr, nullptr, r2d_rad_sparse_mqa_attn },
+  nullptr, nullptr, r2d_rad_sparse_mqa_attn, r2d_rad_sparse_mqa_attn_scratch },
 };
 
 /* ================================================================================== the exports */
