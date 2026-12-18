@@ -157,6 +157,11 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
 
     const int64_t n_seqs = cu.shape[0] - 1;
     const int64_t n_slots = state.shape[0];
+    const RadTensor* acc_t = (a->n_t >= 13 && a->t[12].data) ? &a->t[12] : nullptr;
+    if (acc_t && (acc_t->dtype != RAD_I32 || numel(acc_t) < n_seqs)) return RAD_E_SHAPE;
+    const int64_t pitch = (slots.rank == 2) ? slots.shape[1] : 1;
+    const int64_t sl_c  = (slots.rank == 2) ? slots.stride[1] : 0;
+    const bool verify   = (acc_t != nullptr) && (pitch > 1);
     const float q_scale = 1.0f / std::sqrt((float)dk);
     constexpr float kL2Eps = 1e-6f;
 
@@ -167,8 +172,12 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
         const int64_t t0 = cu_at(&cu, s);
         const int64_t t1 = cu_at(&cu, s + 1);
         if (t1 <= t0) continue;
-        const int64_t slot = ld_int(slots.dtype, slots.data, s * slots.stride[0]);
-        if (slot < 0 || slot >= n_slots) continue;
+        int64_t na = verify ? ld_int(acc_t->dtype, acc_t->data, offlin(acc_t, s)) : 1;
+        if (na < 1) na = 1;
+        if (na > pitch) na = pitch;
+        const int64_t read_slot = ld_int(slots.dtype, slots.data,
+                                         s * slots.stride[0] + (verify ? (na - 1) * sl_c : 0));
+        if (read_slot < 0 || read_slot >= n_slots) continue;
 
         REF_PAR_FOR(H * (t1 - t0) * dv * dk)
         for (int64_t h = 0; h < H; ++h) {
@@ -180,7 +189,7 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
             for (int64_t vi = 0; vi < dv; ++vi)
                 for (int64_t ki = 0; ki < dk; ++ki)
                     S[(size_t)(vi * dk + ki)] =
-                        ((const float*)state.data)[slot * st0 + h * st1 + vi * st2 + ki * st3];
+                        ((const float*)state.data)[read_slot * st0 + h * st1 + vi * st2 + ki * st3];
 
             for (int64_t t = t0; t < t1; ++t) {
                 const int64_t p = ld_int(pos.dtype, pos.data, t * pos.stride[0]);
@@ -239,12 +248,28 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
                     for (int64_t ki = 0; ki < dk; ++ki) acc += row[ki] * qh[(size_t)ki];
                     stt(&o, ob + vi * laststride(&o), acc);
                 }
+
+                if (verify) {
+                    const int64_t step_i = t - t0;
+                    if (step_i < pitch) {
+                        const int64_t w_slot =
+                            ld_int(slots.dtype, slots.data, s * slots.stride[0] + step_i * sl_c);
+                        if (w_slot >= 0 && w_slot < n_slots) {
+                            for (int64_t vi = 0; vi < dv; ++vi)
+                                for (int64_t ki = 0; ki < dk; ++ki)
+                                    ((float*)state.data)[w_slot * st0 + h * st1 + vi * st2 + ki * st3] =
+                                        S[(size_t)(vi * dk + ki)];
+                        }
+                    }
+                }
             }
 
-            for (int64_t vi = 0; vi < dv; ++vi)
-                for (int64_t ki = 0; ki < dk; ++ki)
-                    ((float*)state.data)[slot * st0 + h * st1 + vi * st2 + ki * st3] =
-                        S[(size_t)(vi * dk + ki)];
+            if (!verify) {
+                for (int64_t vi = 0; vi < dv; ++vi)
+                    for (int64_t ki = 0; ki < dk; ++ki)
+                        ((float*)state.data)[read_slot * st0 + h * st1 + vi * st2 + ki * st3] =
+                            S[(size_t)(vi * dk + ki)];
+            }
         }
     }
     return RAD_OK;

@@ -183,6 +183,14 @@ struct NcMeta {
         add("moe.router_bias_space", flash ? "logit" : "score");
         add("moe.experts_fake_quant", "mxfp4");
         add("activation.clamp_scale", "16.0");
+        add("mtp.n_layers", "1");
+        add("mtp.depth", "3");
+        add("mtp.is_moe", "true");
+        add("mtp.shortcut_moe", flash ? "false" : "true");
+        add("mtp.dsa.n_heads", std::to_string(Hidx));
+        add("mtp.dsa.head_dim", "128");
+        add("mtp.dsa.topk", "2048");
+        add("mtp.dsa.norm_eps", "1e-6");
 
         for (size_t i = 0; i < k.size(); ++i) {
             kp.push_back(k[i].c_str());
@@ -276,6 +284,183 @@ TEST(nemochonk_declare_nano_and_flash_world1_and_world4) {
             nemochonk::g_models[0].reset();
         }
     }
+}
+
+TEST(nemochonk_declare_mtp_and_probe_nano_vs_flash) {
+    for (bool flash : { false, true }) {
+        NcMeta m(flash);
+        RadArchProbe pr{};
+        CHECK_EQ(nemochonk::probe(&m.meta, &pr), RAD_OK);
+        CHECK_EQ(pr.draft_depth, 3);
+        CHECK_EQ(pr.kv_fp8_ok, 1);
+
+        RadBuilder b{};
+        RadBuildCtx ctx = nc_ctx(1, 4);
+        ctx.max_spec = 3;
+        ctx.expert_split = "152,56,152,152";
+        const int rc = nemochonk::declare(&b, &m.meta, &ctx);
+        CHECK_EQ(rc, RAD_OK);
+
+        const auto* mdl = nemochonk::g_models[1].get();
+        CHECK(mdl != nullptr);
+        CHECK(mdl->have_mtp);
+        CHECK_EQ(mdl->mtp.shortcut_moe, !flash);
+        CHECK_EQ(mdl->mtp.layer_grp, flash ? 92 : 72);
+        CHECK_EQ(mdl->n_expert_local, 56);
+        CHECK_EQ(mdl->expert_base, 152);
+
+        bool saw_eh = false, saw_sc_norm = false, saw_mtp_exp = false;
+        for (const auto& w : b.weights) {
+            if (w.name == "mtp.eh_proj.weight") saw_eh = true;
+            if (w.name == "mtp.blk.0.sc_moe.pre_norm.weight") saw_sc_norm = true;
+            if (w.name == "mtp.blk.0.exp.152.w1.weight") {
+                saw_mtp_exp = true;
+                CHECK_EQ(w.d.group.layer, flash ? 92 : 72);
+            }
+        }
+        CHECK(saw_eh);
+        CHECK_EQ(saw_sc_norm, !flash);
+        CHECK(saw_mtp_exp);
+
+        int n_dsa = 0, n_router = 0, n_ple = 0;
+        for (const auto& op : b.ops) {
+            if (op.op == "sparse_mqa_attn") ++n_dsa;
+            if (op.op == "router_sigmoid_topk") ++n_router;
+            if (op.op == "ple_conv") ++n_ple;
+        }
+        CHECK_EQ(n_dsa, (flash ? 12 : 8) + 1);
+        CHECK_EQ(n_router, (flash ? 36 : 28) + 1);
+        CHECK_EQ(n_ple, (flash ? 40 : 32) * 3);
+
+        nemochonk::g_models[1].reset();
+    }
+}
+
+TEST(nemochonk_ref_gdp_recurrence_speculative_verify_rollback) {
+    /* Verify 2D slots[1, 4] + accepted rollback matches clean 1-token-at-a-time recurrence
+     * when speculative draft tokens 2 and 3 are rejected (only 2 of 4 accepted)! */
+    const int64_t H = 2, dk = 8, dv = 4, nh = 3;
+    const int64_t N_TOT = 8;
+    std::vector<float> q((size_t)(N_TOT * H * dk)), k((size_t)(N_TOT * H * nh * dk)),
+                       v((size_t)(N_TOT * H * nh * dv)), adec((size_t)(N_TOT * H)),
+                       b((size_t)(N_TOT * H * nh)), A_log = { 1.1f, 2.2f }, dt_bias = { 0.3f, 0.8f };
+    for (size_t i = 0; i < q.size(); ++i) q[i] = std::sin((float)(i + 1) * 0.17f);
+    for (size_t i = 0; i < k.size(); ++i) k[i] = std::cos((float)(i + 2) * 0.29f);
+    for (size_t i = 0; i < v.size(); ++i) v[i] = std::sin((float)(i + 3) * 0.11f);
+    for (size_t i = 0; i < adec.size(); ++i) adec[i] = 0.5f + 0.2f * (float)(i % 7);
+    for (size_t i = 0; i < b.size(); ++i) b[i] = -0.3f + 0.4f * (float)(i % 5);
+
+    /* Golden path: tokens 0, 1 (prefill), then 2, 3 (accepted), then 6, 7 (new tokens after rejecting 4, 5). */
+    const int64_t golden_idx[6] = { 0, 1, 2, 3, 6, 7 };
+    std::vector<float> S_gold((size_t)(6 * H * dv * dk), 0.0f);
+    std::vector<float> o_gold((size_t)(6 * H * dv), 0.0f);
+    for (int64_t step = 0; step < 6; ++step) {
+        const int64_t idx = golden_idx[step];
+        std::vector<int32_t> cu1 = { 0, 1 }, sl1 = { 1 }, pos1 = { (int32_t)step };
+        CHECK_EQ(call_op("gdp_recurrence",
+                         { make_t(q.data() + idx * H * dk, RAD_F32, { 1, H * dk }),
+                           make_t(k.data() + idx * H * nh * dk, RAD_F32, { 1, H * nh * dk }),
+                           make_t(v.data() + idx * H * nh * dv, RAD_F32, { 1, H * nh * dv }),
+                           make_t(adec.data() + idx * H, RAD_F32, { 1, H }),
+                           make_t(b.data() + idx * H * nh, RAD_F32, { 1, H * nh }),
+                           make_t(A_log.data(), RAD_F32, { H }),
+                           make_t(dt_bias.data(), RAD_F32, { H }),
+                           make_t(S_gold.data(), RAD_F32, { 6, H, dv, dk }),
+                           make_t(cu1.data(), RAD_I32, { 2 }),
+                           make_t(sl1.data(), RAD_I32, { 1 }),
+                           make_t(pos1.data(), RAD_I32, { 1 }),
+                           make_t(o_gold.data() + step * H * dv, RAD_F32, { 1, H * dv }) },
+                         { RAD_INT("M", 1), RAD_INT("n_heads", H), RAD_INT("k_dim", dk),
+                           RAD_INT("v_dim", dv), RAD_INT("num_householder", nh), RAD_INT("seqs", 1),
+                           RAD_INT("has_lower_bound", 1), RAD_F64("lower_bound", -20.0),
+                           RAD_STR("dtype", "f32") }),
+                 RAD_OK);
+    }
+
+    /* Speculative path with 2D slots[1, 4] = {1, 2, 3, 4}:
+     *   1) Prefill tokens 0, 1 (no accepted -> commits to slot 1).
+     *   2) Verify tokens 2, 3, 4, 5 with accepted = {1} -> reads slot 1, writes slots {1, 2, 3, 4}.
+     *   3) Reject tokens 4, 5 (only 2 accepted): verify tokens 6, 7 with accepted = {2} -> reads slot 2! */
+    std::vector<float> S_spec((size_t)(6 * H * dv * dk), 0.0f);
+    std::vector<int32_t> sl2d = { 1, 2, 3, 4 };
+
+    /* 1) Prefill 2 tokens */
+    std::vector<float> o_p((size_t)(2 * H * dv), 0.0f);
+    std::vector<int32_t> cu_p = { 0, 2 }, pos_p = { 0, 1 };
+    CHECK_EQ(call_op("gdp_recurrence",
+                     { make_t(q.data(), RAD_F32, { 2, H * dk }),
+                       make_t(k.data(), RAD_F32, { 2, H * nh * dk }),
+                       make_t(v.data(), RAD_F32, { 2, H * nh * dv }),
+                       make_t(adec.data(), RAD_F32, { 2, H }),
+                       make_t(b.data(), RAD_F32, { 2, H * nh }),
+                       make_t(A_log.data(), RAD_F32, { H }),
+                       make_t(dt_bias.data(), RAD_F32, { H }),
+                       make_t(S_spec.data(), RAD_F32, { 6, H, dv, dk }),
+                       make_t(cu_p.data(), RAD_I32, { 2 }),
+                       make_t(sl2d.data(), RAD_I32, { 1, 4 }),
+                       make_t(pos_p.data(), RAD_I32, { 2 }),
+                       make_t(o_p.data(), RAD_F32, { 2, H * dv }) },
+                     { RAD_INT("M", 2), RAD_INT("n_heads", H), RAD_INT("k_dim", dk),
+                       RAD_INT("v_dim", dv), RAD_INT("num_householder", nh), RAD_INT("seqs", 1),
+                       RAD_INT("has_lower_bound", 1), RAD_F64("lower_bound", -20.0),
+                       RAD_STR("dtype", "f32") }),
+             RAD_OK);
+
+    /* 2) Verify 4 tokens (2, 3, 4, 5) with accepted = 1 */
+    std::vector<float> o_v1((size_t)(4 * H * dv), 0.0f);
+    std::vector<int32_t> cu_v1 = { 0, 4 }, pos_v1 = { 2, 3, 4, 5 }, acc1 = { 1 };
+    CHECK_EQ(call_op("gdp_recurrence",
+                     { make_t(q.data() + 2 * H * dk, RAD_F32, { 4, H * dk }),
+                       make_t(k.data() + 2 * H * nh * dk, RAD_F32, { 4, H * nh * dk }),
+                       make_t(v.data() + 2 * H * nh * dv, RAD_F32, { 4, H * nh * dv }),
+                       make_t(adec.data() + 2 * H, RAD_F32, { 4, H }),
+                       make_t(b.data() + 2 * H * nh, RAD_F32, { 4, H * nh }),
+                       make_t(A_log.data(), RAD_F32, { H }),
+                       make_t(dt_bias.data(), RAD_F32, { H }),
+                       make_t(S_spec.data(), RAD_F32, { 6, H, dv, dk }),
+                       make_t(cu_v1.data(), RAD_I32, { 2 }),
+                       make_t(sl2d.data(), RAD_I32, { 1, 4 }),
+                       make_t(pos_v1.data(), RAD_I32, { 4 }),
+                       make_t(o_v1.data(), RAD_F32, { 4, H * dv }),
+                       make_t(acc1.data(), RAD_I32, { 1 }) },
+                     { RAD_INT("M", 4), RAD_INT("n_heads", H), RAD_INT("k_dim", dk),
+                       RAD_INT("v_dim", dv), RAD_INT("num_householder", nh), RAD_INT("seqs", 1),
+                       RAD_INT("has_lower_bound", 1), RAD_F64("lower_bound", -20.0),
+                       RAD_STR("dtype", "f32") }),
+             RAD_OK);
+
+    /* 3) Rollback: only 2 accepted (tokens 2, 3), verify tokens 6, 7 with accepted = 2 */
+    std::vector<float> o_v2((size_t)(2 * H * dv), 0.0f);
+    std::vector<int32_t> cu_v2 = { 0, 2 }, pos_v2 = { 4, 5 }, acc2 = { 2 };
+    CHECK_EQ(call_op("gdp_recurrence",
+                     { make_t(q.data() + 6 * H * dk, RAD_F32, { 2, H * dk }),
+                       make_t(k.data() + 6 * H * nh * dk, RAD_F32, { 2, H * nh * dk }),
+                       make_t(v.data() + 6 * H * nh * dv, RAD_F32, { 2, H * nh * dv }),
+                       make_t(adec.data() + 6 * H, RAD_F32, { 2, H }),
+                       make_t(b.data() + 6 * H * nh, RAD_F32, { 2, H * nh }),
+                       make_t(A_log.data(), RAD_F32, { H }),
+                       make_t(dt_bias.data(), RAD_F32, { H }),
+                       make_t(S_spec.data(), RAD_F32, { 6, H, dv, dk }),
+                       make_t(cu_v2.data(), RAD_I32, { 2 }),
+                       make_t(sl2d.data(), RAD_I32, { 1, 4 }),
+                       make_t(pos_v2.data(), RAD_I32, { 2 }),
+                       make_t(o_v2.data(), RAD_F32, { 2, H * dv }),
+                       make_t(acc2.data(), RAD_I32, { 1 }) },
+                     { RAD_INT("M", 2), RAD_INT("n_heads", H), RAD_INT("k_dim", dk),
+                       RAD_INT("v_dim", dv), RAD_INT("num_householder", nh), RAD_INT("seqs", 1),
+                       RAD_INT("has_lower_bound", 1), RAD_F64("lower_bound", -20.0),
+                       RAD_STR("dtype", "f32") }),
+             RAD_OK);
+
+    /* Compare all 6 committed outputs and final state (slot 2 of S_spec vs slot 1 of S_gold)! */
+    for (int64_t i = 0; i < 2 * H * dv; ++i) {
+        CHECK_NEAR(o_p[(size_t)i], o_gold[(size_t)i], 1e-6f);
+        CHECK_NEAR(o_v1[(size_t)i], o_gold[(size_t)(2 * H * dv + i)], 1e-6f);
+        CHECK_NEAR(o_v2[(size_t)i], o_gold[(size_t)(4 * H * dv + i)], 1e-6f);
+    }
+    const int64_t S_elems = H * dv * dk;
+    for (int64_t i = 0; i < S_elems; ++i)
+        CHECK_NEAR(S_spec[(size_t)(2 * S_elems + i)], S_gold[(size_t)(1 * S_elems + i)], 1e-6f);
 }
 
 /* ==================================================================== 2. Wide residual ops */

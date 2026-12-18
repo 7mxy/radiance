@@ -235,8 +235,8 @@ __global__ __launch_bounds__(256) void gdp_conv_step_kernel(
 
 struct GdpRecMeta {
     long qr, qc, kr, kc, vr, vc, ar, ac, br, bc, al_s, dt_s;
-    long st0, st1, st2, st3, cu_s, sl_s, pos_s, or_, oc;
-    int  H, dk, dv, nh, n_slots, has_lb;
+    long st0, st1, st2, st3, cu_s, sl_s, sl_c, acc_s, pos_s, or_, oc;
+    int  H, dk, dv, nh, n_slots, has_lb, pitch, verify;
     float lb, q_scale;
     int  q_bf16, k_bf16, v_bf16, a_bf16, b_bf16, o_bf16;
 };
@@ -251,7 +251,7 @@ __global__ __launch_bounds__(128) void gdp_recurrence_split_kernel(
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
     float* __restrict__ state, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ slots, const int32_t* __restrict__ pos,
-    void* __restrict__ o, GdpRecMeta m) {
+    const int32_t* __restrict__ accepted, void* __restrict__ o, GdpRecMeta m) {
     const int lane = (int)threadIdx.x;
     const int wave = (int)threadIdx.y;
     const int h    = (int)blockIdx.x;
@@ -262,7 +262,10 @@ __global__ __launch_bounds__(128) void gdp_recurrence_split_kernel(
     const int t0 = cu[(long)s * m.cu_s];
     const int t1 = cu[(long)(s + 1) * m.cu_s];
     if (t1 <= t0) return;
-    const int slot = slots[(long)s * m.sl_s];
+    int na = (m.verify && accepted) ? accepted[(long)s * m.acc_s] : 1;
+    if (na < 1) na = 1;
+    if (na > m.pitch) na = m.pitch;
+    const int slot = slots[(long)s * m.sl_s + (m.verify ? (long)(na - 1) * m.sl_c : 0L)];
     if (slot < 0 || slot >= m.n_slots) return;
 
     const float a_exp = expf(A_log[(long)h * m.al_s]);
@@ -342,12 +345,28 @@ __global__ __launch_bounds__(128) void gdp_recurrence_split_kernel(
             const long ob = (long)t * m.or_ + (long)(h * m.dv) * m.oc;
             nc_st(o, ob + (long)vi * m.oc, acc, m.o_bf16 != 0);
         }
+        if (m.verify) {
+            const int step_i = t - t0;
+            if (step_i < m.pitch) {
+                const int w_slot = slots[(long)s * m.sl_s + (long)step_i * m.sl_c];
+                if (w_slot >= 0 && w_slot < m.n_slots) {
+                    const long wb = (long)w_slot * m.st0 + (long)h * m.st1 + (long)vi * m.st2;
+#pragma unroll
+                    for (int c = 0; c < MAX_KC; ++c) {
+                        const int ki = lane + 32 * c;
+                        if (ki < m.dk) state[wb + (long)ki * m.st3] = S[c];
+                    }
+                }
+            }
+        }
     }
 
+    if (!m.verify) {
 #pragma unroll
-    for (int c = 0; c < MAX_KC; ++c) {
-        const int ki = lane + 32 * c;
-        if (ki < m.dk) state[st_base + (long)ki * m.st3] = S[c];
+        for (int c = 0; c < MAX_KC; ++c) {
+            const int ki = lane + 32 * c;
+            if (ki < m.dk) state[st_base + (long)ki * m.st3] = S[c];
+        }
     }
 }
 
@@ -361,7 +380,7 @@ __global__ __launch_bounds__(256) void gdp_recurrence_full_kernel(
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
     float* __restrict__ state, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ slots, const int32_t* __restrict__ pos,
-    void* __restrict__ o, GdpRecMeta m) {
+    const int32_t* __restrict__ accepted, void* __restrict__ o, GdpRecMeta m) {
     const int lane = (int)threadIdx.x;
     const int wave = (int)threadIdx.y;
     const int h    = (int)blockIdx.x;
@@ -370,7 +389,10 @@ __global__ __launch_bounds__(256) void gdp_recurrence_full_kernel(
     const int t0 = cu[(long)s * m.cu_s];
     const int t1 = cu[(long)(s + 1) * m.cu_s];
     if (t1 <= t0) return;
-    const int slot = slots[(long)s * m.sl_s];
+    int na = (m.verify && accepted) ? accepted[(long)s * m.acc_s] : 1;
+    if (na < 1) na = 1;
+    if (na > m.pitch) na = m.pitch;
+    const int slot = slots[(long)s * m.sl_s + (m.verify ? (long)(na - 1) * m.sl_c : 0L)];
     if (slot < 0 || slot >= m.n_slots) return;
 
     const float a_exp = expf(A_log[(long)h * m.al_s]);
@@ -471,17 +493,38 @@ __global__ __launch_bounds__(256) void gdp_recurrence_full_kernel(
                 if (lane == 0) nc_st(o, ob + (long)vi * m.oc, acc, m.o_bf16 != 0);
             }
         }
+        if (m.verify) {
+            const int step_i = t - t0;
+            if (step_i < m.pitch) {
+                const int w_slot = slots[(long)s * m.sl_s + (long)step_i * m.sl_c];
+                if (w_slot >= 0 && w_slot < m.n_slots) {
+#pragma unroll
+                    for (int r = 0; r < MAX_VR; ++r) {
+                        const int vi = wave + 8 * r;
+#pragma unroll
+                        for (int c = 0; c < MAX_KC; ++c) {
+                            const int ki = lane + 32 * c;
+                            if (vi < m.dv && ki < m.dk)
+                                state[(long)w_slot * m.st0 + (long)h * m.st1 + (long)vi * m.st2 +
+                                      (long)ki * m.st3] = S[r][c];
+                        }
+                    }
+                }
+            }
+        }
     }
 
+    if (!m.verify) {
 #pragma unroll
-    for (int r = 0; r < MAX_VR; ++r) {
-        const int vi = wave + 8 * r;
+        for (int r = 0; r < MAX_VR; ++r) {
+            const int vi = wave + 8 * r;
 #pragma unroll
-        for (int c = 0; c < MAX_KC; ++c) {
-            const int ki = lane + 32 * c;
-            if (vi < m.dv && ki < m.dk)
-                state[(long)slot * m.st0 + (long)h * m.st1 + (long)vi * m.st2 + (long)ki * m.st3] =
-                    S[r][c];
+            for (int c = 0; c < MAX_KC; ++c) {
+                const int ki = lane + 32 * c;
+                if (vi < m.dv && ki < m.dk)
+                    state[(long)slot * m.st0 + (long)h * m.st1 + (long)vi * m.st2 + (long)ki * m.st3] =
+                        S[r][c];
+            }
         }
     }
 }
@@ -1430,11 +1473,21 @@ extern "C" int r2d_rad_gdp_recurrence(const RadArgs* a, RadStream stream) {
     meta.al_s = A_log.stride[0]; meta.dt_s = dt_bias.stride[0];
     meta.st0 = state.stride[0]; meta.st1 = state.stride[1];
     meta.st2 = state.stride[2]; meta.st3 = state.stride[3];
-    meta.cu_s = cu.stride[0]; meta.sl_s = slots.stride[0]; meta.pos_s = pos.stride[0];
+    const long n_seqs = cu.shape[0] - 1;
+    const RadTensor* acc_t = (a->n_t >= 13 && a->t[12].data) ? &a->t[12] : nullptr;
+    if (acc_t && (acc_t->dtype != RAD_I32 || acc_t->shape[0] < n_seqs))
+        return R2D_NO(RAD_E_SHAPE);
+    const int pitch = (slots.rank == 2) ? (int)slots.shape[1] : 1;
+    meta.cu_s = cu.stride[0]; meta.sl_s = slots.stride[0];
+    meta.sl_c = (slots.rank == 2) ? slots.stride[1] : 0;
+    meta.acc_s = acc_t ? acc_t->stride[0] : 0;
+    meta.pos_s = pos.stride[0];
     meta.or_ = o.stride[0]; meta.oc = o.stride[1];
     meta.H = (int)H; meta.dk = (int)dk; meta.dv = (int)dv; meta.nh = (int)nh;
     meta.n_slots = (int)state.shape[0];
     meta.has_lb = has_lb; meta.lb = lb;
+    meta.pitch = pitch;
+    meta.verify = (acc_t != nullptr && pitch > 1) ? 1 : 0;
     meta.q_scale = 1.0f / std::sqrt((float)dk);
     meta.q_bf16 = q.dtype == RAD_BF16 ? 1 : 0;
     meta.k_bf16 = k.dtype == RAD_BF16 ? 1 : 0;
@@ -1443,7 +1496,7 @@ extern "C" int r2d_rad_gdp_recurrence(const RadArgs* a, RadStream stream) {
     meta.b_bf16 = b.dtype == RAD_BF16 ? 1 : 0;
     meta.o_bf16 = o.dtype == RAD_BF16 ? 1 : 0;
 
-    const long n_seqs = cu.shape[0] - 1;
+    const int32_t* acc_ptr = acc_t ? (const int32_t*)acc_t->data : nullptr;
     const bool use_full = (H * n_seqs >= 32) && (q.shape[0] > n_seqs * 8);
     if (use_full) {
         const dim3 grid((unsigned)H, (unsigned)n_seqs);
@@ -1453,18 +1506,18 @@ extern "C" int r2d_rad_gdp_recurrence(const RadArgs* a, RadStream stream) {
                             q.data, k.data, v.data, adec.data, b.data,
                             (const float*)A_log.data, (const float*)dt_bias.data,
                             (float*)state.data, (const int32_t*)cu.data,
-                            (const int32_t*)slots.data, (const int32_t*)pos.data, o.data, meta);
+                            (const int32_t*)slots.data, (const int32_t*)pos.data, acc_ptr, o.data, meta);
         if (dv <= 64 && dk <= 128)
             return R2D_EMIT(stream, (gdp_recurrence_full_kernel<8, 4>), grid, blk, 0,
                             q.data, k.data, v.data, adec.data, b.data,
                             (const float*)A_log.data, (const float*)dt_bias.data,
                             (float*)state.data, (const int32_t*)cu.data,
-                            (const int32_t*)slots.data, (const int32_t*)pos.data, o.data, meta);
+                            (const int32_t*)slots.data, (const int32_t*)pos.data, acc_ptr, o.data, meta);
         return R2D_EMIT(stream, (gdp_recurrence_full_kernel<16, 4>), grid, blk, 0,
                         q.data, k.data, v.data, adec.data, b.data,
                         (const float*)A_log.data, (const float*)dt_bias.data,
                         (float*)state.data, (const int32_t*)cu.data,
-                        (const int32_t*)slots.data, (const int32_t*)pos.data, o.data, meta);
+                        (const int32_t*)slots.data, (const int32_t*)pos.data, acc_ptr, o.data, meta);
     }
     const dim3 grid((unsigned)H, (unsigned)n_seqs, (unsigned)((dv + 3) / 4));
     const dim3 blk(32, 4);
@@ -1473,18 +1526,18 @@ extern "C" int r2d_rad_gdp_recurrence(const RadArgs* a, RadStream stream) {
                         q.data, k.data, v.data, adec.data, b.data,
                         (const float*)A_log.data, (const float*)dt_bias.data,
                         (float*)state.data, (const int32_t*)cu.data,
-                        (const int32_t*)slots.data, (const int32_t*)pos.data, o.data, meta);
+                        (const int32_t*)slots.data, (const int32_t*)pos.data, acc_ptr, o.data, meta);
     if (dk <= 64)
         return R2D_EMIT(stream, (gdp_recurrence_split_kernel<2>), grid, blk, 0,
                         q.data, k.data, v.data, adec.data, b.data,
                         (const float*)A_log.data, (const float*)dt_bias.data,
                         (float*)state.data, (const int32_t*)cu.data,
-                        (const int32_t*)slots.data, (const int32_t*)pos.data, o.data, meta);
+                        (const int32_t*)slots.data, (const int32_t*)pos.data, acc_ptr, o.data, meta);
     return R2D_EMIT(stream, (gdp_recurrence_split_kernel<4>), grid, blk, 0,
                     q.data, k.data, v.data, adec.data, b.data,
                     (const float*)A_log.data, (const float*)dt_bias.data,
                     (float*)state.data, (const int32_t*)cu.data,
-                    (const int32_t*)slots.data, (const int32_t*)pos.data, o.data, meta);
+                    (const int32_t*)slots.data, (const int32_t*)pos.data, acc_ptr, o.data, meta);
 }
 
 extern "C" int r2d_rad_gdp_rmsnorm_gated(const RadArgs* a, RadStream stream) {
