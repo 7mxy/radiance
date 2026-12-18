@@ -1466,11 +1466,12 @@ TEST(draft_depth_load_parses_and_needs_the_adaptive_chain) {
     for (const char* bad : { "0", "65", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-load-from", bad }), RAD_E_INVAL);
     for (const char* bad : { "0", "17" }) CHECK_EQ(parse_fresh({ "--draft-depth-load-min", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-load-calib", "auto" }), RAD_E_INVAL);
-    for (const char* bad : { "a", "1,", "1;2", "-1", "0", "1,2,3,4,5,6,7,8,9" })
+    for (const char* bad : { "a", "1,", "1;2", "-1", "0", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17" })
         CHECK_EQ(parse_fresh({ "--draft-depth-load-row-ms", bad }), RAD_E_INVAL);
-    for (const char* bad : { "1,2,3,4,5", "-0.5", "x" })
+    CHECK_EQ(parse_fresh({ "--draft-depth-load-row-ms", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16" }), RAD_OK);
+    for (const char* bad : { "1,2,3,4,5,6,7,8,9", "-0.5", "x" })
         CHECK_EQ(parse_fresh({ "--draft-depth-load-jump-ms", bad }), RAD_E_INVAL);
-    CHECK_EQ(parse_fresh({ "--draft-depth-load-jump-ms", "0,0,0,0" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--draft-depth-load-jump-ms", "0,0,0,0,0,0,0,0" }), RAD_OK);
 }
 
 

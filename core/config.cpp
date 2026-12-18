@@ -1306,13 +1306,13 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::draft_depth_load_online, "online", "static"),
         opt_load_list("--draft-depth-load-tok-ms",
                 "--draft-depth-load: tokens a millisecond by drafting sequences\n"
-                "1..8, comma-separated (a short list repeats its last; default built in)", &Config::draft_depth_load_tok_ms),
+                "1..16, comma-separated (a short list repeats its last; default built in)", &Config::draft_depth_load_tok_ms),
         opt_load_list("--draft-depth-load-row-ms",
-                "--draft-depth-load: a verify row's milliseconds, by drafting\nsequences 1..8", &Config::draft_depth_load_row_ms),
+                "--draft-depth-load: a verify row's milliseconds, by drafting\nsequences 1..16", &Config::draft_depth_load_row_ms),
         opt_load_list("--draft-depth-load-round-ms",
-                "--draft-depth-load: a draft round's milliseconds, by drafting\nsequences 1..8", &Config::draft_depth_load_round_ms),
+                "--draft-depth-load: a draft round's milliseconds, by drafting\nsequences 1..16", &Config::draft_depth_load_round_ms),
         opt_load_list("--draft-depth-load-jump-ms",
-                "--draft-depth-load: what a verify of more than 16, 32, 48, 64\nrows costs on top, in milliseconds (four numbers)",
+                "--draft-depth-load: what a verify of more than 16, 32, 48, 64, 80, 96, 112, 128\nrows costs on top, in milliseconds (eight numbers)",
                 &Config::draft_depth_load_jump_ms, /*jump=*/true),
         opt_bool("--draft-suffix", "MODE",
                 "off (default) | on -- SuffixDecoding as a step selector on a serial head's chain: when the\n"

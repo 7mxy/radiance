@@ -216,7 +216,7 @@ extern "C" int64_t r2d_rad_gemm_iqr_scratch(const RadArgs* a) {
     const long long M = r2d_geti_or(a, "M", 0);
     const long long N = r2d_geti_or(a, "N", 0);
     const long long K = r2d_geti_or(a, "K", 0);
-    if (M < 64 || N < 128 || (N % 128) || K < kFK || (K % kFK)) return 0;
+    if (M < 33 || N < 128 || (N % 128) || K < kFK || (K % kFK)) return 0;
     const size_t w_need = std::min((size_t)N * (size_t)K, (size_t)(64ull << 20));
     const uint32_t ns_max = (uint32_t)std::min<size_t>((size_t)N, (w_need / (size_t)K) & ~127ull);
     const uint32_t sk = iqr_pf_sk((uint32_t)M, ns_max, (uint32_t)(K / kBlock));

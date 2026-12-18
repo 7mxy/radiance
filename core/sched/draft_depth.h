@@ -93,14 +93,14 @@ struct DraftDepthCfg {
      * each is consumed once), so given the past the rule is one with constants. Never x_j, never
      * a target output of the step. (Two requests served with one seed share those coordinates;
      * the same caveat as --draft-calib online.) */
-    enum { kLoadSeqs = 8, kCalKnots = 8, kCalRounds = RAD_MTP_COUPLE_MAX_ROUNDS, kJumps = 4 };
+    enum { kLoadSeqs = 16, kCalKnots = 8, kCalRounds = RAD_MTP_COUPLE_MAX_ROUNDS, kJumps = 8 };
     bool   load      = false;
     int    load_from = 5;        /* the fewest drafting rows of a load-aware step */
     int    load_min  = 2;        /* rounds a load-aware step always runs and drafts it never cuts */
     double load_lam[kLoadSeqs + 1]      = {};   /* by drafting rows n, [0] unused; n > kLoadSeqs takes the last */
     double load_row_ms[kLoadSeqs + 1]   = {};
     double load_round_ms[kLoadSeqs + 1] = {};
-    int    load_jump_at[kJumps] = { 16, 32, 48, 64 };          /* a verify of more rows than this ... */
+    int    load_jump_at[kJumps] = { 16, 32, 48, 64, 80, 96, 112, 128 }; /* a verify of more rows than this ... */
     double load_jump_ms[kLoadSeqs + 1][kJumps] = {};           /* ... costs this much more, once */
     double cal_x[kCalKnots] = {};            /* ascending conf knots */
     /* cal_p[t][j][k]: draft j's acceptance at conf(j - 2 + t) = cal_x[k]: the confidence the rule
@@ -360,10 +360,13 @@ inline void draft_depth_select(const DraftDepthCfg& c, DraftDepthRow* r, int n, 
  * rows 1 .. 8: the tokens a millisecond, a verify row's and a head round's milliseconds; the
  * verify's tile jumps past 16 / 32 / 48 / 64 rows; draft j's acceptance by confidence. */
 inline void draft_depth_load_defaults(DraftDepthCfg* c) {
-    static const double lam[8]   = { 0.2325, 0.3558, 0.4341, 0.5125, 0.5494, 0.5863, 0.6232, 0.6602 };
-    static const double row[8]   = { 1.159, 0.824, 0.706, 0.587, 0.548, 0.510, 0.471, 0.432 };
-    static const double round[8] = { 0.470, 0.540, 0.570, 0.600, 0.645, 0.690, 0.735, 0.780 };
-    static const double jump[DraftDepthCfg::kJumps] = { 1.30, 1.40, 2.30, 1.00 };
+    static const double lam[16]   = { 0.2325, 0.3558, 0.4341, 0.5125, 0.5494, 0.5863, 0.6232, 0.6602,
+                                      0.6800, 0.7000, 0.7200, 0.7350, 0.7500, 0.7620, 0.7720, 0.7800 };
+    static const double row[16]   = { 1.159, 0.824, 0.706, 0.587, 0.548, 0.510, 0.471, 0.432,
+                                      0.405, 0.382, 0.362, 0.345, 0.330, 0.318, 0.308, 0.300 };
+    static const double round[16] = { 0.470, 0.540, 0.570, 0.600, 0.645, 0.690, 0.735, 0.780,
+                                      0.810, 0.835, 0.860, 0.880, 0.900, 0.915, 0.930, 0.940 };
+    static const double jump[DraftDepthCfg::kJumps] = { 1.30, 1.40, 2.30, 1.00, 1.00, 1.00, 1.00, 1.00 };
     static const double x[8] = { 0, 0.3, 0.5, 0.7, 0.85, 0.95, 0.99, 1 };
     static const double cal[3][4][8] = {
         { { 0.575, 0.575, 0.575, 0.575, 0.575, 0.575, 0.575, 0.575 },
@@ -383,7 +386,8 @@ inline void draft_depth_load_defaults(DraftDepthCfg* c) {
         for (int k = 0; k < DraftDepthCfg::kJumps; ++k) c->load_jump_ms[n][k] = jump[k];
     }
     c->load_lam[0] = lam[0]; c->load_row_ms[0] = row[0]; c->load_round_ms[0] = round[0];
-    c->load_jump_at[0] = 16; c->load_jump_at[1] = 32; c->load_jump_at[2] = 48; c->load_jump_at[3] = 64;
+    static const int jump_at[DraftDepthCfg::kJumps] = { 16, 32, 48, 64, 80, 96, 112, 128 };
+    for (int k = 0; k < DraftDepthCfg::kJumps; ++k) c->load_jump_at[k] = jump_at[k];
     for (int k = 0; k < DraftDepthCfg::kCalKnots; ++k) c->cal_x[k] = x[k];
     for (int t = 0; t < 3; ++t)
         for (int j = 0; j <= DraftDepthCfg::kCalRounds; ++j)
@@ -444,7 +448,7 @@ struct DraftDepthOnline {
     struct Reg { double S[kF][kF] = {}; double b[kF] = {}; double ms_avg = 0; int64_t n = 0; } reg[kN + 1];
     double  theta0[kN + 1][kF] = {};         /* the static prices: (base, row, round, jumps) */
     double  theta[kN + 1][kF]  = {};         /* the last fit, for the log */
-    double  prec[kF]   = { 1e-4, 200.0, 600.0, 20.0, 20.0, 20.0, 20.0 };   /* the prior's weight */
+    double  prec[kF]   = { 1e-4, 200.0, 600.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0 };   /* the prior's weight */
     double  reg_keep   = 1.0 - 1.0 / 2048.0; /* a step keeps this much of the sums */
     int64_t chains = 0, steps = 0, outliers = 0, refreshes = 0;
 };

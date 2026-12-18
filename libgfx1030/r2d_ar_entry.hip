@@ -1126,22 +1126,36 @@ static int launch_4rank_exact_twoshot(const RadArgs* a, const ArCall& c, RadStre
     const long gate = link_gate(a), early = (in->host || use_host) ? 0L : gate;
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     const bool chain = ar_chain(a, c.numel) != 0;
-    if (!in->host && !use_host && !weights && in->my_scratch_coarse != 0 && c.numel >= 65536 &&
+    if (!in->host && !use_host && in->my_scratch_coarse != 0 && c.numel >= 65536 &&
         !chain) {
         R2dArCfg cfgv;
         r2d_cfg_ar(a, &cfgv);
-        int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? c.nblocks : 48);
-        if (nb < 1) nb = 1;
-        if (nb > sh) nb = (int)sh;
-        if (nb > 64) nb = 64;
-        R2D_TRY("ar_twoshot_4rank_exact_coarse",
-            r2d_ar_twoshot_4rank_exact_coarse(
-                in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
-                in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
-                in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
-                in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank,
-                (long)(uintptr_t)s, nb, 512, early, early ? in->gate_ctr : 0L));
-        return early ? RAD_LINK_ENDED : RAD_OK;
+        if (r2d_geti_or(a, "coded", 1) != 0 &&
+            r2d_ar_twoshot_coded_ok(c.numel, in->dtype, 4, in->slot16, weights)) {
+            int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 16 : 48);
+            R2D_TRY("ar_twoshot_4rank_exact_coded_coarse",
+                r2d_ar_twoshot_4rank_exact_coded_coarse(
+                    in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
+                    in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
+                    in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
+                    in->slot16, c.inp, c.out, c.numel, in->rank, (long)(uintptr_t)s, nb,
+                    weights, early, early ? in->gate_ctr : 0L));
+            return early ? RAD_LINK_ENDED : RAD_OK;
+        }
+        if (!weights) {
+            int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? c.nblocks : 48);
+            if (nb < 1) nb = 1;
+            if (nb > sh) nb = (int)sh;
+            if (nb > 64) nb = 64;
+            R2D_TRY("ar_twoshot_4rank_exact_coarse",
+                r2d_ar_twoshot_4rank_exact_coarse(
+                    in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
+                    in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
+                    in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
+                    in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank,
+                    (long)(uintptr_t)s, nb, 512, early, early ? in->gate_ctr : 0L));
+            return early ? RAD_LINK_ENDED : RAD_OK;
+        }
     }
     int nb = c.nblocks;
     if (check_ts_nb) {
@@ -1301,7 +1315,10 @@ extern "C" int r2d_rad_ar_twoshot_4rank_exact(const RadArgs* a, RadStream s) {
      * r2d_selftest's plain arm. */
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     const bool host_coded = in->host != 0 && c.numel * in->esize >= 65536;
-    if ((lane || host_coded) && r2d_geti_or(a, "coded", 1) != 0 &&
+    const bool prefer_coarse = !in->host && in->my_scratch_coarse != 0 &&
+                               c.numel >= 65536 && !ar_chain(a, c.numel) &&
+                               (!weights || r2d_ar_twoshot_coded_ok(c.numel, in->dtype, 4, in->slot16, weights));
+    if ((lane || host_coded) && !prefer_coarse && r2d_geti_or(a, "coded", 1) != 0 &&
         r2d_ar_twoshot_coded_ok(c.numel, in->dtype, 4, in->slot16, weights)) {
         const long gate = link_gate(a), early = in->host ? 0L : gate;
         const bool nb_set = r2d_pgeti_or(a->p, a->n_p, "nblocks", 0) > 0;

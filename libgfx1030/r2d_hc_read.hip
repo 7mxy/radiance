@@ -3167,36 +3167,35 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
         if (chain) launch_dec1(r4dchain{});
         else       launch_dec1(R2dUnchained{});
     } else if (dec2) {
-        const dim3 dgrid((unsigned)(lr / 16), (unsigned)S, (unsigned)((rows + 31) / 32));
-        if (chain) {
+        const int bm_dn = rows > 32 ? 64 : 32;
+        const dim3 dgrid((unsigned)(lr / 16), (unsigned)S, (unsigned)((rows + bm_dn - 1) / bm_dn));
+        auto launch_dec2 = [&](auto ch_tag) {
+            using CH = decltype(ch_tag);
             if (injpp)
-                hcf_normdec_kernel<4, r4dchain, true><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
+                hcf_normdec_kernel<4, CH, true><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
                     (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps,
                     xp, xrow, injpp, iprow);
             else
-                hcf_normdec_kernel<4, r4dchain, false><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
+                hcf_normdec_kernel<4, CH, false><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
                     (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps);
-            if (sps == 5)
-                hcf_down_dec_f16_kernel<32, 5, r4dchain><<<dgrid, 256, 0, st>>>(
-                    Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
-            else
-                hcf_down_dec_f16_kernel<32, 4, r4dchain><<<dgrid, 256, 0, st>>>(
-                    Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
-        } else {
-            if (injpp)
-                hcf_normdec_kernel<4, R2dUnchained, true><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                    (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps,
-                    xp, xrow, injpp, iprow);
-            else
-                hcf_normdec_kernel<4, R2dUnchained, false><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
-                    (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps);
-            if (sps == 5)
-                hcf_down_dec_f16_kernel<32, 5, R2dUnchained><<<dgrid, 256, 0, st>>>(
-                    Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
-            else
-                hcf_down_dec_f16_kernel<32, 4, R2dUnchained><<<dgrid, 256, 0, st>>>(
-                    Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
-        }
+            if (bm_dn == 64) {
+                if (sps == 5)
+                    hcf_down_dec_f16_kernel<64, 5, CH><<<dgrid, 256, 0, st>>>(
+                        Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
+                else
+                    hcf_down_dec_f16_kernel<64, 4, CH><<<dgrid, 256, 0, st>>>(
+                        Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
+            } else {
+                if (sps == 5)
+                    hcf_down_dec_f16_kernel<32, 5, CH><<<dgrid, 256, 0, st>>>(
+                        Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
+                else
+                    hcf_down_dec_f16_kernel<32, 4, CH><<<dgrid, 256, 0, st>>>(
+                        Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN);
+            }
+        };
+        if (chain) launch_dec2(r4dchain{});
+        else       launch_dec2(R2dUnchained{});
     } else {
     if (injpp) {
         const long total = rows * hc * n;
@@ -3246,9 +3245,8 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 8, 1);
                     else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 8, 1);
                 } else {
-                    const dim3 ug2((unsigned)((rows + 7) / 8), (unsigned)(n / 128));
-                    if (chain) hcf_upmix_kernel<1, 4, 320, false, 16, true, r4dchain, 8, 1><<<ug2, 512, smem, st>>>(nullptr, P, pslice, pw, S, upp, uld, Wup, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8);
-                    else       hcf_upmix_kernel<1, 4, 320, false, 16, true, R2dUnchained, 8, 1><<<ug2, 512, smem, st>>>(nullptr, P, pslice, pw, S, upp, uld, Wup, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8);
+                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 16, 1);
+                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 16, 1);
                 }
             } else {
                 if (chain) HCF_UP_DEC(1, 256, r4dchain);
@@ -3490,26 +3488,28 @@ __device__ __forceinline__ void hcb_quant_kernel_body(
     const uint2 xv = *(const uint2*)(x + m * xrow + gc);
     const float xf[4] = { bf16w_lo(xv.x), bf16w_hi(xv.x), bf16w_lo(xv.y), bf16w_hi(xv.y) };
 
-    float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
-    am = r2d_wave_max(am);
-    uint32_t qw = 0u;
-    if (i8) {
-        const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
-        if (lane == 0) qs[m * srow + g] = s8;
-        const float inv = 1.0f / s8;
+    if (q) {
+        float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+        am = r2d_wave_max(am);
+        uint32_t qw = 0u;
+        if (i8) {
+            const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+            if (lane == 0) qs[m * srow + g] = s8;
+            const float inv = 1.0f / s8;
 #pragma unroll
-        for (int e = 0; e < 4; ++e)
-            qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
-                  << (8 * e);
-    } else {
-        const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
-        if (lane == 0) qs[m * srow + g] = s8;
-        const float inv = 1.0f / s8;
+            for (int e = 0; e < 4; ++e)
+                qw |= (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf[e] * inv, -127.0f), 127.0f))
+                      << (8 * e);
+        } else {
+            const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
+            if (lane == 0) qs[m * srow + g] = s8;
+            const float inv = 1.0f / s8;
 #pragma unroll
-        for (int e = 0; e < 4; ++e)
-            qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+            for (int e = 0; e < 4; ++e)
+                qw |= r2d_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
+        }
+        *(uint32_t*)(q + m * qrow + gc) = qw;
     }
-    *(uint32_t*)(q + m * qrow + gc) = qw;
     if (!rq) return;
 
     float r0 = xf[0], r1 = xf[1], r2 = xf[2], r3 = xf[3];
@@ -3765,7 +3765,7 @@ static int hcb_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                     P, pslice, pw, S, upp, Nf, xp, xrow, (int)rows, (int)n);
         }
 
-        if (qp)
+        if (qp || rqp)
             hcb_quant_kernel<CH><<<dim3((unsigned)(n / 128), (unsigned)rows), 32, 0, st>>>(
                 xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow, i8);
     };
@@ -3912,11 +3912,12 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t) 
             rq_r < rows || rs_r < rows)
             return R2D_NO(RAD_E_STRIDE);
     }
+    const int i8 = ((q ? q->dtype : (rq ? rq->dtype : 0)) == RAD_I8) ? 1 : 0;
     hc_mix_kernel<<<dim3((unsigned)(n / 128), (unsigned)rows), 128, 0, st>>>(
         Nbuf, ubuf, (uint16_t*)r2d_p(x),
         q ? (uint8_t*)r2d_p(q) : nullptr, q ? (float*)r2d_p(qs) : nullptr,
         rq ? (uint8_t*)r2d_p(rq) : nullptr, rs ? (float*)r2d_p(rs) : nullptr,
-        n, HN, (int)hc, xrow, qrow, srow, (q && q->dtype == RAD_I8) ? 1 : 0);
+        n, HN, (int)hc, xrow, qrow, srow, i8);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

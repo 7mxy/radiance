@@ -1897,7 +1897,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
             g.pf_i8 = false;
         }
     }
-    if ((!band || (!g.map && g.T <= 96u)) && g.gx >= 1u && g.gx <= 65535u) g.mode |= 32u;
+    if ((!band || (!g.map && g.T <= 256u)) && g.gx >= 1u && g.gx <= 65535u) g.mode |= 32u;
 
     int rc = R2D_NO(RAD_E_DTYPE);
 #define R2D_MOEIQR_CASE(b_, l_)                                                                   \

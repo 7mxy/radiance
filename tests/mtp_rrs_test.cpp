@@ -1752,7 +1752,10 @@ TEST(load_aware_tables_start_from_the_measured_ones_and_lists_parse) {
     CHECK_NEAR(draft_depth_load_cost(c, 8, 17), 17 * c.load_row_ms[8] + j0, 1e-12);
     CHECK_NEAR(draft_depth_load_cost(c, 8, 33), 33 * c.load_row_ms[8] + j0 + j1, 1e-12);
     CHECK_NEAR(draft_depth_load_cost(c, 8, 49), 49 * c.load_row_ms[8] + j0 + j1 + j2, 1e-12);
-    CHECK_NEAR(draft_depth_load_cost(c, 20, 8), draft_depth_load_cost(c, 8, 8), 1e-12);   /* past 8 sequences: the last */
+    double j_all = 0.0;
+    for (int k = 0; k < DraftDepthCfg::kJumps; ++k) j_all += c.load_jump_ms[16][k];
+    CHECK_NEAR(draft_depth_load_cost(c, 16, 129), 129 * c.load_row_ms[16] + j_all, 1e-12);
+    CHECK_NEAR(draft_depth_load_cost(c, 20, 8), draft_depth_load_cost(c, 16, 8), 1e-12);   /* past 16 sequences: the last */
     double v[8];
     CHECK_EQ(draft_depth_parse_list("0.5,0.25,2", v, 8, 0.0, 10.0), 3);
     CHECK(v[0] == 0.5 && v[1] == 0.25 && v[2] == 2.0);

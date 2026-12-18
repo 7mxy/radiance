@@ -694,10 +694,12 @@ int r2d_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain, int ncls) 
     const int s = moe_gemv_setup(a, ncls, false, &R, cl);
     if (s != RAD_OK) return s;
     const dim3 grid((unsigned)((R.N + 16 * kWaves - 1) / (16 * kWaves)), (unsigned)R.T), block(kWaves * kWave);
-    const bool r1 = (R.T <= R.top_k);
-    const int rc = r1
+    const int rc = (R.T <= R.top_k)
         ? (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_kernel<1u, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv)
                  : R2D_EMIT(stream, (moe_w4nl_gemv_kernel<1u, R2dUnchained>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv))
+        : (R.T <= 8u * R.top_k)
+        ? (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_kernel<2u, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv)
+                 : R2D_EMIT(stream, (moe_w4nl_gemv_kernel<2u, R2dUnchained>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv))
         : (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_kernel<kRows, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv)
                  : R2D_EMIT(stream, (moe_w4nl_gemv_kernel<kRows, R2dUnchained>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv));
     if (rc != RAD_OK) return rc;
@@ -711,11 +713,13 @@ int r2d_moe_i8a8_gemv(const RadArgs* a, RadStream stream, bool chain, int ncls) 
     Cls cl[4]{};
     const int s = moe_gemv_setup(a, ncls, true, &R, cl);
     if (s != RAD_OK) return s;
-    const bool r1 = (R.T <= R.top_k);
     const dim3 grid((unsigned)((R.N + 16u * kWaves - 1u) / (16u * kWaves)), (unsigned)R.T), block(kWaves * kWave);
-    const int rc = r1
+    const int rc = (R.T <= R.top_k)
         ? (chain ? R2D_EMIT(stream, (moe_i8a8_gemv_kernel<1u, kWaves, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3])
                  : R2D_EMIT(stream, (moe_i8a8_gemv_kernel<1u, kWaves, R2dUnchained>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3]))
+        : (R.T <= 8u * R.top_k)
+        ? (chain ? R2D_EMIT(stream, (moe_i8a8_gemv_kernel<2u, kWaves, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3])
+                 : R2D_EMIT(stream, (moe_i8a8_gemv_kernel<2u, kWaves, R2dUnchained>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3]))
         : (chain ? R2D_EMIT(stream, (moe_i8a8_gemv_kernel<kRows, kWaves, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3])
                  : R2D_EMIT(stream, (moe_i8a8_gemv_kernel<kRows, kWaves, R2dUnchained>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3]));
     if (rc != RAD_OK) return rc;

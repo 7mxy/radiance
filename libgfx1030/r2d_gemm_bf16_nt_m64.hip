@@ -111,7 +111,7 @@ __device__ __forceinline__ void r2d_gemm_bf16_nt_m64_body(
   // LLVM rebuilds a 64-bit address every step.
   // D at the VGPR bound: a fragment is 8 VGPRs, (MT + 1) of them a step. MT 1 spills from D 6 on
   // (the compiler double-buffers that ring), so it stays at 4.
-  constexpr int D = MT == 1 ? 4 : (MT == 2 ? 6 : (MT == 3 ? 4 : 3));
+  constexpr int D = MT == 1 ? 4 : (MT == 2 ? 3 : 2);
   if (n0 < N) {
     r2d_gu4 pw = (r2d_gu4)(const r2d_u4v*)(W + woff);
     r2d_gu4 pa[MT];
