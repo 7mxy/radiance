@@ -2164,6 +2164,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_ab));
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_eids));
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_ew));
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_sgate));
         if (m.qsaw.qk) {
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_qg));
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_k));
@@ -2668,6 +2669,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     !batch->control_vector && !rope_mixed(batch) &&
                     rn(0) >= 32 && (rn(0) % 32) == 0 &&
                     rn(1) >= 96 && (r0(1) + rn_pad(1)) <= g.max_tok &&
+                    (rn(1) % 32) == 0 &&
                     (rn_pad(0) / 4) <= m.sp_cap && (rn_pad(1) / 4) <= m.sp_cap;
     if (sp_hc_ok) {
         ArPieces chk_pc{};

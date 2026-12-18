@@ -718,13 +718,15 @@ inline void PleLayer::step_sp(RadCtx* c_, const RadBatch* batch, int64_t rp0, in
                     praw(sp[i].use_ctx ? batch->ctx_lens : zero_d, RAD_I32, 1),
                     RAD_NONE,
                     brow_slice(b_out, sp[i].buf_off, sp[i].len, HN));
+        if (sp[i].do_snap)
+            rad_ckpt_snap(c_, kv_conv, layer_);
+    }
+    for (int i = 0; i < nsp; ++i) {
         if (sp[i].add_n > 0)
             RAD_ISSUE_N(c_, op_add, sp[i].add_n,
                         brow_slice(w.h, sp[i].add_dst, sp[i].add_n, HN),
                         brow_slice(b_out, sp[i].buf_off + sp[i].add_skip, sp[i].add_n, HN),
                         brow_slice(w.h, sp[i].add_dst, sp[i].add_n, HN));
-        if (sp[i].do_snap)
-            rad_ckpt_snap(c_, kv_conv, layer_);
     }
 }
 
