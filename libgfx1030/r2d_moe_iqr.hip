@@ -678,8 +678,8 @@ __global__ __launch_bounds__(256) void moe_iqr_blockmap3_kernel(
         const uint32_t e = tid + i * NT;
         if (e < n_expert) {
             const uint32_t run = (uint32_t)(hi[i] - lo[i]);
-            const uint32_t full = run >> 6;
-            const uint32_t rem = run & 63u;
+            const uint32_t full = run >> 7;
+            const uint32_t rem = run & 127u;
             s_cs[e] = (rem > 0u && rem <= 16u) ? 1u : 0u;
             s_cm[e] = (rem > 16u && rem <= 32u) ? 1u : 0u;
             s_cl[e] = full + (rem > 32u ? 1u : 0u);
@@ -688,7 +688,7 @@ __global__ __launch_bounds__(256) void moe_iqr_blockmap3_kernel(
     if (tid == 0u) {
         s_cs[n_expert] = 0u;
         s_cm[n_expert] = 0u;
-        s_cl[n_expert] = (!skip_tail && T > live) ? ((T - live + 63u) >> 6) : 0u;
+        s_cl[n_expert] = (!skip_tail && T > live) ? ((T - live + 127u) >> 7) : 0u;
     }
     __syncthreads();
 
@@ -743,46 +743,46 @@ __global__ __launch_bounds__(256) void moe_iqr_blockmap3_kernel(
         if (e >= n_expert) continue;
         const uint32_t run = (uint32_t)(hi[i] - lo[i]);
         if (run == 0u) continue;
-        const uint32_t full = run >> 6;
-        const uint32_t rem  = run & 63u;
+        const uint32_t full = run >> 7;
+        const uint32_t rem  = run & 127u;
         uint32_t ol = s_cl[e];
         for (uint32_t b = 0u; b < full; ++b, ++ol) {
             if (ol < cap) {
                 const uint32_t idx = 4u + 2u * (cap - 1u - ol);
                 map[idx]      = e;
-                map[idx + 1u] = (uint32_t)lo[i] + (b << 6);
+                map[idx + 1u] = (uint32_t)lo[i] + (b << 7);
             }
         }
         if (rem > 32u) {
             if (ol < cap) {
                 const uint32_t idx = 4u + 2u * (cap - 1u - ol);
                 map[idx]      = e;
-                map[idx + 1u] = (uint32_t)lo[i] + (full << 6);
+                map[idx + 1u] = (uint32_t)lo[i] + (full << 7);
             }
         } else if (rem > 16u) {
             const uint32_t om = carry_s + s_cm[e];
             if (om < cap) {
                 const uint32_t idx = 4u + 2u * om;
                 map[idx]      = e;
-                map[idx + 1u] = (uint32_t)lo[i] + (full << 6);
+                map[idx + 1u] = (uint32_t)lo[i] + (full << 7);
             }
         } else if (rem > 0u) {
             const uint32_t os = s_cs[e];
             if (os < cap) {
                 const uint32_t idx = 4u + 2u * os;
                 map[idx]      = e;
-                map[idx + 1u] = (uint32_t)lo[i] + (full << 6);
+                map[idx + 1u] = (uint32_t)lo[i] + (full << 7);
             }
         }
     }
-    const uint32_t tail = (!skip_tail && T > live) ? ((T - live + 63u) >> 6) : 0u;
+    const uint32_t tail = (!skip_tail && T > live) ? ((T - live + 127u) >> 7) : 0u;
     const uint32_t ol0 = s_cl[n_expert];
     for (uint32_t b = tid; b < tail; b += NT) {
         const uint32_t ol = ol0 + b;
         if (ol < cap) {
             const uint32_t idx = 4u + 2u * (cap - 1u - ol);
             map[idx]      = kTail;
-            map[idx + 1u] = live + (b << 6);
+            map[idx + 1u] = live + (b << 7);
         }
     }
 }
@@ -1375,7 +1375,7 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
  * 25,088 B LDS -> 100/128 KB WGP LDS), inline 4-row MAD decode straight to sW[32][128],
  * transposed grid (N/128, gx) for L2 activation reuse, wait-free vectorized uint2 stores. */
 template <class F>
-__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 6)))
 void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     using D = Dec<F>;
     static_assert(D::MAD && F::SC == kRowF32 && F::LRB == 0,
@@ -1408,12 +1408,12 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     const uint32_t e  = (uint32_t)__builtin_amdgcn_readfirstlane((int)map[4u + 2u * slot]);
     const uint32_t rs = (uint32_t)__builtin_amdgcn_readfirstlane((int)map[5u + 2u * slot]);
     if (e == kTail) {
-        zero_rows(rs, rs + 64u < T ? rs + 64u : T);
+        zero_rows(rs, rs + 128u < T ? rs + 128u : T);
         return;
     }
     const uint32_t oe = (uint32_t)__builtin_amdgcn_readfirstlane(off[e + 1u]);
     uint32_t re = oe < T ? oe : T;
-    if (re > rs + 64u) re = rs + 64u;
+    if (re > rs + 128u) re = rs + 128u;
     if (re <= rs) return;
     const uint32_t nrows = re - rs;
 
@@ -1433,8 +1433,8 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     __shared__ __attribute__((aligned(16))) uint32_t sA[32][64];
     __shared__ __attribute__((aligned(16))) uint32_t sW[32][128];
     __shared__ __attribute__((aligned(16))) uint32_t sP[8][32][4];
-    __shared__ int32_t s_tok[64];
-    __shared__ float s_xs[64];
+    __shared__ int32_t s_tok[128];
+    __shared__ float s_xs[128];
 
     Ctx c{};
     c.W = uniform((const uint8_t*)C.w[e >> cshift]);
@@ -1453,12 +1453,14 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
     const float* cf_u = uniform(cf);
 
     const uint32_t wm = wave, ty = lane >> 4, tx = lane & 15u;
-    const bool w_act = (wm * 8u < nrows);
+    const bool has_hi = (nrows > 64u);
+    const bool w_act0 = (wm * 8u < nrows);
+    const bool w_act1 = (64u + wm * 8u < nrows);
     const uint32_t rt = part * (fc / 16u) + tin0 + wave;
     const bool w_live = (j0 + wave * 16u) < fc;
     const bool sp_ok = (c.run_tiles == 8u) && (((fc / 16u) & 7u) == 0u) && ((tin0 & 7u) == 0u);
 
-    if (tid < 64u) {
+    if (tid < 128u) {
         int32_t tk = -1;
         if (tid < nrows) {
             const int32_t f = a_sorted ? (int32_t)(rs + tid) : sorted[rs + tid];
@@ -1480,19 +1482,27 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
 
     const uint32_t arow = tid >> 2, aseg = tid & 3u;
     const uint32_t ax = arow ^ (aseg << 3), ak = aseg * 8u;
-    const int32_t atk = s_tok[arow];
-    const bool aok = (atk >= 0);
-    const int8_t* asrc = X + (size_t)(aok ? atk : 0) * x_ld + aseg * 32u;
+    const int32_t atk0 = s_tok[arow];
+    const bool aok0 = (atk0 >= 0);
+    const int8_t* asrc0 = X + (size_t)(aok0 ? atk0 : 0) * x_ld + aseg * 32u;
+    const int32_t atk1 = has_hi ? s_tok[arow + 64u] : -1;
+    const bool aok1 = (atk1 >= 0);
+    const int8_t* asrc1 = X + (size_t)(aok1 ? atk1 : 0) * x_ld + aseg * 32u;
 
-    const bool aok_t = (tid < 64u) && (s_tok[tid] >= 0);
+    const bool aok_t = (tid < 128u) && (s_tok[tid] >= 0);
     const float* astp = XS + (size_t)(aok_t ? s_tok[tid] : 0) * xs_ld;
 
-    float out[4][8], corr[4];
+    float out0[4][8], corr0[4];
+    float out1[4][8], corr1[4];
 #pragma unroll
     for (uint32_t r = 0; r < 4u; ++r) {
-        corr[r] = 0.0f;
+        corr0[r] = 0.0f;
+        corr1[r] = 0.0f;
 #pragma unroll
-        for (uint32_t cc = 0; cc < 8u; ++cc) out[r][cc] = 0.0f;
+        for (uint32_t cc = 0; cc < 8u; ++cc) {
+            out0[r][cc] = 0.0f;
+            out1[r][cc] = 0.0f;
+        }
     }
     uint32_t nflush = 0;
 
@@ -1505,12 +1515,12 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
             lds_barrier();
         }
         v4u a_loc0{ 0u, 0u, 0u, 0u }, a_loc1{ 0u, 0u, 0u, 0u };
-        if (w_act && aok) {
+        if (w_act0 && aok0) {
             const uint32_t koff = kb * 128u;
-            a_loc0 = *(iqr_g4)(asrc + koff);
-            a_loc1 = *(iqr_g4)(asrc + koff + 16u);
+            a_loc0 = *(iqr_g4)(asrc0 + koff);
+            a_loc1 = *(iqr_g4)(asrc0 + koff + 16u);
         }
-        const float xs_loc = (tid < 64u && aok_t) ? astp[kb >> ash] : 0.0f;
+        const float xs_loc = (tid < 128u && aok_t) ? astp[kb >> ash] : 0.0f;
         if (sp_ok) {
             const v4u pv = *(const v4u*)&sP[(wave + 7u) & 7u][lane][0];
             cur.p[0] = pv[0]; cur.p[1] = pv[1]; cur.p[2] = pv[2]; cur.p[3] = pv[3];
@@ -1545,13 +1555,13 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
                 *(v4u*)&sW[lane][r0_w ^ xorb_w] = v4u{ 0u, 0u, 0u, 0u };
             }
         }
-        if (w_act) {
+        if (w_act0) {
             sA[ak + 0u][ax] = a_loc0[0]; sA[ak + 1u][ax] = a_loc0[1];
             sA[ak + 2u][ax] = a_loc0[2]; sA[ak + 3u][ax] = a_loc0[3];
             sA[ak + 4u][ax] = a_loc1[0]; sA[ak + 5u][ax] = a_loc1[1];
             sA[ak + 6u][ax] = a_loc1[2]; sA[ak + 7u][ax] = a_loc1[3];
         }
-        if (tid < 64u) s_xs[tid] = xs_loc;
+        if (tid < 128u) s_xs[tid] = xs_loc;
         lds_barrier();
 
         const float fb = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__float_as_int(cf_u[kb])));
@@ -1564,15 +1574,16 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
             }
         }
 
-        if (w_act) {
+        const bool do_flush = (nflush + 1u == kRbFlush);
+        const uint32_t a_row_base = wm * 8u + ty * 4u;
+        const uint32_t w_col0 = tx * 4u;
+        const uint32_t w_col1 = w_col0 + 64u;
+        auto run_dot = [&](float (&out)[4][8], float (&corr)[4], uint32_t xs_off) {
             int acc[4][8];
 #pragma unroll
             for (uint32_t r = 0; r < 4u; ++r)
 #pragma unroll
                 for (uint32_t cc = 0; cc < 8u; ++cc) acc[r][cc] = kRbBias;
-            const uint32_t a_row_base = wm * 8u + ty * 4u;
-            const uint32_t w_col0 = tx * 4u;
-            const uint32_t w_col1 = w_col0 + 64u;
             auto mma_half = [&](const v4u& av, const v4u& bw, uint32_t coff) {
                 const uint32_t au[4] = { av[0], av[1], av[2], av[3] };
                 const uint32_t bu[4] = { bw[0], bw[1], bw[2], bw[3] };
@@ -1591,16 +1602,15 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
                 mma_half(av, b0, 0u);
                 mma_half(av, b1, 4u);
             }
-            const uint32_t rbase = wm * 8u + ty * 4u;
 #pragma unroll
             for (uint32_t r = 0; r < 4u; ++r) {
-                const float sb = fb * s_xs[rbase + r];
+                const float sb = fb * s_xs[xs_off + a_row_base + r];
                 corr[r] += sb;
 #pragma unroll
                 for (uint32_t cc = 0; cc < 8u; ++cc)
                     out[r][cc] = __builtin_fmaf(__int_as_float(acc[r][cc]), sb, out[r][cc]);
             }
-            if (++nflush == kRbFlush) {
+            if (do_flush) {
 #pragma unroll
                 for (uint32_t r = 0; r < 4u; ++r) {
 #pragma unroll
@@ -1608,12 +1618,31 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
                         out[r][cc] = __builtin_fmaf(-kRbBiasF, corr[r], out[r][cc]);
                     corr[r] = 0.0f;
                 }
-                nflush = 0;
             }
+        };
+
+        if (w_act0) run_dot(out0, corr0, 0u);
+        if (has_hi) {
+            v4u a_hi0{ 0u, 0u, 0u, 0u }, a_hi1{ 0u, 0u, 0u, 0u };
+            if (w_act1 && aok1) {
+                const uint32_t koff = kb * 128u;
+                a_hi0 = *(iqr_g4)(asrc1 + koff);
+                a_hi1 = *(iqr_g4)(asrc1 + koff + 16u);
+            }
+            lds_barrier();
+            if (w_act1) {
+                sA[ak + 0u][ax] = a_hi0[0]; sA[ak + 1u][ax] = a_hi0[1];
+                sA[ak + 2u][ax] = a_hi0[2]; sA[ak + 3u][ax] = a_hi0[3];
+                sA[ak + 4u][ax] = a_hi1[0]; sA[ak + 5u][ax] = a_hi1[1];
+                sA[ak + 6u][ax] = a_hi1[2]; sA[ak + 7u][ax] = a_hi1[3];
+            }
+            lds_barrier();
+            if (w_act1) run_dot(out1, corr1, 64u);
         }
+        nflush = do_flush ? 0u : (nflush + 1u);
     }
 
-    if (w_act) {
+    if (w_act0) {
         const uint32_t rbase = wm * 8u + ty * 4u;
         const uint32_t c0 = tx * 4u, c1 = c0 + 64u;
         const uint32_t wn0 = part * fc + j0;
@@ -1624,28 +1653,17 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
             rsc[cc]      = ok0 ? row_scale<F>(c, wn0 + c0 + cc) : 0.0f;
             rsc[cc + 4u] = ok1 ? row_scale<F>(c, wn0 + c1 + cc) : 0.0f;
         }
+        auto store_half = [&](float (&out)[4][8], float (&corr)[4], uint32_t row_off) {
 #pragma unroll
-        for (uint32_t r = 0; r < 4u; ++r)
+            for (uint32_t r = 0; r < 4u; ++r)
 #pragma unroll
-            for (uint32_t cc = 0; cc < 8u; ++cc)
-                out[r][cc] = __builtin_fmaf(-kRbBiasF, corr[r], out[r][cc]);
+                for (uint32_t cc = 0; cc < 8u; ++cc)
+                    out[r][cc] = __builtin_fmaf(-kRbBiasF, corr[r], out[r][cc]);
 
-        if (vec_y && (wm * 8u + 8u <= nrows)) {
+            if (vec_y && (row_off + wm * 8u + 8u <= nrows)) {
 #pragma unroll
-            for (uint32_t r = 0; r < 4u; ++r) {
-                const bool row_ok = (s_tok[rbase + r] >= 0);
-                float v[8];
-#pragma unroll
-                for (uint32_t cc = 0; cc < 8u; ++cc) v[cc] = row_ok ? out[r][cc] * rsc[cc] : 0.0f;
-                uint16_t* yp = Y + (size_t)(rs + rbase + r) * y_ld + ycol0;
-                *(iqr_gu2w)(yp + c0) = v2u{ bf16x2_rne(v[0], v[1]), bf16x2_rne(v[2], v[3]) };
-                *(iqr_gu2w)(yp + c1) = v2u{ bf16x2_rne(v[4], v[5]), bf16x2_rne(v[6], v[7]) };
-            }
-        } else if (vec_y) {
-#pragma unroll
-            for (uint32_t r = 0; r < 4u; ++r) {
-                const uint32_t rr = rbase + r;
-                if (rr < nrows) {
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    const uint32_t rr = row_off + rbase + r;
                     const bool row_ok = (s_tok[rr] >= 0);
                     float v[8];
 #pragma unroll
@@ -1654,21 +1672,37 @@ void moe_iqr_pf_i8_kernel(R2D_MOEIQR_PARAMS, uint32_t map_cap) {
                     *(iqr_gu2w)(yp + c0) = v2u{ bf16x2_rne(v[0], v[1]), bf16x2_rne(v[2], v[3]) };
                     *(iqr_gu2w)(yp + c1) = v2u{ bf16x2_rne(v[4], v[5]), bf16x2_rne(v[6], v[7]) };
                 }
-            }
-        } else {
+            } else if (vec_y) {
 #pragma unroll
-            for (uint32_t r = 0; r < 4u; ++r) {
-                const uint32_t rr = rbase + r;
-                if (rr >= nrows) break;
-                const bool row_ok = (s_tok[rr] >= 0);
-                uint16_t* yp = Y + (size_t)(rs + rr) * y_ld + ycol0;
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    const uint32_t rr = row_off + rbase + r;
+                    if (rr < nrows) {
+                        const bool row_ok = (s_tok[rr] >= 0);
+                        float v[8];
 #pragma unroll
-                for (uint32_t cc = 0; cc < 4u; ++cc) {
-                    yp[c0 + cc] = f32_to_bf16(row_ok ? out[r][cc] * rsc[cc] : 0.0f);
-                    yp[c1 + cc] = f32_to_bf16(row_ok ? out[r][cc + 4u] * rsc[cc + 4u] : 0.0f);
+                        for (uint32_t cc = 0; cc < 8u; ++cc) v[cc] = row_ok ? out[r][cc] * rsc[cc] : 0.0f;
+                        uint16_t* yp = Y + (size_t)(rs + rr) * y_ld + ycol0;
+                        *(iqr_gu2w)(yp + c0) = v2u{ bf16x2_rne(v[0], v[1]), bf16x2_rne(v[2], v[3]) };
+                        *(iqr_gu2w)(yp + c1) = v2u{ bf16x2_rne(v[4], v[5]), bf16x2_rne(v[6], v[7]) };
+                    }
+                }
+            } else {
+#pragma unroll
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    const uint32_t rr = row_off + rbase + r;
+                    if (rr >= nrows) break;
+                    const bool row_ok = (s_tok[rr] >= 0);
+                    uint16_t* yp = Y + (size_t)(rs + rr) * y_ld + ycol0;
+#pragma unroll
+                    for (uint32_t cc = 0; cc < 4u; ++cc) {
+                        yp[c0 + cc] = f32_to_bf16(row_ok ? out[r][cc] * rsc[cc] : 0.0f);
+                        yp[c1 + cc] = f32_to_bf16(row_ok ? out[r][cc + 4u] * rsc[cc + 4u] : 0.0f);
+                    }
                 }
             }
-        }
+        };
+        store_half(out0, corr0, 0u);
+        if (has_hi && w_act1) store_half(out1, corr1, 64u);
     }
 }
 #undef R2D_MOEIQR_PARAMS
@@ -1903,7 +1937,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
             g.gx_s = (uint32_t)std::max<long long>(1, std::min<long long>({ 65535LL, n_expert, T }));
             g.gx_m = (uint32_t)std::max<long long>(1, std::min<long long>({ 65535LL, n_expert, T / 17 }));
             g.gx_l = (uint32_t)std::max<long long>(
-                1, std::min<long long>({ 65535LL, cap, T / 33 + (T + 63) / 64 + 1 }));
+                1, std::min<long long>({ 65535LL, cap, T / 33 + (T + 127) / 128 + 1 }));
             g.pf_i8 = true;
         } else {
             const int rc = r2d_moe_blockmap_emit(stream, g.off, g.n_expert, g.T, kRows * kMapTiles,
