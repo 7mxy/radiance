@@ -621,9 +621,9 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
                         uint32_t ns = 0u) {
     if constexpr (CH::on) r2d_chain_wait();
     constexpr bool ROWF = F::SC == kRowF32;
-    __shared__ __attribute__((aligned(16))) uint32_t sA[16][64];
-    __shared__ __attribute__((aligned(16))) uint32_t sW[16][128];
-    __shared__ float sS[64];
+    __shared__ __attribute__((aligned(16))) uint32_t sA[2][16][64];
+    __shared__ __attribute__((aligned(16))) uint32_t sW[2][16][128];
+    __shared__ float sS[2][64];
 
     const uint32_t tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
     const uint32_t wm = wave >> 2, wn = wave & 3u;
@@ -682,27 +682,29 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
     const uint32_t w_col0 = wn * 32u + ln * 4u;
     const uint32_t w_col1 = w_col0 + 16u;
 
-    uint32_t nflush = 0u;
-    for (uint32_t kt = kt0; kt < kt1; ++kt) {
-        if (kt > kt0) lds_barrier();
+    if (kt0 < kt1) {
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            sA[ag * 4u + (uint32_t)t][asw_col] = ra[t];
-            sW[wsw_row0 + (uint32_t)t][wsw_col0] = rw0[t];
-            sW[wsw_row1 + (uint32_t)t][wsw_col1] = rw1[t];
+            sA[0][ag * 4u + (uint32_t)t][asw_col] = ra[t];
+            sW[0][wsw_row0 + (uint32_t)t][wsw_col0] = rw0[t];
+            sW[0][wsw_row1 + (uint32_t)t][wsw_col1] = rw1[t];
         }
-        if ((kt & 1u) == 0u && tid < 64u) sS[tid] = rs;
+        if ((kt0 & 1u) == 0u && tid < 64u) sS[(kt0 >> 1) & 1u][tid] = rs;
         lds_barrier();
-
-        if (kt + 1u < kt1) {
+        if (kt0 + 1u < kt1) {
             ap  += 64;
             wp0 += 64;
             wp1 += 64;
             ra  = *(iqr_g4u)ap;
             rw0 = *(iqr_g4u)wp0;
             rw1 = *(iqr_g4u)wp1;
-            if (((kt + 1u) & 1u) == 0u && tid < 64u) rs = sp[(kt + 1u) >> 1];
+            if (((kt0 + 1u) & 1u) == 0u && tid < 64u) rs = sp[(kt0 + 1u) >> 1];
         }
+    }
+
+    uint32_t nflush = 0u;
+    for (uint32_t kt = kt0; kt < kt1; ++kt) {
+        const uint32_t buf = (kt - kt0) & 1u, nxt = buf ^ 1u;
 
         auto dot_half = [&](const r2d_u32x4& a4, const r2d_u32x4& w, int coff) {
 #pragma unroll
@@ -711,33 +713,20 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
                 for (int in = 0; in < 4; ++in)
                     tmp[im][coff + in] = r2d_sdot4((int)a4[im], (int)w[in], tmp[im][coff + in]);
         };
-        r2d_u32x4 a4_0 = *(const r2d_u32x4*)(&sA[0][a_col0]);
-        r2d_u32x4 w0   = *(const r2d_u32x4*)(&sW[0][w_col0]);
 #pragma unroll 1
-        for (uint32_t r = 0u; r < 14u; r += 2u) {
-            const uint32_t sw0 = (r >> 2) << 3;
-            r2d_u32x4 w1 = *(const r2d_u32x4*)(&sW[r][w_col1 ^ sw0]);
-            dot_half(a4_0, w0, 0);
-            const uint32_t r1 = r + 1u, sw1 = (r1 >> 2) << 3;
-            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[r1][a_col0 ^ sw1]);
-            w0 = *(const r2d_u32x4*)(&sW[r1][w_col0 ^ sw1]);
-            dot_half(a4_0, w1, 4);
-            w1 = *(const r2d_u32x4*)(&sW[r1][w_col1 ^ sw1]);
-            dot_half(a4_1, w0, 0);
-            const uint32_t r2 = r + 2u, sw2 = (r2 >> 2) << 3;
-            a4_0 = *(const r2d_u32x4*)(&sA[r2][a_col0 ^ sw2]);
-            w0   = *(const r2d_u32x4*)(&sW[r2][w_col0 ^ sw2]);
-            dot_half(a4_1, w1, 4);
-        }
-        {
-            r2d_u32x4 w1 = *(const r2d_u32x4*)(&sW[14u][w_col1 ^ 24u]);
-            dot_half(a4_0, w0, 0);
-            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[15u][a_col0 ^ 24u]);
-            w0 = *(const r2d_u32x4*)(&sW[15u][w_col0 ^ 24u]);
-            dot_half(a4_0, w1, 4);
-            w1 = *(const r2d_u32x4*)(&sW[15u][w_col1 ^ 24u]);
-            dot_half(a4_1, w0, 0);
-            dot_half(a4_1, w1, 4);
+        for (uint32_t kg = 0u; kg < 4u; ++kg) {
+            const uint32_t sw = kg << 3;
+            const uint32_t* pa  = &sA[buf][kg * 4u][a_col0 ^ sw];
+            const uint32_t* pw0 = &sW[buf][kg * 4u][w_col0 ^ sw];
+            const uint32_t* pw1 = &sW[buf][kg * 4u][w_col1 ^ sw];
+#pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa  + t * 64u);
+                const r2d_u32x4 w0 = *(const r2d_u32x4*)(pw0 + t * 128u);
+                const r2d_u32x4 w1 = *(const r2d_u32x4*)(pw1 + t * 128u);
+                dot_half(a4, w0, 0);
+                dot_half(a4, w1, 4);
+            }
         }
 
         if (kt & 1u) {
@@ -746,7 +735,7 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
                 const float sbw = fold_f32<F>(c, 0u, g);
 #pragma unroll
                 for (int im = 0; im < 4; ++im) {
-                    const float sb = sbw * sS[a_col0 + (uint32_t)im];
+                    const float sb = sbw * sS[g & 1u][a_col0 + (uint32_t)im];
                     corr[im] += sb;
 #pragma unroll
                     for (int in = 0; in < 8; ++in) {
@@ -770,7 +759,7 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
                 const uint32_t rw_arr[4] = { rws0[0], rws0[1], rws1[0], rws1[1] };
 #pragma unroll
                 for (int im = 0; im < 4; ++im) {
-                    const float as = sS[a_col0 + (uint32_t)im];
+                    const float as = sS[g & 1u][a_col0 + (uint32_t)im];
 #pragma unroll
                     for (int p = 0; p < 4; ++p) {
                         const float w_lo = __uint_as_float(rw_arr[p] << 16);
@@ -781,6 +770,25 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
                         tmp[im][2 * p + 1] = 0;
                     }
                 }
+            }
+        }
+        if (kt + 1u < kt1) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                sA[nxt][ag * 4u + (uint32_t)t][asw_col] = ra[t];
+                sW[nxt][wsw_row0 + (uint32_t)t][wsw_col0] = rw0[t];
+                sW[nxt][wsw_row1 + (uint32_t)t][wsw_col1] = rw1[t];
+            }
+            if (((kt + 1u) & 1u) == 0u && tid < 64u) sS[((kt + 1u) >> 1) & 1u][tid] = rs;
+            lds_barrier();
+            if (kt + 2u < kt1) {
+                ap  += 64;
+                wp0 += 64;
+                wp1 += 64;
+                ra  = *(iqr_g4u)ap;
+                rw0 = *(iqr_g4u)wp0;
+                rw1 = *(iqr_g4u)wp1;
+                if (((kt + 2u) & 1u) == 0u && tid < 64u) rs = sp[(kt + 2u) >> 1];
             }
         }
     }

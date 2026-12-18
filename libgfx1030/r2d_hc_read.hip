@@ -1572,9 +1572,9 @@ void hcf_down_i8_64_kernel(
     const int lr0 = tid >> 2, lr1 = lr0 + 32, lk = tid & 3;
     const long kc = (long)s * K_slice + lk * 16;
     const int8_t* ap0 = Nf_q  + (long)min(m0 + lr0, rows - 1) * HN + kc;
-    const int8_t* ap1 = Nf_q  + (long)min(m0 + lr1, rows - 1) * HN + kc;
+    const long a_step32 = (long)(min(m0 + lr1, rows - 1) - min(m0 + lr0, rows - 1)) * HN;
     const int8_t* bp0 = Wdn_q + (long)(n0 + lr0) * HN + kc;
-    const int8_t* bp1 = Wdn_q + (long)(n0 + lr1) * HN + kc;
+    const long b_step32 = 32L * HN;
 
     float acc[4][8];
     int tmp[4][8];
@@ -1590,9 +1590,9 @@ void hcf_down_i8_64_kernel(
 
     {
         const uint4 ra0 = *(const uint4*)ap0;
-        const uint4 ra1 = *(const uint4*)ap1;
+        const uint4 ra1 = *(const uint4*)(ap0 + a_step32);
         const uint4 rb0 = *(const uint4*)bp0;
-        const uint4 rb1 = *(const uint4*)bp1;
+        const uint4 rb1 = *(const uint4*)(bp0 + b_step32);
         sA[0][kba + 0][xa0] = ra0.x; sA[0][kba + 1][xa0] = ra0.y;
         sA[0][kba + 2][xa0] = ra0.z; sA[0][kba + 3][xa0] = ra0.w;
         sA[0][kba + 0][xa1] = ra1.x; sA[0][kba + 1][xa1] = ra1.y;
@@ -1609,11 +1609,11 @@ void hcf_down_i8_64_kernel(
 
     uint4 ra0{}, ra1{}, rb0{}, rb1{};
     if (nk > 1) {
-        ap0 += 64; ap1 += 64; bp0 += 64; bp1 += 64;
+        ap0 += 64; bp0 += 64;
         ra0 = *(const uint4*)ap0;
-        ra1 = *(const uint4*)ap1;
+        ra1 = *(const uint4*)(ap0 + a_step32);
         rb0 = *(const uint4*)bp0;
-        rb1 = *(const uint4*)bp1;
+        rb1 = *(const uint4*)(bp0 + b_step32);
     }
 
     for (int kt = 0; kt < nk; ++kt) {
@@ -1626,33 +1626,20 @@ void hcf_down_i8_64_kernel(
                 for (int in = 0; in < 4; ++in)
                     tmp[im][coff + in] = r2d_sdot4((int)a4[im], (int)b[in], tmp[im][coff + in]);
         };
-        r2d_u32x4 a4_0 = *(const r2d_u32x4*)(&sA[buf][0][a_col0]);
-        r2d_u32x4 b0   = *(const r2d_u32x4*)(&sB[buf][0][b_col0]);
 #pragma unroll 1
-        for (int r = 0; r < 14; r += 2) {
-            const int sw0 = (r >> 2) << 3;
-            r2d_u32x4 b1 = *(const r2d_u32x4*)(&sB[buf][r][b_col1 ^ sw0]);
-            dot_half(a4_0, b0, 0);
-            const int r1 = r + 1, sw1 = (r1 >> 2) << 3;
-            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[buf][r1][a_col0 ^ sw1]);
-            b0 = *(const r2d_u32x4*)(&sB[buf][r1][b_col0 ^ sw1]);
-            dot_half(a4_0, b1, 4);
-            b1 = *(const r2d_u32x4*)(&sB[buf][r1][b_col1 ^ sw1]);
-            dot_half(a4_1, b0, 0);
-            const int r2 = r + 2, sw2 = (r2 >> 2) << 3;
-            a4_0 = *(const r2d_u32x4*)(&sA[buf][r2][a_col0 ^ sw2]);
-            b0   = *(const r2d_u32x4*)(&sB[buf][r2][b_col0 ^ sw2]);
-            dot_half(a4_1, b1, 4);
-        }
-        {
-            r2d_u32x4 b1 = *(const r2d_u32x4*)(&sB[buf][14][b_col1 ^ 24]);
-            dot_half(a4_0, b0, 0);
-            const r2d_u32x4 a4_1 = *(const r2d_u32x4*)(&sA[buf][15][a_col0 ^ 24]);
-            b0 = *(const r2d_u32x4*)(&sB[buf][15][b_col0 ^ 24]);
-            dot_half(a4_0, b1, 4);
-            b1 = *(const r2d_u32x4*)(&sB[buf][15][b_col1 ^ 24]);
-            dot_half(a4_1, b0, 0);
-            dot_half(a4_1, b1, 4);
+        for (int kg = 0; kg < 4; ++kg) {
+            const int sw = kg << 3;
+            const uint32_t* pa  = &sA[buf][kg * 4][a_col0 ^ sw];
+            const uint32_t* pb0 = &sB[buf][kg * 4][b_col0 ^ sw];
+            const uint32_t* pb1 = &sB[buf][kg * 4][b_col1 ^ sw];
+#pragma unroll 1
+            for (int t = 0; t < 4; ++t) {
+                const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa  + t * 64);
+                const r2d_u32x4 b0 = *(const r2d_u32x4*)(pb0 + t * 64);
+                const r2d_u32x4 b1 = *(const r2d_u32x4*)(pb1 + t * 64);
+                dot_half(a4, b0, 0);
+                dot_half(a4, b1, 4);
+            }
         }
         if ((kt & 1) == 1) {
             const float4 sb0 = *(const float4*)&sSB[sbuf][b_col0];
@@ -1685,11 +1672,11 @@ void hcf_down_i8_64_kernel(
             }
             lds_barrier();
             if (kt + 2 < nk) {
-                ap0 += 64; ap1 += 64; bp0 += 64; bp1 += 64;
+                ap0 += 64; bp0 += 64;
                 ra0 = *(const uint4*)ap0;
-                ra1 = *(const uint4*)ap1;
+                ra1 = *(const uint4*)(ap0 + a_step32);
                 rb0 = *(const uint4*)bp0;
-                rb1 = *(const uint4*)bp1;
+                rb1 = *(const uint4*)(bp0 + b_step32);
             }
         }
     }
@@ -1896,7 +1883,7 @@ __global__ __launch_bounds__(256) void hcf_dsum_i8_kernel(
 
 /* Up product via native full-rate int8 v_dot4c_i32_i8: BM=64, BN=128, BK=64, 256 threads (8 waves, 8x4 tile),
  * D_q staged once into LDS (20 KiB), c-outer streaming Wup_q (8 KiB) -> 28.25 KiB LDS (4 blocks/WGP = 8 waves/SIMD). */
-template <int LR>
+template <int LR, bool HAS_Q = true, bool HAS_RQ = true>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void hcf_upmix_i8_kernel(
     const int8_t* __restrict__ D_q, const float* __restrict__ D_s,
@@ -2022,18 +2009,20 @@ void hcf_upmix_i8_kernel(
         const float sw[4] = { swv.x, swv.y, swv.z, swv.w };
         const float4 gv = *(const float4*)(gain + (long)c * n + gc);
         const float gf[4] = { gv.x + wadd, gv.y + wadd, gv.z + wadd, gv.w + wadd };
+        const uint16_t* h_base = h + (long)c * n + gc;
+        uint2 hv_cur = (m0 + wave * 8 < rows) ? *(const uint2*)(h_base + (long)(m0 + wave * 8) * hrow) : make_uint2(0u, 0u);
 #pragma unroll 1
         for (int r = 0; r < 8; ++r) {
             const int m = m0 + wave * 8 + r;
+            uint2 hv_nxt = (r + 1 < 8 && m + 1 < rows) ? *(const uint2*)(h_base + (long)(m + 1) * hrow) : make_uint2(0u, 0u);
             if (m < rows) {
                 const float sa_r = sSD[wave * 8 + r];
                 const float sm_mc = sSM[wave * 8 + r][c];
-                const uint2 hv = *(const uint2*)(h + (long)m * hrow + (long)c * n + gc);
                 const float nf[4] = {
-                    hcf_n(hv.x & 0xffffu, sm_mc, gf[0]),
-                    hcf_n(hv.x >> 16,     sm_mc, gf[1]),
-                    hcf_n(hv.y & 0xffffu, sm_mc, gf[2]),
-                    hcf_n(hv.y >> 16,     sm_mc, gf[3])
+                    hcf_n(hv_cur.x & 0xffffu, sm_mc, gf[0]),
+                    hcf_n(hv_cur.x >> 16,     sm_mc, gf[1]),
+                    hcf_n(hv_cur.y & 0xffffu, sm_mc, gf[2]),
+                    hcf_n(hv_cur.y >> 16,     sm_mc, gf[3])
                 };
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
@@ -2041,6 +2030,7 @@ void hcf_upmix_i8_kernel(
                     ax[r][e] += sg * nf[e];
                 }
             }
+            hv_cur = hv_nxt;
         }
     }
 
@@ -2058,7 +2048,7 @@ void hcf_upmix_i8_kernel(
             *(uint2*)(x + (long)m * xrow + gc) =
                 make_uint2((uint32_t)xb[0] | ((uint32_t)xb[1] << 16),
                            (uint32_t)xb[2] | ((uint32_t)xb[3] << 16));
-            if (q) {
+            if constexpr (HAS_Q) {
                 float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
                 am = r2d_wave_max(am);
                 uint32_t qw = 0u;
@@ -2080,7 +2070,7 @@ void hcf_upmix_i8_kernel(
                 }
                 *(uint32_t*)(q + (long)m * qrow + gc) = qw;
             }
-            if (rq) {
+            if constexpr (HAS_RQ) {
                 float r0 = xf[0], r1 = xf[1], r2 = xf[2], r3 = xf[3];
                 {
                     const float a0 = r0, b0 = r1, a1 = r2, b1 = r3;
@@ -3264,19 +3254,27 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                 }
                 hcf_dsum_i8_kernel<kHcfPfS><<<dim3((unsigned)((sr + 7) / 8)), 256, 0, st>>>(
                     pf_P, pslice_pf, pf_Dd_q, pf_Dd_s, sr, (int)lr);
-                if (lr == 320) {
-                    hcf_upmix_i8_kernel<320><<<dim3((unsigned)((sr + 63) / 64), (unsigned)(n / 128)), 256, 0, st>>>(
-                        pf_Dd_q, pf_Dd_s, pf_Wup_q, pf_Wup_s, hs, hrow, wp, wadd, pf_sm, xp + r0 * xrow, xrow,
-                        qp ? qp + r0 * qrow : nullptr, qsp ? qsp + r0 * srow : nullptr, qrow, srow,
-                        rqp ? rqp + r0 * rqrow : nullptr, rsp ? rsp + r0 * rsrow : nullptr, rqrow, rsrow,
-                        sr, (int)n, i8);
-                } else {
-                    hcf_upmix_i8_kernel<256><<<dim3((unsigned)((sr + 63) / 64), (unsigned)(n / 128)), 256, 0, st>>>(
-                        pf_Dd_q, pf_Dd_s, pf_Wup_q, pf_Wup_s, hs, hrow, wp, wadd, pf_sm, xp + r0 * xrow, xrow,
-                        qp ? qp + r0 * qrow : nullptr, qsp ? qsp + r0 * srow : nullptr, qrow, srow,
-                        rqp ? rqp + r0 * rqrow : nullptr, rsp ? rsp + r0 * rsrow : nullptr, rqrow, rsrow,
-                        sr, (int)n, i8);
-                }
+                const dim3 ugrid((unsigned)((sr + 63) / 64), (unsigned)(n / 128));
+                uint8_t* qp_s = qp ? qp + r0 * qrow : nullptr;
+                float* qsp_s = qsp ? qsp + r0 * srow : nullptr;
+                uint8_t* rqp_s = rqp ? rqp + r0 * rqrow : nullptr;
+                float* rsp_s = rsp ? rsp + r0 * rsrow : nullptr;
+#define HCF_UP_I8(LR_, HQ_, HRQ_)                                                                  \
+                hcf_upmix_i8_kernel<LR_, HQ_, HRQ_><<<ugrid, 256, 0, st>>>(                        \
+                    pf_Dd_q, pf_Dd_s, pf_Wup_q, pf_Wup_s, hs, hrow, wp, wadd, pf_sm,               \
+                    xp + r0 * xrow, xrow, qp_s, qsp_s, qrow, srow, rqp_s, rsp_s, rqrow, rsrow,     \
+                    sr, (int)n, i8)
+#define HCF_UP_I8_LR(LR_)                                                                          \
+                do {                                                                               \
+                    if (qp_s && rqp_s)      HCF_UP_I8(LR_, true,  true);                           \
+                    else if (qp_s)          HCF_UP_I8(LR_, true,  false);                          \
+                    else if (rqp_s)         HCF_UP_I8(LR_, false, true);                           \
+                    else                    HCF_UP_I8(LR_, false, false);                          \
+                } while (0)
+                if (lr == 320) HCF_UP_I8_LR(320);
+                else           HCF_UP_I8_LR(256);
+#undef HCF_UP_I8_LR
+#undef HCF_UP_I8
             }
             return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
         }
