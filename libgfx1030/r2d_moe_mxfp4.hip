@@ -486,9 +486,12 @@ __global__ __launch_bounds__(128) void mx_moe_tiled_f32_kernel(
 }
 
 /* Native gfx1030 wave32 F32 decode kernel for small/decode batches (m.T <= 128 && m.experts <= 256):
- * 4 waves x 32 lanes = 128 threads; each wave computes 2 output columns (8 columns/block) across
- * 32 K-elements (one MXFP4 E8M0 scale group) per step in native F32 with LDS LUTs and DPP wave-sum,
- * halving empty-expert grid blocks and activation loads while keeping exact (sub * act) * sb order. */
+ * 4 waves x 32 lanes = 128 threads; each wave computes COLS_W output columns (COLS_W=1 for N<=2048
+ * to maximize PCIe/HBM2 wave concurrency on narrow down-projections; COLS_W=2 for N>2048 to halve
+ * empty blocks and activation loads). For kc % 256 == 0 (all Nano/Flash layers), all 32 lanes load
+ * 128 bytes (256 K-elements) + 8-byte E8M0 scale pair per step with register double-buffering to
+ * hide zero-copy PCIe and HBM2 latency while preserving exact (sub * act) * sb accumulation order. */
+template <int COLS_W>
 __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
@@ -496,11 +499,11 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
     __shared__ float sh_e4m3[256];
     __shared__ float sh_e2m1[16];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int n0 = (int)blockIdx.y * 8 + wave * 2;
+    const int n0 = (int)blockIdx.y * (4 * COLS_W) + wave * COLS_W;
     const int live = max(0, min(off[m.experts], m.T));
     if ((int)blockIdx.x == m.experts) {
 #pragma unroll
-        for (int nc = 0; nc < 2; ++nc) {
+        for (int nc = 0; nc < COLS_W; ++nc) {
             const int n = n0 + nc;
             if (n < m.N) {
                 for (int r = live + lane; r < m.T; r += 32) y[(long)r * m.yr + n] = (uint16_t)0;
@@ -526,11 +529,12 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
     const uint8_t* wbase = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
     const uint8_t* sbase = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
 
-    bool cok[2];
-    const uint8_t* wrow[2];
-    const uint8_t* srow[2];
+    bool cok[COLS_W];
+    const uint8_t* wrow[COLS_W];
+    const uint8_t* srow[COLS_W];
+    bool any_col = false;
 #pragma unroll
-    for (int nc = 0; nc < 2; ++nc) {
+    for (int nc = 0; nc < COLS_W; ++nc) {
         const int n = n0 + nc;
         const bool cin = n < m.N;
         const int part = cin ? (n / fy) : 0;
@@ -539,11 +543,12 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
         if (cin && !cok[nc]) {
             for (int r = s + lane; r < end; r += 32) y[(long)r * m.yr + n] = (uint16_t)0;
         }
+        any_col = any_col || cok[nc];
         const int wn = cok[nc] ? (part * fc + within) : 0;
         wrow[nc] = wbase + (long)wn * m.wrow[cls];
         srow[nc] = sbase + (long)wn * m.srow[cls];
     }
-    if (!cok[0] && !cok[1]) return;
+    if (!any_col) return;
 
     for (int rb = s; rb < end; rb += 4) {
         const int nr = min(4, end - rb);
@@ -562,12 +567,100 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
             ar[i] = t;
             ap[i] = t >= 0 ? aq + (long)t * m.ar : nullptr;
         }
-        float total[2][4] = { { 0.f, 0.f, 0.f, 0.f }, { 0.f, 0.f, 0.f, 0.f } };
-        for (int kb = 0; kb < kc; kb += 128) {
-            unsigned exps[2] = { 0x7f7f7f7fu, 0x7f7f7f7fu };
-            uint32_t wword[2] = { 0u, 0u };
+        float total[COLS_W][4];
 #pragma unroll
-            for (int nc = 0; nc < 2; ++nc) {
+        for (int nc = 0; nc < COLS_W; ++nc)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) total[nc][i] = 0.f;
+
+        const int kc256 = kc & ~255;
+        if (kc256 > 0) {
+            uint2 exps_cur[COLS_W];
+            uint32_t w_cur[COLS_W];
+#pragma unroll
+            for (int nc = 0; nc < COLS_W; ++nc) {
+                exps_cur[nc] = make_uint2(0x7f7f7f7fu, 0x7f7f7f7fu);
+                w_cur[nc] = 0u;
+                if (cok[nc]) {
+                    __builtin_memcpy(&exps_cur[nc], srow[nc], 8);
+                    __builtin_memcpy(&w_cur[nc], wrow[nc] + 4 * lane, 4);
+                }
+            }
+            for (int kb = 0; kb < kc256; kb += 256) {
+                uint2 exps_nxt[COLS_W];
+                uint32_t w_nxt[COLS_W];
+                if (kb + 256 < kc256) {
+                    const int kbn = kb + 256;
+#pragma unroll
+                    for (int nc = 0; nc < COLS_W; ++nc) {
+                        exps_nxt[nc] = make_uint2(0x7f7f7f7fu, 0x7f7f7f7fu);
+                        w_nxt[nc] = 0u;
+                        if (cok[nc]) {
+                            __builtin_memcpy(&exps_nxt[nc], srow[nc] + (kbn >> 5), 8);
+                            __builtin_memcpy(&w_nxt[nc], wrow[nc] + (kbn >> 1) + 4 * lane, 4);
+                        }
+                    }
+                }
+                float act0[4], act1[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (ar[i] >= 0) {
+                        const long base_as = (long)ar[i] * m.asr + (kb >> 7);
+                        act0[i] = as[base_as];
+                        act1[i] = as[base_as + 1];
+                    } else {
+                        act0[i] = 1.f;
+                        act1[i] = 1.f;
+                    }
+                }
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    float wf[COLS_W];
+                    float sb[COLS_W];
+#pragma unroll
+                    for (int nc = 0; nc < COLS_W; ++nc) {
+                        if (cok[nc]) {
+                            const uint32_t wg =
+                                (uint32_t)__shfl((int)w_cur[nc], 4 * g + (lane >> 3), 32);
+                            wf[nc] = sh_e2m1[(wg >> (4u * (lane & 7))) & 15u];
+                            const unsigned ew = (g < 4) ? exps_cur[nc].x : exps_cur[nc].y;
+                            sb[nc] = mx_e8m0((ew >> (8 * (g & 3))) & 0xFFu);
+                        } else {
+                            wf[nc] = 0.f;
+                            sb[nc] = 0.f;
+                        }
+                    }
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        if (ap[i]) {
+                            const float af = sh_e4m3[ap[i][kb + 32 * g + lane]];
+                            const float ai = (g < 4) ? act0[i] : act1[i];
+#pragma unroll
+                            for (int nc = 0; nc < COLS_W; ++nc) {
+                                if (cok[nc]) {
+                                    const float sub = r2d_wave_sum(wf[nc] * af);
+                                    total[nc][i] += (sub * ai) * sb[nc];
+                                }
+                            }
+                        }
+                    }
+                }
+                if (kb + 256 < kc256) {
+#pragma unroll
+                    for (int nc = 0; nc < COLS_W; ++nc) {
+                        exps_cur[nc] = exps_nxt[nc];
+                        w_cur[nc] = w_nxt[nc];
+                    }
+                }
+            }
+        }
+        for (int kb = kc256; kb < kc; kb += 128) {
+            unsigned exps[COLS_W];
+            uint32_t wword[COLS_W];
+#pragma unroll
+            for (int nc = 0; nc < COLS_W; ++nc) {
+                exps[nc] = 0x7f7f7f7fu;
+                wword[nc] = 0u;
                 if (cok[nc]) {
                     __builtin_memcpy(&exps[nc], srow[nc] + (kb >> 5), 4);
                     if (lane < 16) __builtin_memcpy(&wword[nc], wrow[nc] + (kb >> 1) + 4 * lane, 4);
@@ -579,12 +672,13 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                 act[i] = ar[i] >= 0 ? as[(long)ar[i] * m.asr + (kb >> 7)] : 1.f;
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
-                float wf[2];
-                float sb[2];
+                float wf[COLS_W];
+                float sb[COLS_W];
 #pragma unroll
-                for (int nc = 0; nc < 2; ++nc) {
+                for (int nc = 0; nc < COLS_W; ++nc) {
                     if (cok[nc]) {
-                        const uint32_t wg = (uint32_t)__shfl((int)wword[nc], 4 * g + (lane >> 3), 32);
+                        const uint32_t wg =
+                            (uint32_t)__shfl((int)wword[nc], 4 * g + (lane >> 3), 32);
                         wf[nc] = sh_e2m1[(wg >> (4u * (lane & 7))) & 15u];
                         sb[nc] = mx_e8m0((exps[nc] >> (8 * g)) & 0xFFu);
                     } else {
@@ -597,7 +691,7 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                     if (ap[i]) {
                         const float af = sh_e4m3[ap[i][kb + 32 * g + lane]];
 #pragma unroll
-                        for (int nc = 0; nc < 2; ++nc) {
+                        for (int nc = 0; nc < COLS_W; ++nc) {
                             if (cok[nc]) {
                                 const float sub = r2d_wave_sum(wf[nc] * af);
                                 total[nc][i] += (sub * act[i]) * sb[nc];
@@ -609,7 +703,7 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
         }
         if (lane == 0) {
 #pragma unroll
-            for (int nc = 0; nc < 2; ++nc) {
+            for (int nc = 0; nc < COLS_W; ++nc) {
                 if (!cok[nc]) continue;
                 const int n = n0 + nc;
 #pragma unroll
@@ -700,12 +794,22 @@ int mx_body(const RadArgs* a, RadStream stream) {
     m.asr = as->stride[0];
     m.yr = y->stride[0];
     hipStream_t st = (hipStream_t)stream;
-    const long gy_dec = ((long)m.N + 7) / 8;
+    const bool dec_narrow = m.N <= 2048;
+    const long gy_dec = dec_narrow ? (((long)m.N + 3) / 4) : (((long)m.N + 7) / 8);
     if (m.T <= 128 && m.experts <= 256 && gy_dec >= 1 && gy_dec <= 65535L) {
-        hipLaunchKernelGGL(mx_moe_decode_kernel, dim3((unsigned)(m.experts + 1), (unsigned)gy_dec),
-                           dim3(128), 0, st, (const uint8_t*)aq->data, (const float*)as->data,
-                           w[0]->data, s[0]->data, w[1]->data, s[1]->data,
-                           (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+        if (dec_narrow) {
+            hipLaunchKernelGGL((mx_moe_decode_kernel<1>),
+                               dim3((unsigned)(m.experts + 1), (unsigned)gy_dec), dim3(128), 0, st,
+                               (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
+                               s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
+                               (const int*)off->data, (uint16_t*)y->data, m);
+        } else {
+            hipLaunchKernelGGL((mx_moe_decode_kernel<2>),
+                               dim3((unsigned)(m.experts + 1), (unsigned)gy_dec), dim3(128), 0, st,
+                               (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
+                               s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
+                               (const int*)off->data, (uint16_t*)y->data, m);
+        }
     } else if ((long)m.T <= 6L * (long)m.experts) {
         const long gx = ((long)m.T + MX_RM_F32 - 1) / MX_RM_F32;
         const long gy = ((long)m.N + MX_BN_F32 - 1) / MX_BN_F32;
