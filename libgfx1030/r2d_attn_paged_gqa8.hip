@@ -872,14 +872,14 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
                 __builtin_amdgcn_perm(vo[3], ve[3], 0x07060302u));
         };
 
-        uint2 ka{}, kb{}, kc{}, kd{};
-        uint32_t kvs0 = 0, kvs1 = 0;
-        load_k(0, ka, kb, kvs0, kvs1);
-        load_v(0, kc, kd);
-        store_kv(0, ka, kb, kc, kd, kvs0, kvs1);
+        {
+            uint2 ka{}, kb{}, kc{}, kd{};
+            uint32_t kvs0 = 0, kvs1 = 0;
+            load_k(0, ka, kb, kvs0, kvs1);
+            load_v(0, kc, kd);
+            store_kv(0, ka, kb, kc, kd, kvs0, kvs1);
+        }
         lds_barrier();
-        if (ntiles > 1)
-            load_k(1, ka, kb, kvs0, kvs1);
 
 #pragma unroll 1
         for (int ti = 0; ti < ntiles; ++ti) {
@@ -1098,11 +1098,12 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
 #undef R2D_PV_PAIR
             }
             if (ti + 1 < ntiles) {
+                uint2 ka{}, kb{}, kc{}, kd{};
+                uint32_t kvs0 = 0, kvs1 = 0;
+                load_k(ti + 1, ka, kb, kvs0, kvs1);
                 load_v(ti + 1, kc, kd);
                 store_kv(buf ^ 1, ka, kb, kc, kd, kvs0, kvs1);
                 lds_barrier();
-                if (ti + 2 < ntiles)
-                    load_k(ti + 2, ka, kb, kvs0, kvs1);
             }
         }
     }
