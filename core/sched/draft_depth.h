@@ -448,7 +448,7 @@ struct DraftDepthOnline {
     struct Reg { double S[kF][kF] = {}; double b[kF] = {}; double ms_avg = 0; int64_t n = 0; } reg[kN + 1];
     double  theta0[kN + 1][kF] = {};         /* the static prices: (base, row, round, jumps) */
     double  theta[kN + 1][kF]  = {};         /* the last fit, for the log */
-    double  prec[kF]   = { 1e-4, 200.0, 600.0, 20.0, 20.0, 20.0, 20.0 };   /* the prior's weight */
+    double  prec[kF]   = { 1e-4, 200.0, 600.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0 };   /* the prior's weight */
     double  reg_keep   = 1.0 - 1.0 / 2048.0; /* a step keeps this much of the sums */
     int64_t chains = 0, steps = 0, outliers = 0, refreshes = 0;
 };

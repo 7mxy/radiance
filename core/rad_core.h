@@ -1452,7 +1452,7 @@ struct Config {
      * row's verified prefix again when the next verify is issued, from the laws read by then.
      * draft_depth_load_min rounds always run. The tables (acceptance by confidence, tokens a
      * millisecond, a row's, a round's and a tile's milliseconds) start from built-in ones -- or
-     * the comma lists below, by drafting rows 1 .. 8 (jumps: past 16, 32, 48, 64 verify rows) --
+     * the comma lists below, by drafting rows 1 .. 16 (jumps: past 16, 32, 48, 64, 80, 96, 112, 128 verify rows) --
      * and with draft_depth_load_online follow the running server. Needs --draft-depth adaptive
      * with --draft-depth-stat top. A step with fewer sequences is the stop rule's, bit for bit.
      * Lossless: the rule reads draft-side laws of the step and tables fixed before it. */
