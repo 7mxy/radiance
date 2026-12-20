@@ -2719,7 +2719,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                    m.op_ple_halo_cp && m.op_rs_fast && m.n_taps == 0 && !m.layers[0].full &&
                    ple_h > 0 && sr(0) >= ple_h && sr(1) >= ple_h &&
                    (T - (r0(1) + 3 * sr(1))) >= ple_h &&
-                   (!has_ck || batch->ckpt_cut == R) &&
+                   (!has_ck || (batch->ckpt_cut >= R && batch->ckpt_cut < T)) &&
                    r0(1) >= ple_h && T >= ple_h &&
                    (sr(0) + ple_h) <= m.piece_rows && (sr(1) + ple_h) <= m.piece_rows;
     if (sp_blk0) {
@@ -2942,6 +2942,22 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                                 brow_slice(m.b_ple_halo, 3 * ple_h, ple_h, HN),
                                 brow_slice(m.b_h, T - ple_h, ple_h, HN));
                 }
+                if (has_ck && batch->ckpt_cut > R) {
+                    const int64_t ck = batch->ckpt_cut;
+                    const int64_t ck_rank = std::min<int64_t>(3, (ck - 1 - R) / sr(1));
+                    const int64_t ck_src = (g.rank == ck_rank) ? (ck - ple_h) : rp(1);
+                    on1(true, [&] {
+                        RAD_ISSUE_N(c, m.op_ag_ple_halo, ple_h * HN,
+                                    brow_slice(m.b_h, ck_src, ple_h, HN),
+                                    brow_slice(m.b_ple_halo, 0, 4 * ple_h, HN));
+                    });
+                    wait1();
+                    if (g.rank != ck_rank) {
+                        RAD_ISSUE_N(c, m.op_ple_halo_cp, ple_h,
+                                    brow_slice(m.b_ple_halo, ck_rank * ple_h, ple_h, HN),
+                                    brow_slice(m.b_h, ck - ple_h, ple_h, HN));
+                    }
+                }
                 m.ple.step_sp(c, batch, rp(0), sr(0), rp(1), sr(1),
                               pcu + 16, pcu + 18, pcu + 20, pcu + 0);
                 ArPieces nx_pc{};
@@ -3041,12 +3057,18 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 pre_qsa_want_q = want_q;
                 pre_qsa_ov = nx_ov_qsa;
             } else {
+                const bool tail1_only =
+                    batch->n_out == 1 && batch->n_seq == 1 && batch->n_tok_decode == 0 &&
+                    batch->n_spec == 0 && !m.has_tail_tap && m.cs_head < 0 &&
+                    m.b_ple_halo && m.op_ag_ple_halo && m.op_ple_halo_cp &&
+                    ple_h > 0 && T >= ple_h && (T - (r0(1) + 3 * sr(1))) >= ple_h;
                 const bool defer_ag_h =
                     m.have_mtp && m.mtp.op_ag_hist && m.mtp.op_ag_hist_ov &&
                     m.mtp.op_embed_rs && m.mtp.op_embed_rs_ov &&
-                    !m.has_tail_tap && m.cs_head < 0 && batch->n_out <= 0;
+                    !m.has_tail_tap && m.cs_head < 0 &&
+                    (batch->n_out <= 0 || tail1_only);
                 const bool need_ag_h =
-                    !defer_ag_h &&
+                    !defer_ag_h && !tail1_only &&
                     (m.have_mtp || m.has_tail_tap || m.cs_head >= 0 || batch->n_out > 0);
                 l.hc_ffn.write_sp(c, rp(0), sr(0), m.b_sp_x, sp0(0));
                 wait1();
@@ -3056,13 +3078,30 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     wait1();
                     on1(true, [&] { issue_ag_h(1); });
                     wait1();
-                } else if (defer_ag_h) {
-                    m.sp_h_valid = true;
-                    m.sp_h_T = T;
-                    for (int p = 0; p < 2; ++p) {
-                        m.sp_h_r0[p] = r0(p);
-                        m.sp_h_rn_pad[p] = rn_pad(p);
-                        m.sp_h_sr[p] = sr(p);
+                } else {
+                    if (tail1_only) {
+                        const int64_t HN = m.hccfg.hc * g.n_embd;
+                        const int64_t t_src = (g.rank == 3) ? (T - ple_h) : rp(1);
+                        on1(true, [&] {
+                            RAD_ISSUE_N(c, m.op_ag_ple_halo, ple_h * HN,
+                                        brow_slice(m.b_h, t_src, ple_h, HN),
+                                        brow_slice(m.b_ple_halo, 0, 4 * ple_h, HN));
+                        });
+                        wait1();
+                        if (g.rank != 3) {
+                            RAD_ISSUE_N(c, m.op_ple_halo_cp, ple_h,
+                                        brow_slice(m.b_ple_halo, 3 * ple_h, ple_h, HN),
+                                        brow_slice(m.b_h, T - ple_h, ple_h, HN));
+                        }
+                    }
+                    if (defer_ag_h) {
+                        m.sp_h_valid = true;
+                        m.sp_h_T = T;
+                        for (int p = 0; p < 2; ++p) {
+                            m.sp_h_r0[p] = r0(p);
+                            m.sp_h_rn_pad[p] = rn_pad(p);
+                            m.sp_h_sr[p] = sr(p);
+                        }
                     }
                 }
             }
@@ -3473,7 +3512,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         m.mtp.qsa_win_cu = pcu ? (pcu + 5) : nullptr;
         const bool tap_hist = batch->draft_pass < 0 && m.mtp.mlp.c.calib && !m.mtp.mlp.calib_done;
         const bool use_sp_h =
-            m.sp_h_valid && batch->draft_pass < 0 && batch->n_draft_out <= 0 && !tap_hist &&
+            m.sp_h_valid && batch->draft_pass < 0 && (batch->n_draft_out <= 0 || (batch->n_draft_out == 1 && m.mtp.op_embed_ar != 0)) && !tap_hist &&
             batch->n_seq == 1 && batch->n_tok == m.sp_h_T && batch->n_out == m.sp_h_T &&
             m.mtp.op_ag_hist && m.mtp.op_ag_hist_ov && m.mtp.op_embed_rs && m.mtp.op_embed_rs_ov;
         if (m.sp_h_valid && !use_sp_h) {
