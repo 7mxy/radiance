@@ -1614,7 +1614,7 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
     const int wm = wave >> 2, wn = wave & 3;
     const int lm = lane >> 2, ln = lane & 3;
 
-    constexpr unsigned kGroupM = 8u;
+    constexpr unsigned kGroupM = 4u;
     const unsigned per = kGroupM * gridDim.x, lin = blockIdx.y * gridDim.x + blockIdx.x;
     const unsigned first = (lin / per) * kGroupM, rr = lin % per;
     const unsigned gm = min((unsigned)gridDim.y - first, kGroupM);
@@ -1688,6 +1688,13 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
             rw0 = *(i8pf_g4u)wp0;
             rw1 = *(i8pf_g4u)wp1;
             if (((kt + 1) % TPG) == 0 && tid < 128) rs = sp[(kt + 1) / TPG];
+        }
+        const bool is_last = ((kt % TPG) == TPG - 1);
+        i8pf_v2u rws0{}, rws1{};
+        if (is_last) {
+            const int g = kt / TPG;
+            rws0 = *(i8pf_g2u)(wsp0 + (size_t)g * 16);
+            rws1 = *(i8pf_g2u)(wsp1 + (size_t)g * 16);
         }
 
         auto dot_4x4_init = [&](const r2d_u32x4& a, const r2d_u32x4& w, int moff, int noff) {
@@ -1772,10 +1779,8 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
             }
         }
 
-        if ((kt % TPG) == TPG - 1) {
+        if (is_last) {
             const int g = kt / TPG;
-            const i8pf_v2u rws0 = *(i8pf_g2u)(wsp0 + (size_t)g * 16);
-            const i8pf_v2u rws1 = *(i8pf_g2u)(wsp1 + (size_t)g * 16);
             float ws[8];
             ws[0] = __uint_as_float(rws0[0] << 16);
             ws[1] = __uint_as_float(rws0[0] & 0xFFFF0000u);
