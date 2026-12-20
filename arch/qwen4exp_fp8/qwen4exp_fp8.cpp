@@ -1374,7 +1374,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(m.a_hr.declare_qs(b, nm, g, "moe_hr", g.n_embd));
     }
     m.b_edn       = decl_b(b, nm.f("moe_edn"),       g.act_dtype, {ER, g.n_embd});
-    m.b_edn_strip = decl_b(b, nm.f("moe_edn_strip"), g.act_dtype, {ER, 512});
+    m.b_edn_strip = decl_b(b, nm.f("moe_edn_strip"), g.act_dtype, {ER, MoeQ::kDnStripW});
     m.b_inv_strip = decl_b(b, nm.f("moe_inv_strip"), RAD_I32,     {ER});
     m.b_emoe    = decl_b(b, nm.f("moe_out"),    g.act_dtype, {T, g.n_embd});
     if (m.moecfg.n_ff_shared > 0) {

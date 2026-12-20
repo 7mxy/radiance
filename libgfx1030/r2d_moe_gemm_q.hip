@@ -2461,7 +2461,7 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     if (stripped) {
         if constexpr (W4 != 2) return R2D_NO(RAD_E_UNSUPPORTED);
         if (ncls != 4 || parts != 1 || col_off < 0 || col_n <= 0 ||
-            (col_off % 512) != 0 || (col_n % 512) != 0 || col_off + col_n > N)
+            (col_off % 128) != 0 || (col_n % 128) != 0 || col_off + col_n > N)
             return R2D_NO(RAD_E_SHAPE);
     }
     if (Aq->dtype != (ai8 ? RAD_I8 : RAD_F8E4M3) || As->dtype != RAD_F32 ||
@@ -2618,20 +2618,32 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                 has_k128   = has_k128 || (Kc[q] == 128);
             }
             const unsigned gx = (unsigned)mapcap;
+            const bool mod5 = ((col_n / kPrefillCols) % 5u) == 0u;
+            const bool mod4 = ((col_n / kPrefillCols) % 4u) == 0u;
             if (!map || !(mode & kModeNl) || !(mode & kModeAi8) || gx > 65535u ||
-                !all_same_n || !has_k128 || ((col_n / kPrefillCols) % 4u) != 0u)
+                !all_same_n || !has_k128 || (!mod5 && !mod4))
                 return R2D_NO(RAD_E_UNSUPPORTED);
             rc = R2D_EMIT(stream, moe_blockmap_kernel, dim3(1), dim3(256), 0,
                           (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T,
                           (uint32_t)kAlignRows, (uint32_t)mapcap, (uint32_t*)a->scratch, 0u);
             if (rc == RAD_OK) {
-                rc = R2D_EMIT(stream, (&moe_w4nl_pf_dot4_dn_g_kernel<4u>),
-                              dim3((unsigned)(col_n / (4 * kPrefillCols)), gx), dim3(256), 0,
-                              (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
-                              (const int32_t*)sorted->data, (const int32_t*)off->data,
-                              (uint16_t*)Y->data, map, (uint32_t)T, (uint32_t)col_n,
-                              (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)a_ld,
-                              (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, (uint32_t)col_off);
+                if (mod5) {
+                    rc = R2D_EMIT(stream, (&moe_w4nl_pf_dot4_dn_g_kernel<5u>),
+                                  dim3((unsigned)(col_n / (5 * kPrefillCols)), gx), dim3(256), 0,
+                                  (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
+                                  (const int32_t*)sorted->data, (const int32_t*)off->data,
+                                  (uint16_t*)Y->data, map, (uint32_t)T, (uint32_t)col_n,
+                                  (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)a_ld,
+                                  (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, (uint32_t)col_off);
+                } else {
+                    rc = R2D_EMIT(stream, (&moe_w4nl_pf_dot4_dn_g_kernel<4u>),
+                                  dim3((unsigned)(col_n / (4 * kPrefillCols)), gx), dim3(256), 0,
+                                  (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3,
+                                  (const int32_t*)sorted->data, (const int32_t*)off->data,
+                                  (uint16_t*)Y->data, map, (uint32_t)T, (uint32_t)col_n,
+                                  (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)a_ld,
+                                  (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, (uint32_t)col_off);
+                }
             }
             if (rc != RAD_OK) return rc;
             return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);

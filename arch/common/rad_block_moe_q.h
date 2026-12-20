@@ -402,7 +402,7 @@ struct MoeQ {
         rad_buf egu     = 0;   /* [rows * top_k, 2 * n_ff_exp] bf16 */
         ActQ  eff{};         /* [rows * top_k, n_ff_exp] */
         rad_buf edn     = 0;   /* [rows * top_k, n_embd]       bf16, in sorted order */
-        rad_buf edn_strip = 0; /* [rows * top_k, 512]          bf16, stripped sorted down */
+        rad_buf edn_strip = 0; /* [rows * top_k, kDnStripW]    bf16, stripped sorted down */
         rad_buf inv_strip = 0; /* [rows * top_k]               i32, slot inverse for strip gather */
         /* back in token order, and the shared expert, one row per token */
         rad_buf moe     = 0;   /* [max_tok, n_embd]           bf16; separate routed output if needed */
@@ -521,8 +521,8 @@ struct MoeQ {
      * no quantiser for it. Set before declare. */
     bool   hr_in = false;
     rad_op op_gu = 0, op_gu_gated = 0, op_dn = 0, op_gather = 0;
-    static constexpr int kDnStrips = 5;
-    static constexpr int64_t kDnStripW = 512;
+    static constexpr int kDnStrips = 4;
+    static constexpr int64_t kDnStripW = 640;
     rad_op op_scatter_strip = 0;
     rad_op op_dn_strip[kDnStrips] = {};
     rad_op op_gather_strip[kDnStrips] = {};
