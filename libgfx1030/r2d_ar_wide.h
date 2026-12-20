@@ -311,6 +311,10 @@ __device__ __forceinline__ unsigned int r2d_ar_load_nt_u1(const unsigned int* sr
 // pointer comes from hipMalloc / hipIpcOpenMemHandle, so the runtime can report its extent; a
 // pointer it cannot size is refused.
 inline void r2d_ar_check_extent(long p, long need, const char* prefix, const char* what) {
+  struct Slot { long p = 0; long avail = -1; };
+  thread_local Slot cache[64];
+  Slot& s = cache[((uintptr_t)p >> 8) & 63u];
+  if (s.p == p && s.avail >= need) return;
   hipDeviceptr_t base = nullptr;
   size_t sz = 0;
   hipError_t e = hipMemGetAddressRange(&base, &sz, (hipDeviceptr_t)(uintptr_t)p);
@@ -323,4 +327,6 @@ inline void r2d_ar_check_extent(long p, long need, const char* prefix, const cha
     throw std::runtime_error(std::string(prefix) + ": " + what + " backs " +
                              std::to_string(avail) + " bytes from the given pointer, needs " +
                              std::to_string(need));
+  s.p = p;
+  s.avail = avail;
 }
