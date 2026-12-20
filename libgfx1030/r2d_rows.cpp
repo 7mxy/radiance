@@ -1401,10 +1401,10 @@ static const RadConstraint cGemmNt64[] = {
     C_LE("M", 2147483647), C_DIV("K", 16), C_IN("dtype", "bf16"),
 };
 /* M > 64 is the prefill band, where the skinny row's per-wave fragment loads re-read the
- * activation once per N tile. N >= 128 because a 64- or 128-wide tile over a narrower N computes
+ * activation once per N tile. N >= 64 because a 64-wide tile over a narrower N computes
  * mostly clamped rows; those shapes (the GDN a|b at 48, the shared-expert gate at 1) stay skinny. */
 static const RadConstraint cGemmNtTiled[] = {
-    C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
+    C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 64), C_DIV("K", 64), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cGemmNtW4[] = {
     C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16),
@@ -5274,7 +5274,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 { "gemm_bf16_nt_tiled", "gemm_nt", "gemm",
   "the same GEMM at prefill row counts: eight waves a block over an LDS-staged 64-deep K tile, "
   "the next tile prefetched in registers while the current one is computed",
-  "M > 64; N >= 128; K a multiple of 64; fragment rows past M or N clamped, never stored",
+  "M > 64; N >= 64; K a multiple of 64; fragment rows past M or N clamped, never stored",
   "bf16 A / W / C, fp32 accumulate. BYTE-IDENTICAL to gemm_bf16_nt_m64: the same WMMA sequence "
   "a tile and the same split count, the slices summed in the same order from 0.f",
   RAD_DOMAIN_DEVICE, R2D_PRIO_GEMM_BF16_TILED,

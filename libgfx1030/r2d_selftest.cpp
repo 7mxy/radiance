@@ -28006,7 +28006,7 @@ static void bf16_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int ite
         PI("M", M), PI("N", N), PI("K", K), PS("dtype", "bf16"),
     };
     /* Above the skinny band the tiled row (same op) is timed too, at each tile variant. */
-    const RadKernelInfo* rt = M > 64 && N >= 128 && K % 64 == 0 ? find(pl, "gemm_bf16_nt_tiled")
+    const RadKernelInfo* rt = M > 64 && N >= 64 && K % 64 == 0 ? find(pl, "gemm_bf16_nt_tiled")
                                                                  : nullptr;
     for (const RadKernelInfo* row : { r, rt }) {
         if (!row) continue;
@@ -43313,9 +43313,11 @@ static void device_phase(const Plugin& pl) {
     if (sel("gemm_bf16_nt_tiled")) {
         if (!g_case) std::printf("\nthe tiled bf16 GEMM, against the skinny one\n");
         bf16_tiled_identity(pl, 2048, 512, 2560);     /* the MoE router: four slices */
+        bf16_tiled_identity(pl, 2048, 96, 2560);      /* replicated GDN ssm_ab */
         bf16_tiled_identity(pl, 1000, 2560, 2560);    /* the PLE value projection: one slice */
         bf16_tiled_identity(pl, 333, 1040, 2560);     /* ragged M and N, two slices */
         bf16_tiled_identity(pl, 77, 128, 64);         /* one slice per k step, the band's floor */
+        bf16_tiled_identity(pl, 77, 64, 64);          /* N=64 floor */
         bf16_tiled_identity(pl, 65600, 128, 64);      /* M > 65536 past old row-table cap */
         bf16_gemm_numeric(pl, "gemm_bf16_nt_tiled", 300, 1040, 2560);
         bf16_gemm_pitched(pl, "gemm_bf16_nt_tiled", 72, 256, 512, 2048, 1024, 512, 256);
