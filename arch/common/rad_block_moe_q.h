@@ -2751,7 +2751,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                          (((rows / g.world) * k * 2) % 16) == 0 &&
                          (((rows / g.world) * k * 4) % 16) == 0;
     const bool use_strip = dn_strip_ok && !op_dn_bias && !op_pgu && !op_combine && !op_gram_gu &&
-                           !c.calib_exp_hook.fn && (rows * k >= 15360) &&
+                           !c.calib_exp_hook.fn && (rows * k >= 24576) &&
                            !(rfused || sfused || (c.ext_router && ext_scatter));
     if (sp_routed) {
         /* SP route_sp() already populated w.ids, w.ew, w.sgate across all ranks. */
