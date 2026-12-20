@@ -527,6 +527,7 @@ struct MoeQ {
     rad_op op_dn_strip[kDnStrips] = {};
     rad_op op_gather_strip[kDnStrips] = {};
     rad_op op_gather_inv_full = 0;
+    rad_op op_scale_rows = 0;
     bool   dn_strip_ok = false;
     /* The routed arm's activations are int8: rotated codes with an f32 scale per (row, group),
      * which the grouped GEMMs meet with the iu8 WMMA (the `a8i8` and `i8a8h` dtypes). The
@@ -776,6 +777,9 @@ struct MoeQ {
      * all-reduce itself (issue_ar), as GdnQ::step describes. */
     void route_sp(RadCtx* c_, rad_buf x_sp, int64_t sp0, int64_t sr,
                   rad_buf ids_sp, rad_buf ew_sp, rad_buf sg_sp) const;
+    void shared_pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
+                     bool gate_done, bool add_to_x) const;
+    void pass_routed_split(RadCtx* c_, int64_t T, int64_t R) const;
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
               const Beside* beside = nullptr, bool ext_scatter = false,
               bool sp_routed = false) const;
@@ -2375,6 +2379,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     } else {
         dn_strip_ok = false;
     }
+    if (gfold && rad_op_declared(b, "scale_rows")) {
+        op_scale_rows = rw(b, RAD_OP(b, "scale_rows",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                                RAD_STR("dtype", g.dtype),
+                                                RAD_STR("act", !c.shared_ungated ? "sigmoid" : "none")),
+                                     RAD_NOWEIGHTS),
+                           {w.sout, w.sgate, w.h.x}, {w.h.x});
+    }
 
     /* ---- the shared expert. Ordinary dense linears over the same normed input. */
     if (shared) {
@@ -2714,6 +2726,79 @@ inline void MoeQ::route_sp(RadCtx* c_, rad_buf x_sp, int64_t sp0, int64_t sr,
     if (op_sgate)
         RAD_ISSUE_N(c_, op_sgate, sr, brow_slice(x_sp, sp0, sr, g.n_embd), RAD_W(w_sgate),
                     brow_slice(sg_sp, sp0, sr, 1));
+}
+
+inline void MoeQ::shared_pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
+                              bool gate_done, bool add_to_x) const {
+    shared_up(c_, T, r0, rows, gate_done);
+    if (!(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+    sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    if (add_to_x) {
+        RAD_ISSUE_N(c_, op_scale_rows, rows,
+                    brow_slice(w.sout, r0, rows, g.n_embd),
+                    brow_slice(w.sgate, r0, rows, 1),
+                    brow_slice(w.h.x, r0, rows, g.n_embd),
+                    brow_slice(w.h.x, r0, rows, g.n_embd));
+    }
+}
+
+inline void MoeQ::pass_routed_split(RadCtx* c_, int64_t T, int64_t R) const {
+    const int64_t ne = c.n_expert, k = c.top_k;
+    const int64_t rn1 = T - R;
+    const RadOperand ecnt = w.ecnt_pitch > 0 ? brow_slice(w.ecnt, layer, 1, w.ecnt_pitch)
+                                             : brows(w.ecnt, ne);
+    RAD_ISSUE_N(c_, op_scatter_strip, T, brow_slice(w.ids, 0, T, k),
+                brows(w.sorted, T * k), brows(w.eoff, ne + 1), ecnt,
+                brows(w.inv_strip, T * k));
+    (void)rad_expert_prefetch_step(c_, layer);
+    for (const Cohort& co : cohorts) {
+        const int64_t b = co.base;
+        const int64_t nq[4] = { (co.len + ncls - 1) / ncls, (co.len + ncls - 2) / ncls,
+                                (co.len + ncls - 3) / ncls, (co.len + ncls - 4) / ncls };
+        const RadOperand coff = brow_slice(w.eoff, b, co.len + 1, 1);
+        RadOperand o[16];
+        size_t n = 0;
+        o[n++] = brow_slice(gin_q, 0, T, g.n_embd);
+        o[n++] = brow_slice(gin_s, 0, T, g.n_embd / gin_g);
+        for (int q = 0; q < (ncls == 4 ? 4 : 2); ++q) {
+            if (q == 1) o[n++] = brows(w.sorted, T * k), o[n++] = coff;
+            o[n++] = RAD_WTAB(w_gu[(size_t)(b + q)], nq[q]);
+            o[n++] = RAD_WTAB(w_gus[(size_t)(b + q)], nq[q]);
+        }
+        o[n++] = brows(w.egu, T * k);
+        rad_issue(c_, co.op[0], o, (int)n, T);
+    }
+    gq_exp.step(c_, w.egu, T * k, 0, T * k);
+    const Cohort& co = cohorts[0];
+    const int64_t b = co.base;
+    const int64_t nq[4] = { (co.len + 3) / 4, (co.len + 2) / 4,
+                            (co.len + 1) / 4, (co.len + 0) / 4 };
+    const RadOperand coff = brow_slice(w.eoff, b, co.len + 1, 1);
+    const RadOperand in_q = brows(gq_exp.a.cq(), T * k);
+    const RadOperand in_s = brows(gq_exp.a.cs(), T * k);
+    const RadOperand strip_out = brows(w.edn_strip, T * k);
+    for (int s = 0; s < kDnStrips; ++s) {
+        const RadOperand o_dn[] = {
+            in_q, in_s,
+            RAD_WTAB(w_dn[(size_t)(b + 0)], nq[0]), RAD_WTAB(w_dns[(size_t)(b + 0)], nq[0]),
+            brows(w.sorted, T * k), coff,
+            RAD_WTAB(w_dn[(size_t)(b + 1)], nq[1]), RAD_WTAB(w_dns[(size_t)(b + 1)], nq[1]),
+            RAD_WTAB(w_dn[(size_t)(b + 2)], nq[2]), RAD_WTAB(w_dns[(size_t)(b + 2)], nq[2]),
+            RAD_WTAB(w_dn[(size_t)(b + 3)], nq[3]), RAD_WTAB(w_dns[(size_t)(b + 3)], nq[3]),
+            strip_out
+        };
+        rad_issue(c_, op_dn_strip[s], o_dn, (int)(sizeof o_dn / sizeof *o_dn), T);
+        RAD_ISSUE_N(c_, op_gather_strip[s], R, strip_out, brow_slice(w.ew, 0, R, k),
+                    brow_slice(w.inv_strip, 0, R * k, 1),
+                    brow_slice(w.sout, 0, R, g.n_embd),
+                    brow_slice(w.sgate, 0, R, 1),
+                    brow_slice(w.h.x, 0, R, g.n_embd));
+        RAD_ISSUE_N(c_, op_gather_strip[s], rn1, strip_out, brow_slice(w.ew, R, rn1, k),
+                    brow_slice(w.inv_strip, R * k, rn1 * k, 1),
+                    RAD_NONE, RAD_NONE,
+                    brow_slice(w.h.x, R, rn1, g.n_embd));
+    }
+    (void)rad_expert_prefetch_mark(c_);
 }
 
 /* One pass of at most `c.rows` tokens. Every op is per row (norm and quantiser within a row,
