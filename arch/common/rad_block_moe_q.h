@@ -526,6 +526,7 @@ struct MoeQ {
     rad_op op_scatter_strip = 0;
     rad_op op_dn_strip[kDnStrips] = {};
     rad_op op_gather_strip[kDnStrips] = {};
+    rad_op op_gather_inv_full = 0;
     bool   dn_strip_ok = false;
     /* The routed arm's activations are int8: rotated codes with an f32 scale per (row, group),
      * which the grouped GEMMs meet with the iu8 WMMA (the `a8i8` and `i8a8h` dtypes). The
@@ -2357,6 +2358,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
             all_ok = (op_gather_strip[s] != 0);
         }
+        if (all_ok) {
+            rad_buf grd_f[5] = { w.edn, w.ew, w.inv_strip, w.sout, w.sgate };
+            rad_buf gwr_f[1] = { w.h.x };
+            op_gather_inv_full = RAD_OP(b, "moe_gather_inv",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                                   RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
+                                                   RAD_STR("act", gfold && !c.shared_ungated ? "sigmoid" : "none")),
+                                        RAD_NOWEIGHTS);
+            if (op_gather_inv_full) {
+                rad_op_reads (b, op_gather_inv_full, grd_f, gfold ? 5 : 3);
+                rad_op_writes(b, op_gather_inv_full, gwr_f, 1);
+            }
+        }
         dn_strip_ok = all_ok;
     } else {
         dn_strip_ok = false;
@@ -2753,6 +2767,11 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const bool use_strip = dn_strip_ok && !op_dn_bias && !op_pgu && !op_combine && !op_gram_gu &&
                            !c.calib_exp_hook.fn && (rows * k >= 24576) &&
                            !(rfused || sfused || (c.ext_router && ext_scatter));
+    const bool use_inv_full = !use_strip && dn_strip_ok && op_gather_inv_full && !op_pgu &&
+                              !op_combine && !rfused && !sfused &&
+                              !(c.ext_router && ext_scatter) && !scatter_inv &&
+                              (sp_routed || r_shard || rows > topk_scatter_rows) &&
+                              !gather_taken(g, T, gather_out_rows, gather_out_rows6);
     if (sp_routed) {
         /* SP route_sp() already populated w.ids, w.ew, w.sgate across all ranks. */
     } else if (sfused) {
@@ -2797,7 +2816,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     brow_slice(w.logits, r0, rows, ne_all));
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
     if (sp_routed) {
-        if (use_strip)
+        if (use_strip || use_inv_full)
             RAD_ISSUE_N(c_, op_scatter_strip, rows, brow_slice(w.ids, r0, rows, k),
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
                         brows(w.inv_strip, rows * k));
@@ -2813,7 +2832,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     } else if (c.ext_router && ext_scatter) {
         /* the caller already wrote ids, ew, sorted, eoff and ecnt */
     } else if (r_shard) {
-        if (use_strip)
+        if (use_strip || use_inv_full)
             RAD_ISSUE_N(c_, op_scatter_strip, rows, brow_slice(w.ids, r0, rows, k),
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
                         brows(w.inv_strip, rows * k));
@@ -2832,7 +2851,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         if (!c.sigmoid_router && !c.ext_router)
         RAD_ISSUE_N(c_, op_topk, rows, brow_slice(w.logits, r0, rows, ne_all),
                     brow_slice(w.ids, r0, rows, k), brow_slice(w.ew, r0, rows, k));
-        if (use_strip)
+        if (use_strip || use_inv_full)
             RAD_ISSUE_N(c_, op_scatter_strip, rows, brow_slice(w.ids, r0, rows, k),
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt,
                         brows(w.inv_strip, rows * k));
@@ -3083,12 +3102,20 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
 
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
      * the block's delta into `h.x`. */
-    if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))
-        RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
-                    brows(gather_inv ? w.inv : w.sorted, rows * k),
-                    gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
-                    gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
-                    brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
+    if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6)) {
+        if (use_inv_full)
+            RAD_ISSUE_N(c_, op_gather_inv_full, rows, brows(w.edn, rows * k),
+                        brow_slice(w.ew, r0, rows, k), brows(w.inv_strip, rows * k),
+                        gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
+                        gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
+                        brow_slice(w.h.x, r0, rows, g.n_embd));
+        else
+            RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
+                        brows(gather_inv ? w.inv : w.sorted, rows * k),
+                        gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
+                        gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
+                        brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
+    }
     } /* !strip_run */
     if (op_moe_ar)
         RAD_ISSUE_N(c_, op_moe_ar, rows * g.n_embd,
