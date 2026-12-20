@@ -521,8 +521,8 @@ struct MoeQ {
      * no quantiser for it. Set before declare. */
     bool   hr_in = false;
     rad_op op_gu = 0, op_gu_gated = 0, op_dn = 0, op_gather = 0;
-    static constexpr int kDnStrips = 4;
-    static constexpr int64_t kDnStripW = 640;
+    static constexpr int kDnStrips = 2;
+    static constexpr int64_t kDnStripW = 1280;
     rad_op op_scatter_strip = 0;
     rad_op op_dn_strip[kDnStrips] = {};
     rad_op op_gather_strip[kDnStrips] = {};
