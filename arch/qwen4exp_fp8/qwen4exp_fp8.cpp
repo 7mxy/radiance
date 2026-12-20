@@ -2177,6 +2177,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_eids));
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_ew));
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_sgate));
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_rlogits));
         if (m.qsaw.qk) {
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_qg));
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_k));
@@ -2795,29 +2796,63 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
      * its step (QsaIndexer::step, `first`). */
     bool qsa_first = true;
     bool pre_gdn = false;
-    bool pre_gdn_sp = false, pre_qsa_sp = false, pre_qsa_want_q = false, pre_qsa_ov = false;
+    bool pre_gdn_sp = false, pre_moe_sp = false, pre_qsa_sp = false, pre_qsa_want_q = false, pre_qsa_ov = false;
     int64_t pre_qsa_rows = 0;
     for (int64_t li = 0; li < n; ++li) {
         const Layer& l = m.layers[(size_t)li];
         const Layer* nx = li + 1 < n ? &m.layers[(size_t)li + 1] : nullptr;
         const bool in_sp = sp_hc_ok && li >= sp_start;
-        auto run_sp_tail = [&]() {
+        auto run_sp_tail = [&](bool pre_gdn0_done = false) {
             if (nx && !nx->full) {
                 ArPieces nx_pc{};
                 nx_pc.rows = R; nx_pc.done = mix_ar_piece; nx_pc.cu = gcu; nx_pc.cu_ck = gcu_ck;
-                nx->hc_mix.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
-                nx->gdn.step_ab_sp(c, m.b_sp_x, m.b_sp_ab, sp0(0), sr(0));
-                wait1();
-                on1(true, [&] { issue_ag_gdn(0); });
-                nx->hc_mix.wread_sp(c, rp(1), sr(1), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(1));
-                nx->gdn.step_ab_sp(c, m.b_sp_x, m.b_sp_ab, sp0(1), sr(1));
-                wait1();
-                on1(true, [&] { issue_ag_gdn(1); });
-                nx->gdn.step_piece(c, batch, &nx_pc, 0, false, /*ab_done=*/true);
-                wait1();
-                on1(true, [&] { issue_rs(0); });
-                nx->gdn.step_piece(c, batch, &nx_pc, 1, false, /*ab_done=*/true);
-                pre_gdn_sp = true;
+                if (pre_gdn0_done) {
+                    auto gdn1_prep = [&] {
+                        wait1();
+                        nx->hc_mix.wread_sp(c, rp(1), sr(1), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(1));
+                        nx->gdn.step_ab_sp(c, m.b_sp_x, m.b_sp_ab, sp0(1), sr(1));
+                        on1(true, [&] { issue_ag_gdn(1); });
+                    };
+                    auto call_gdn1_prep = [](void* u) { (*static_cast<decltype(gdn1_prep)*>(u))(); };
+                    nx->gdn.step_piece(c, batch, &nx_pc, 0, false, /*ab_done=*/true,
+                                       call_gdn1_prep, &gdn1_prep);
+                    wait1();
+                    on1(true, [&] { issue_rs(0); });
+                    auto moe0_prep = [&] {
+                        wait1();
+                        nx->hc_ffn.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
+                        nx->mlp.route_sp(c, m.b_sp_x, sp0(0), sr(0), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
+                        on1(true, [&] { issue_ag_moe(0, !nx->mlp.prot.empty()); });
+                    };
+                    auto call_moe0_prep = [](void* u) { (*static_cast<decltype(moe0_prep)*>(u))(); };
+                    nx->gdn.step_piece(c, batch, &nx_pc, 1, false, /*ab_done=*/true,
+                                       call_moe0_prep, &moe0_prep);
+                    pre_moe_sp = true;
+                    pre_gdn_sp = false;
+                } else {
+                    nx->hc_mix.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
+                    nx->gdn.step_ab_sp(c, m.b_sp_x, m.b_sp_ab, sp0(0), sr(0));
+                    wait1();
+                    on1(true, [&] { issue_ag_gdn(0); });
+                    nx->hc_mix.wread_sp(c, rp(1), sr(1), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(1));
+                    nx->gdn.step_ab_sp(c, m.b_sp_x, m.b_sp_ab, sp0(1), sr(1));
+                    wait1();
+                    on1(true, [&] { issue_ag_gdn(1); });
+                    nx->gdn.step_piece(c, batch, &nx_pc, 0, false, /*ab_done=*/true);
+                    wait1();
+                    on1(true, [&] { issue_rs(0); });
+                    auto moe0_prep = [&] {
+                        wait1();
+                        nx->hc_ffn.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
+                        nx->mlp.route_sp(c, m.b_sp_x, sp0(0), sr(0), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
+                        on1(true, [&] { issue_ag_moe(0, !nx->mlp.prot.empty()); });
+                    };
+                    auto call_moe0_prep = [](void* u) { (*static_cast<decltype(moe0_prep)*>(u))(); };
+                    nx->gdn.step_piece(c, batch, &nx_pc, 1, false, /*ab_done=*/true,
+                                       call_moe0_prep, &moe0_prep);
+                    pre_moe_sp = true;
+                    pre_gdn_sp = false;
+                }
             } else if (nx && nx->full) {
                 int use = nx->attn.qsa_use(batch);
                 if (use == kQsaOnce) use = qsa_first ? kQsaSelect : kQsaUnread;
@@ -2870,73 +2905,104 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         };
 
         if (in_sp) {
-            if (pre_gdn_sp) {
-                pre_gdn_sp = false;
-                wait1();
-                on1(true, [&] { issue_rs(1); });
-            } else if (pre_qsa_sp) {
-                pre_qsa_sp = false;
-                const bool do_ov = pre_qsa_ov;
-                pre_qsa_ov = false;
-                if (do_ov) {
-                    /* Overlap Piece 0 Q/K/V projections with issue_ag_qsa(1) on Lane 1. */
-                    l.attn.proj_piece(c, T, r0(0), rn(0));
-                }
-                wait1();
-                if (li + 1 == n && l.full && kv_only_last_chunk(m, batch)) {
-                    l.qsa.store_keys(c, batch, 0, l.qsa.w.k_all);
-                    l.attn.store_kv(c, batch);
-                    return;
-                }
-                l.qsa.store_keys(c, batch, 0, l.qsa.w.k_all);
-                bool pending_sel1 = false;
-                if (pre_qsa_want_q && l.qsa.c.emit_sel) {
-                    l.qsa.score_sp(c, batch, rp(0), sr(0), pcu + 7);
-                    l.qsa.select_sp(c, batch, rp(0), sr(0), pcu + 7);
-                    on1(true, [&] { issue_ag_qsa_sel(0); });
-                    l.qsa.score_sp(c, batch, rp(1), sr(1), pcu + 9);
-                    wait1();
-                    l.qsa.select_sp(c, batch, rp(1), sr(1), pcu + 9);
-                    if (do_ov) {
-                        on1(true, [&] { issue_ag_qsa_sel(1, /*ov=*/true); });
-                        pending_sel1 = true;
-                    } else {
-                        on1(true, [&] { issue_ag_qsa_sel(1, /*ov=*/false); });
-                        wait1();
-                    }
-                }
-                if (l.qsa.on()) qsa_first = false;
-                if (do_ov) {
-                    /* Overlap Piece 1 Q/K/V projections + prologue + kv_store with issue_ag_qsa_sel(1). */
-                    l.attn.proj_piece(c, T, r0(1), rn(1));
-                }
-                MixRs mrs{c, &m, m.sp_cap};
-                ArPieces pc{};
-                pc.rows = R; pc.done = mix_rs_piece; pc.u = &mrs; pc.cu = gcu;
-                void (*wait_sel1_fn)(void*) = [](void* u) { rad_lane_join((RadCtx*)u, 1, 0); };
-                l.attn.step(c, batch, false, &pc, nullptr, /*qkv_done=*/do_ov,
-                            pending_sel1 ? wait_sel1_fn : nullptr, pending_sel1 ? (void*)c : nullptr);
-                if (pc.handed == 0) on1(true, [&] { issue_rs(0); });
-                wait1();
-                on1(true, [&] { issue_rs(1); });
-            }
             const bool need_x = !l.mlp.prot.empty();
-            l.hc_ffn.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
-            l.mlp.route_sp(c, m.b_sp_x, sp0(0), sr(0), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
-            wait1();
-            on1(true, [&] { issue_ag_moe(0, need_x); });
-            l.hc_ffn.wread_sp(c, rp(1), sr(1), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(1));
-            l.mlp.route_sp(c, m.b_sp_x, sp0(1), sr(1), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
-            wait1();
-            on1(true, [&] { issue_ag_moe(1, need_x); });
-            l.mlp.pass(c, T, r0(0), rn(0), false, nullptr, false, /*sp_routed=*/true);
+            if (pre_moe_sp) {
+                pre_moe_sp = false;
+                wait1();
+                on1(true, [&] { issue_rs(1); });
+                auto moe1_prep = [&] {
+                    wait1();
+                    l.hc_ffn.wread_sp(c, rp(1), sr(1), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(1));
+                    l.mlp.route_sp(c, m.b_sp_x, sp0(1), sr(1), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
+                    on1(true, [&] { issue_ag_moe(1, need_x); });
+                };
+                MoeQ::Beside moe0_beside{};
+                moe0_beside.fn = [](RadCtx*, void* u) { (*static_cast<decltype(moe1_prep)*>(u))(); };
+                moe0_beside.arg = &moe1_prep;
+                moe0_beside.any_r0 = true;
+                l.mlp.pass(c, T, r0(0), rn(0), false, &moe0_beside, false, /*sp_routed=*/true);
+            } else {
+                if (pre_gdn_sp) {
+                    pre_gdn_sp = false;
+                    wait1();
+                    on1(true, [&] { issue_rs(1); });
+                } else if (pre_qsa_sp) {
+                    pre_qsa_sp = false;
+                    const bool do_ov = pre_qsa_ov;
+                    pre_qsa_ov = false;
+                    if (do_ov) {
+                        /* Overlap Piece 0 Q/K/V projections with issue_ag_qsa(1) on Lane 1. */
+                        l.attn.proj_piece(c, T, r0(0), rn(0));
+                    }
+                    wait1();
+                    if (li + 1 == n && l.full && kv_only_last_chunk(m, batch)) {
+                        l.qsa.store_keys(c, batch, 0, l.qsa.w.k_all);
+                        l.attn.store_kv(c, batch);
+                        return;
+                    }
+                    l.qsa.store_keys(c, batch, 0, l.qsa.w.k_all);
+                    bool pending_sel1 = false;
+                    if (pre_qsa_want_q && l.qsa.c.emit_sel) {
+                        l.qsa.score_sp(c, batch, rp(0), sr(0), pcu + 7);
+                        l.qsa.select_sp(c, batch, rp(0), sr(0), pcu + 7);
+                        on1(true, [&] { issue_ag_qsa_sel(0); });
+                        l.qsa.score_sp(c, batch, rp(1), sr(1), pcu + 9);
+                        wait1();
+                        l.qsa.select_sp(c, batch, rp(1), sr(1), pcu + 9);
+                        if (do_ov) {
+                            on1(true, [&] { issue_ag_qsa_sel(1, /*ov=*/true); });
+                            pending_sel1 = true;
+                        } else {
+                            on1(true, [&] { issue_ag_qsa_sel(1, /*ov=*/false); });
+                            wait1();
+                        }
+                    }
+                    if (l.qsa.on()) qsa_first = false;
+                    if (do_ov) {
+                        /* Overlap Piece 1 Q/K/V projections + prologue + kv_store with issue_ag_qsa_sel(1). */
+                        l.attn.proj_piece(c, T, r0(1), rn(1));
+                    }
+                    MixRs mrs{c, &m, m.sp_cap};
+                    ArPieces pc{};
+                    pc.rows = R; pc.done = mix_rs_piece; pc.u = &mrs; pc.cu = gcu;
+                    void (*wait_sel1_fn)(void*) = [](void* u) { rad_lane_join((RadCtx*)u, 1, 0); };
+                    l.attn.step(c, batch, false, &pc, nullptr, /*qkv_done=*/do_ov,
+                                pending_sel1 ? wait_sel1_fn : nullptr, pending_sel1 ? (void*)c : nullptr);
+                    if (pc.handed == 0) on1(true, [&] { issue_rs(0); });
+                    wait1();
+                    on1(true, [&] { issue_rs(1); });
+                }
+                l.hc_ffn.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
+                l.mlp.route_sp(c, m.b_sp_x, sp0(0), sr(0), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
+                wait1();
+                on1(true, [&] { issue_ag_moe(0, need_x); });
+                l.hc_ffn.wread_sp(c, rp(1), sr(1), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(1));
+                l.mlp.route_sp(c, m.b_sp_x, sp0(1), sr(1), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
+                wait1();
+                on1(true, [&] { issue_ag_moe(1, need_x); });
+                l.mlp.pass(c, T, r0(0), rn(0), false, nullptr, false, /*sp_routed=*/true);
+            }
             wait1();
             on1(true, [&] { issue_rs(0); });
-            l.mlp.pass(c, T, r0(1), rn(1), false, nullptr, false, /*sp_routed=*/true);
+            const bool ov_nx_gdn = (nx && !nx->full);
+            auto gdn0_prep = [&] {
+                wait1();
+                nx->hc_mix.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
+                nx->gdn.step_ab_sp(c, m.b_sp_x, m.b_sp_ab, sp0(0), sr(0));
+                on1(true, [&] { issue_ag_gdn(0); });
+            };
+            MoeQ::Beside moe1_beside{};
+            if (ov_nx_gdn) {
+                moe1_beside.fn = [](RadCtx*, void* u) { (*static_cast<decltype(gdn0_prep)*>(u))(); };
+                moe1_beside.arg = &gdn0_prep;
+                moe1_beside.any_r0 = true;
+            }
+            l.mlp.pass(c, T, r0(1), rn(1), false, ov_nx_gdn ? &moe1_beside : nullptr,
+                       false, /*sp_routed=*/true);
             l.mlp.route_report(c);
             wait1();
             on1(true, [&] { issue_rs(1); });
-            run_sp_tail();
+            run_sp_tail(ov_nx_gdn);
             continue;
         }
 
@@ -3072,8 +3138,17 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 nx->gdn.step_piece(c, batch, &nx_pc, 0, false, /*ab_done=*/true);
                 wait1();
                 on1(true, [&] { issue_rs(0); });
-                nx->gdn.step_piece(c, batch, &nx_pc, 1, false, /*ab_done=*/true);
-                pre_gdn_sp = true;
+                auto moe0_prep = [&] {
+                    wait1();
+                    nx->hc_ffn.wread_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
+                    nx->mlp.route_sp(c, m.b_sp_x, sp0(0), sr(0), m.b_sp_eids, m.b_sp_ew, m.b_sp_sg);
+                    on1(true, [&] { issue_ag_moe(0, !nx->mlp.prot.empty()); });
+                };
+                auto call_moe0_prep = [](void* u) { (*static_cast<decltype(moe0_prep)*>(u))(); };
+                nx->gdn.step_piece(c, batch, &nx_pc, 1, false, /*ab_done=*/true,
+                                   call_moe0_prep, &moe0_prep);
+                pre_moe_sp = true;
+                pre_gdn_sp = false;
             } else {
                 for (int64_t p = 0; p < K; ++p) nx->hc_mix.read(c, T, r0(p), rn(p));
             }

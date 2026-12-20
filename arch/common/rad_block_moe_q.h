@@ -764,6 +764,7 @@ struct MoeQ {
     struct Beside {
         void (*fn)(RadCtx*, void*) = nullptr;
         void* arg = nullptr;
+        bool  any_r0 = false;
     };
     void step(RadCtx* c, const RadBatch* batch, const Beside& beside) const;
     /* The block over the first `T` rows of its buffers, for passes that need fewer rows than the
@@ -2947,7 +2948,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     if (shared && !sh_first)
         shared_up(c_, T, r0, rows,
                   sp_routed || (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
-    if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
+    if (beside && beside->fn && (r0 == 0 || beside->any_r0)) beside->fn(c_, beside->arg);
     if (!use_gu_gated) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
