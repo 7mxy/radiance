@@ -1853,10 +1853,10 @@ static const int64_t kGemmNt[]  = { 0, 1 };
 
 /* The tile (BM, BN) is one axis because each value is one compiled arm. 0 is the shape's own
  * choice; see r2d_rad_gemm_bf16_tiled. */
-static const int64_t kGemmBf16Tile[] = { 0, 1, 2 };
+static const int64_t kGemmBf16Tile[] = { 0, 1, 2, 3, 4 };
 static const RadTunable tGemmBf16Tiled[] = {
   { "tile", kGemmBf16Tile, NELEM(kGemmBf16Tile), 0,
-    "block tile: 1 = 128x128, 2 = 64x64. 0 = by the grid it gives" },
+    "block tile: 1 = 64x128, 2 = 64x64, 3 = 32x32, 4 = 16x32. 0 = by the grid it gives" },
 };
 static const RadTunable tGemmSkinny[] = {
   { "wv",  kGemmWv,  NELEM(kGemmWv),  1, "waves per block; wv*sk*32 must stay inside the block bound" },
