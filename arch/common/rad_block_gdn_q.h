@@ -69,6 +69,7 @@ struct GdnQ {
         int64_t v_dim()    const { return n_head_v * head_v; }
         int64_t conv_dim() const { return 2 * k_dim() + v_dim(); }
         int64_t ab_dim()   const { return 2 * n_head_v; }
+        int64_t ab_dim_all() const { return 2 * (n_head_v_all > 0 ? n_head_v_all : n_head_v); }
         int64_t in_dim()   const { return conv_dim() + ab_dim(); }
     };
 
@@ -116,6 +117,20 @@ struct GdnQ {
      * projection would queue behind. Its concurrent buffers cost memory (at Qwen3.8-27B TP2: +70
      * MiB arena and +33 MiB queues a card) for about +1 % at one stream. */
     bool       ab_lane = false;
+    /* Set by the architecture before declare when sequence-parallel HC is eligible: replicate
+     * w_ab (RAD_SHARD_NONE, [2*n_head_v_all, n_embd]) so step_ab_sp + all_gather produces every
+     * rank's exact a|b heads without scrambling across TP ranks. */
+    bool       ab_all = false;
+    bool    ab_replicated() const { return !bf16_pack && ab_all && g.world > 1 && cfg.n_head_v_all > cfg.n_head_v; }
+    int64_t ab_width() const { return ab_replicated() ? 2 * cfg.n_head_v_all : 2 * cfg.n_head_v; }
+    int64_t ab_a_off() const {
+        if (!ab_replicated()) return 0;
+        return cfg.uneven() ? cfg.v_first : (int64_t)g.rank * cfg.n_head_v;
+    }
+    int64_t ab_b_off() const {
+        if (!ab_replicated()) return cfg.n_head_v;
+        return cfg.n_head_v_all + ab_a_off();
+    }
     /* Set by the architecture before declare on the smallest layer index with a GDN block. Under
      * chaining that layer's step does the empty lane-1 join that keeps the next step's prefill
      * off its lane-1 stall (see step()'s else branch). */
@@ -353,9 +368,14 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     /* The decay and beta projections, bf16 as in the checkpoint. Row-sharded with their value
      * heads: the two-part split gives rank r rows [r*n_head_v, (r+1)*n_head_v) of each of a and
      * b, which a contiguous slice of the concatenation would not. */
-    w_ab       = decl_w(b, nm.f("blk.%d.ssm_ab.weight", l),     RAD_BF16, {ab_dim, g.n_embd},
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l), 0,
-                        {cfg.n_head_v, cfg.n_head_v});
+    const bool rep_ab = ab_replicated();
+    const int64_t ab_w = rep_ab ? 2 * cfg.n_head_v_all : ab_dim;
+    w_ab       = rep_ab
+                 ? decl_w(b, nm.f("blk.%d.ssm_ab.weight", l), RAD_BF16, {ab_w, g.n_embd},
+                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l))
+                 : decl_w(b, nm.f("blk.%d.ssm_ab.weight", l), RAD_BF16, {ab_dim, g.n_embd},
+                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l), 0,
+                          {cfg.n_head_v, cfg.n_head_v});
     /* The depthwise convolution shards with its channels, [q|k|v] (three parts). */
     w_conv     = decl_w(b, nm.f("blk.%d.ssm_conv1d.weight", l), RAD_BF16,
                         {conv_dim, cfg.conv_width},
@@ -395,10 +415,12 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         const int64_t clo[3] = { kl, kl, vl }, chi[3] = { kl + cfg.k_dim(), kl + cfg.k_dim(), vl + cfg.v_dim() };
         const int64_t ctot[3] = { ka, ka, va };
         RAD_ARCH_TRY(rad_weight_shard_span_parts(b, w_conv, clo, chi, ctot, 3));
-        const int64_t alo[2] = { cfg.v_first, cfg.v_first };
-        const int64_t ahi[2] = { cfg.v_first + cfg.n_head_v, cfg.v_first + cfg.n_head_v };
-        const int64_t atot[2] = { cfg.n_head_v_all, cfg.n_head_v_all };
-        RAD_ARCH_TRY(rad_weight_shard_span_parts(b, w_ab, alo, ahi, atot, 2));
+        if (!rep_ab) {
+            const int64_t alo[2] = { cfg.v_first, cfg.v_first };
+            const int64_t ahi[2] = { cfg.v_first + cfg.n_head_v, cfg.v_first + cfg.n_head_v };
+            const int64_t atot[2] = { cfg.n_head_v_all, cfg.n_head_v_all };
+            RAD_ARCH_TRY(rad_weight_shard_span_parts(b, w_ab, alo, ahi, atot, 2));
+        }
         RAD_ARCH_TRY(rad_weight_shard_span(b, w_a_log,   cfg.v_first, cfg.v_first + cfg.n_head_v));
         RAD_ARCH_TRY(rad_weight_shard_span(b, w_dt_bias, cfg.v_first, cfg.v_first + cfg.n_head_v));
     }
@@ -412,7 +434,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
      * contiguous weights (a re-convert) or a grouped gemm_nt over a weight-pointer table, as
      * moe_gemm_q does. */
     op_ab = rw(b, RAD_OP(b, "gemm_nt",
-                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", ab_dim),
+                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", ab_w),
                               RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                    RAD_WEIGHTS(w_ab)), {w.h.x}, {w.ab});
     if (ab_lane) {
@@ -555,7 +577,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
 inline void GdnQ::step_ab_sp(RadCtx* c, rad_buf x_sp, rad_buf ab_sp, int64_t sp0, int64_t sr) const {
     RAD_ISSUE_N(c, op_ab, sr, brow_slice(x_sp, sp0, sr, g.n_embd), RAD_W(w_ab),
-                brow_slice(ab_sp, sp0, sr, 2 * cfg.n_head_v));
+                brow_slice(ab_sp, sp0, sr, ab_width()));
 }
 
 inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t n,
@@ -574,7 +596,7 @@ inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64
     in.step(c, w.h, w.in.x, T, r0, n);
     if (!ab_done)
         RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
-                    brow_slice(w.ab, r0, n, 2 * H));
+                    brow_slice(w.ab, r0, n, ab_width()));
     const int64_t ck = batch->ckpt_cut;
     if (ck > r0 && ck < r0 + n && cu_ck) {
         for (int64_t s = 0; s < 2; ++s) {
@@ -583,7 +605,7 @@ inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64
             RAD_ISSUE_N(c, op_conv_prep, sn,
                         bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                         RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu_ck + s, RAD_I32, 2),
-                        bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                        bcol(w.ab, ab_a_off(), H, T), bcol(w.ab, ab_b_off(), H, T),
                         praw(cv_idx, RAD_I32, 1), praw(batch->positions + sr0, RAD_I32, 1),
                         brows(w.q, T), brows(w.k, T), brows(w.v, T),
                         brows(w.gdec, T), brows(w.beta, T));
@@ -605,7 +627,7 @@ inline void GdnQ::step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64
         RAD_ISSUE_N(c, op_conv_prep, n,
                     bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                     RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
-                    bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                    bcol(w.ab, ab_a_off(), H, T), bcol(w.ab, ab_b_off(), H, T),
                     praw(cv_idx, RAD_I32, 1), praw(batch->positions + r0, RAD_I32, 1),
                     brows(w.q, T), brows(w.k, T), brows(w.v, T),
                     brows(w.gdec, T), brows(w.beta, T));
@@ -806,7 +828,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE_N(c, op_cr_tree, qd,
                     bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                     praw(cv_idx, RAD_I32, D),
-                    bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
+                    bcol(w.ab, ab_a_off(), H, DT), bcol(w.ab, ab_b_off(), H, DT),
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
@@ -819,7 +841,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE_N(c, op_cr, qd,
                     bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                     praw(cv_idx, RAD_I32, D),
-                    bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
+                    bcol(w.ab, ab_a_off(), H, DT), bcol(w.ab, ab_b_off(), H, DT),
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
@@ -835,7 +857,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     brows(w.q, DT), brows(w.k, DT), brows(w.v, DT));
         RAD_ISSUE_N(c, op_recur, qd,
                     brows(w.q, DT), brows(w.k, DT), brows(w.v, DT),
-                    bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
+                    bcol(w.ab, ab_a_off(), H, DT), bcol(w.ab, ab_b_off(), H, DT),
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
@@ -865,7 +887,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             RAD_ISSUE_N(c, op_conv_prep, n,
                         bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                         RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
-                        bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                        bcol(w.ab, ab_a_off(), H, T), bcol(w.ab, ab_b_off(), H, T),
                         praw(cv_idx, RAD_I32, 1),
                         praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1),
                         brows(w.q, T), brows(w.k, T), brows(w.v, T),
@@ -890,7 +912,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, op_conv_prep,
                   bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
                   kv_cache(kv_conv, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
-                  bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
+                  bcol(w.ab, ab_a_off(), H, T), bcol(w.ab, ab_b_off(), H, T),
                   praw(cv_idx ? cv_idx + D : nullptr, RAD_I32, P),
                   praw(batch->ctx_lens + D, RAD_I32, P),
                   brows(w.q, T), brows(w.k, T), brows(w.v, T),

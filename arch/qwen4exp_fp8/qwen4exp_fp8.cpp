@@ -322,6 +322,7 @@ struct Model {
     bool     sp_hc_on = false;
     bool     sp_hc_noted = false;
     int64_t  sp_cap = 0;
+    int64_t  sp_ab_dim = 0;
     rad_buf  b_sp_x = 0, b_sp_q8 = 0, b_sp_s8 = 0, b_sp_sg = 0;
     rad_buf  b_sp_ab = 0, b_sp_eids = 0, b_sp_ew = 0, b_sp_k = 0;
     rad_op   op_rs_ov = 0, op_rs_fast = 0;
@@ -1290,9 +1291,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_INVAL;
     }
 
+    const bool sp_ab_rep =
+        m.pipe_on && g.world == 4 && m.trunk_rot && m.trunk_i8 && !m.moecfg.calib &&
+        !m.calib.on && m.moecfg.n_ff_shared > 0 &&
+        !m.moecfg.sigmoid_router && !m.moecfg.ext_router &&
+        !m.moecfg.shared_ungated && !m.moecfg.shared_fp32_combine &&
+        m.piece_rows >= 32 && (m.piece_rows % 32) == 0 &&
+        m.gcfg.n_head_v_all > m.gcfg.n_head_v &&
+        rad_op_declared(b, "ar_reduce_scatter") &&
+        rad_op_declared(b, "all_gather_pack");
+    m.sp_ab_dim = sp_ab_rep ? m.gcfg.ab_dim_all() : m.gcfg.ab_dim();
     m.a_in.x = decl_b(b, nm.f("gdn_in"), g.act_dtype, {T, conv_dim + v_dim});
     RAD_ARCH_TRY(m.a_in.declare_qs(b, nm, g, "gdn_in", conv_dim + v_dim));
-    m.b_ab   = decl_b(b, nm.f("gdn_ab"),   g.act_dtype, {T, m.gcfg.ab_dim()});
+    m.b_ab   = decl_b(b, nm.f("gdn_ab"),   g.act_dtype, {T, m.sp_ab_dim});
     m.b_gq   = decl_b(b, nm.f("gdn_q"),    g.act_dtype, {T, m.gcfg.n_head_k, m.gcfg.head_k});
     m.b_gk   = decl_b(b, nm.f("gdn_k"),    g.act_dtype, {T, m.gcfg.n_head_k, m.gcfg.head_k});
     m.b_gv   = decl_b(b, nm.f("gdn_v"),    g.act_dtype, {T, m.gcfg.n_head_v, m.gcfg.head_v});
@@ -1708,6 +1719,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             lay.gdn.ar_out_take = lay.hc_mix.ar_take();
+            lay.gdn.ab_all = sp_ab_rep;
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, m.gcfg, (int)l, m.kv_state, m.kv_conv, gw, gs,
                                          false, false, kArNone, lay.hc_mix.op_ar_write != 0));
         }
@@ -2145,7 +2157,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.b_sp_q8   = decl_b(b, nm.f("sp_q8"),   RAD_I8,      {sr2, g.n_embd});
         m.b_sp_s8   = decl_b(b, nm.f("sp_s8"),   RAD_F32,     {sr2, ng});
         m.b_sp_sg   = decl_b(b, nm.f("sp_sg"),   g.act_dtype, {sr2, 1});
-        m.b_sp_ab   = decl_b(b, nm.f("sp_ab"),   g.act_dtype, {sr2, m.gcfg.ab_dim()});
+        m.b_sp_ab   = decl_b(b, nm.f("sp_ab"),   g.act_dtype, {sr2, m.sp_ab_dim});
         m.b_sp_eids = decl_b(b, nm.f("sp_eids"), RAD_I32,     {sr2, m.moecfg.top_k});
         m.b_sp_ew   = decl_b(b, nm.f("sp_ew"),   g.act_dtype, {sr2, m.moecfg.top_k});
         if (m.qsaw.qk)
@@ -2237,7 +2249,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                   RAD_INT("overlap", 1),
                                                   RAD_INT("n0", g.n_embd), RAD_STR("d0", "i8"),
                                                   RAD_INT("n1", ng), RAD_STR("d1", "f32"),
-                                                  RAD_INT("n2", m.gcfg.ab_dim()), RAD_STR("d2", "bf16")),
+                                                  RAD_INT("n2", m.sp_ab_dim), RAD_STR("d2", "bf16")),
                                        nullptr, 0),
                          {m.b_sp_q8, m.b_sp_s8, m.b_sp_ab},
                          {m.a_x.q8, m.a_x.s8, m.b_ab});
@@ -2669,7 +2681,6 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     !batch->control_vector && !rope_mixed(batch) &&
                     rn(0) >= 32 && (rn(0) % 32) == 0 &&
                     rn(1) >= 96 && (r0(1) + rn_pad(1)) <= g.max_tok &&
-                    (rn(1) % 32) == 0 &&
                     (rn_pad(0) / 4) <= m.sp_cap && (rn_pad(1) / 4) <= m.sp_cap;
     if (sp_hc_ok) {
         ArPieces chk_pc{};
@@ -2692,7 +2703,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     !l.qsa.op_pack_k || !l.qsa.op_select_part)
                     sp_hc_ok = false;
             } else {
-                if (!l.gdn.in.i8 || l.gdn.in.op_q || !l.gdn.takes_pieces(batch, &chk_pc))
+                if (!l.gdn.in.i8 || l.gdn.in.op_q || !l.gdn.takes_pieces(batch, &chk_pc) ||
+                    (g.world > 1 && !l.gdn.ab_replicated()))
                     sp_hc_ok = false;
             }
             if (!l.mlp.sh_gate_up.i8 || l.mlp.sh_gate_up.op_q || l.mlp.w_router_bias ||
@@ -2722,7 +2734,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     };
     auto issue_ag_gdn = [&](int64_t p) {
         const int64_t s = sr(p), q = sp0(p), r = r0(p), nn = rn_pad(p);
-        const int64_t ne = g.n_embd, ng = ne / RAD_SCALE_GROUP, abd = m.gcfg.ab_dim();
+        const int64_t ne = g.n_embd, ng = ne / RAD_SCALE_GROUP, abd = m.sp_ab_dim;
         const int64_t tot_bf16 = (s * (ne * 1 + ng * 4 + abd * 2) + 1) / 2;
         RAD_ISSUE_N(c, m.op_ag_gdn, tot_bf16,
                     brow_slice(m.b_sp_q8, q, s, ne),  brow_slice(m.a_x.q8, r, nn, ne),
