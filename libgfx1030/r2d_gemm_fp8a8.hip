@@ -1931,38 +1931,75 @@ void r2d_gemm_i8a8_pf_dot4_64_kernel(
 
     for (int kt = 0; kt < nk; ++kt) {
         const int buf = kt & 1, nxt = buf ^ 1, sbuf = (kt / TPG) & 1;
+        const bool is_first = ((kt % TPG) == 0);
+        const bool is_last = ((kt % TPG) == TPG - 1);
+        i8pf_v2u rws0{}, rws1{};
+        if (is_last) {
+            const int g = kt / TPG;
+            rws0 = *(i8pf_g2u)(wsp0 + (size_t)g * 16);
+            rws1 = *(i8pf_g2u)(wsp1 + (size_t)g * 16);
+        }
 
+        auto dot_4x4_init = [&](const r2d_u32x4& a4, const r2d_u32x4& w, int coff) {
+#pragma unroll
+            for (int im = 0; im < 4; ++im)
+#pragma unroll
+                for (int in = 0; in < 4; ++in)
+                    tmp[im][coff + in] = r2d_sdot4_3op_zero((int)a4[im], (int)w[in]);
+        };
+        auto dot_4x4 = [&](const r2d_u32x4& a4, const r2d_u32x4& w, int coff) {
+#pragma unroll
+            for (int im = 0; im < 4; ++im)
+#pragma unroll
+                for (int in = 0; in < 4; ++in)
+                    tmp[im][coff + in] = r2d_sdot4((int)a4[im], (int)w[in], tmp[im][coff + in]);
+        };
+
+        if (is_first) {
+            const uint32_t* pa  = &sA[buf][0][a_col0];
+            const uint32_t* pw0 = &sW[buf][0][w_col0];
+            const uint32_t* pw1 = &sW[buf][0][w_col1];
+            const r2d_u32x4 w0_0 = *(const r2d_u32x4*)(pw0);
+            const r2d_u32x4 w1_0 = *(const r2d_u32x4*)(pw1);
+            const r2d_u32x4 w0_1 = *(const r2d_u32x4*)(pw0 + 64);
+            const r2d_u32x4 w1_1 = *(const r2d_u32x4*)(pw1 + 64);
+            {
+                const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa);
+                dot_4x4_init(a4, w0_0, 0);
+                dot_4x4_init(a4, w1_0, 4);
+            }
+            {
+                const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa + 64);
+                dot_4x4(a4, w0_1, 0);
+                dot_4x4(a4, w1_1, 4);
+            }
+        }
 #pragma unroll 1
         for (int kg = 0; kg < 4; ++kg) {
             const uint32_t* pa  = &sA[buf][kg * 4][a_col0 ^ (kg << 3)];
             const uint32_t* pw0 = &sW[buf][kg * 4][w_col0 ^ ((kg >> 1) << 4)];
             const uint32_t* pw1 = &sW[buf][kg * 4][w_col1 ^ ((kg >> 1) << 4)];
+            const int t0 = (kg == 0 && is_first) ? 2 : 0;
 #pragma unroll 1
-            for (int t = 0; t < 4; ++t) {
-                const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa + t * 64);
+            for (int t = t0; t < 4; t += 2) {
+                const r2d_u32x4 w0_0 = *(const r2d_u32x4*)(pw0 + t * 64);
+                const r2d_u32x4 w1_0 = *(const r2d_u32x4*)(pw1 + t * 64);
+                const r2d_u32x4 w0_1 = *(const r2d_u32x4*)(pw0 + (t + 1) * 64);
+                const r2d_u32x4 w1_1 = *(const r2d_u32x4*)(pw1 + (t + 1) * 64);
                 {
-                    const r2d_u32x4 w0 = *(const r2d_u32x4*)(pw0 + t * 64);
-#pragma unroll
-                    for (int im = 0; im < 4; ++im)
-#pragma unroll
-                        for (int in = 0; in < 4; ++in)
-                            tmp[im][in] = r2d_sdot4((int)a4[im], (int)w0[in], tmp[im][in]);
+                    const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa + t * 64);
+                    dot_4x4(a4, w0_0, 0);
+                    dot_4x4(a4, w1_0, 4);
                 }
                 {
-                    const r2d_u32x4 w1 = *(const r2d_u32x4*)(pw1 + t * 64);
-#pragma unroll
-                    for (int im = 0; im < 4; ++im)
-#pragma unroll
-                        for (int in = 0; in < 4; ++in)
-                            tmp[im][in + 4] = r2d_sdot4((int)a4[im], (int)w1[in], tmp[im][in + 4]);
+                    const r2d_u32x4 a4 = *(const r2d_u32x4*)(pa + (t + 1) * 64);
+                    dot_4x4(a4, w0_1, 0);
+                    dot_4x4(a4, w1_1, 4);
                 }
             }
         }
 
-        if ((kt % TPG) == TPG - 1) {
-            const int g = kt / TPG;
-            const i8pf_v2u rws0 = *(i8pf_g2u)(wsp0 + (size_t)g * 16);
-            const i8pf_v2u rws1 = *(i8pf_g2u)(wsp1 + (size_t)g * 16);
+        if (is_last) {
             float ws[8];
             ws[0] = __uint_as_float(rws0[0] << 16);
             ws[1] = __uint_as_float(rws0[0] & 0xFFFF0000u);
@@ -1978,7 +2015,6 @@ void r2d_gemm_i8a8_pf_dot4_64_kernel(
 #pragma unroll
                 for (int in = 0; in < 8; ++in) {
                     acc[im][in] = fmaf((float)tmp[im][in], as * ws[in], acc[im][in]);
-                    tmp[im][in] = 0;
                 }
             }
         }
@@ -2216,7 +2252,7 @@ static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K,
     auto C = (__hip_bfloat16*)c;
     hipStream_t st = (hipStream_t)stream;
     const int g128 = (N / 128) * ((M + 127) / 128);
-    if (M >= 128 && g128 >= 32) {
+    if (M >= 128 && g128 >= 32 && !(g128 > 72 && g128 <= 80 && K <= 1536)) {
         const dim3 grid128((unsigned)(N / 128), (unsigned)((M + 127) / 128));
         if (sb == 256) {
             hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_128_kernel<256>), grid128, dim3(256), 0, st,
@@ -2225,7 +2261,7 @@ static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K,
             hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_128_kernel<128>), grid128, dim3(256), 0, st,
                                A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
         }
-    } else if (N <= 512 && ((N / 128) * ((M + 63) / 64)) < 128) {
+    } else if ((N <= 512 && ((N / 128) * ((M + 63) / 64)) < 128) || (g128 > 72 && g128 <= 80 && K <= 1536)) {
         const dim3 grid64((unsigned)(N / 64), (unsigned)((M + 63) / 64));
         if (sb == 256) {
             hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_64_kernel<256>), grid64, dim3(128), 0, st,
