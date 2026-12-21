@@ -901,13 +901,13 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
         for (int m0 = 0; m0 < MR; m0 += MB) {
             uint2 av[MB];
 #pragma unroll
-            for (int dm = 0; dm < MB; ++dm) {
+            for (int dm = 0; dm < MB && m0 + dm < MR; ++dm) {
                 const int m = m0 + dm;
                 const int rm = (MR == 1 || m < rows) ? m : 0;
                 av[dm] = *(const uint2*)(Nf + (long)rm * HN + k);
             }
 #pragma unroll
-            for (int dm = 0; dm < MB; ++dm) {
+            for (int dm = 0; dm < MB && m0 + dm < MR; ++dm) {
                 const int m = m0 + dm;
                 if (MR == 1 || m < rows) {
                     const uint2 a = av[dm];
@@ -3934,6 +3934,8 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             else if (rows == 6)  HCF_DN1_MR(6);
             else if (rows == 7)  HCF_DN1_MR(7);
             else if (rows == 8)  HCF_DN1_MR(8);
+            else if (rows <= 10) HCF_DN1_MR(10);
+            else if (rows <= 12) HCF_DN1_MR(12);
             else                 HCF_DN1_MR(16);
 #undef HCF_DN1_MR
 #undef HCF_DN1

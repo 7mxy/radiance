@@ -330,7 +330,7 @@ __device__ __forceinline__ void rg_m16_phase(const uint16_t* __restrict__ A,
                                             int c0, int ncol, int SK, float* red, uint16_t* dst,
                                             int ld, int m0, bool gate, uint32_t tid,
                                             uint32_t wave, uint32_t lane, uint32_t NW) {
-    if ((NW % (uint32_t)SK) == 0u && MT != 8 && MT != 16) {
+    if ((NW % (uint32_t)SK) == 0u && (MT == 1 || MT == 2 || MT == 4)) {
         if constexpr (MT == 1)
             rg_m16_group<1, 2, false, 1>(A, W, M, K, N, c0, ncol, SK, red, wave, lane, NW);
         else if constexpr (MT == 2)
@@ -739,7 +739,7 @@ extern "C" int r2d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
             if (rc != RAD_OK) return rc;
         }
     }
-    const uint32_t mt = M <= 1 ? 1u : M <= 2 ? 2u : M <= 4 ? 4u : M <= 8 ? 8u : 16u;
+    const uint32_t mt = M <= 12 ? (uint32_t)M : 16u;
     /* The instance's counter (see the arrival-counter note). Without init there is none and the
      * op is refused. */
     const RgInst* const inst = (const RgInst*)a->instance;
@@ -810,11 +810,21 @@ extern "C" int r2d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
         switch (mt) {                                                                              \
           case 1: rc = R2D_RG_L(OWN, 8, true, 1); break;                                           \
           case 2: rc = R2D_RG_L(OWN, 8, true, 2); break;                                           \
+          case 3: rc = R2D_RG_L(OWN, 8, true, 3); break;                                           \
           case 4: rc = R2D_RG_L(OWN, 8, true, 4); break;                                           \
+          case 5: rc = R2D_RG_L(OWN, 8, true, 5); break;                                           \
+          case 6: rc = R2D_RG_L(OWN, 8, true, 6); break;                                           \
+          case 7: rc = R2D_RG_L(OWN, 8, true, 7); break;                                           \
           default: rc = R2D_RG_L(OWN, 8, true, 8); break;                                          \
         }                                                                                          \
     } else {                                                                                       \
-        rc = R2D_RG_L(OWN, 16, true, 16);                                                          \
+        switch (mt) {                                                                              \
+          case 9: rc = R2D_RG_L(OWN, 16, true, 9); break;                                          \
+          case 10: rc = R2D_RG_L(OWN, 16, true, 10); break;                                        \
+          case 11: rc = R2D_RG_L(OWN, 16, true, 11); break;                                        \
+          case 12: rc = R2D_RG_L(OWN, 16, true, 12); break;                                        \
+          default: rc = R2D_RG_L(OWN, 16, true, 16); break;                                        \
+        }                                                                                          \
     } } while (0)
     if (n_expert <= (long long)(8 * kWave)) {
         if (m16) {
