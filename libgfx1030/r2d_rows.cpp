@@ -989,12 +989,12 @@ static const RadConstraint cGdnKktSolve[] = {
 static const RadConstraint cGdnRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128),
 };
-/* q_len <= 8 is the register window: the fold preloads a sequence's tokens into registers and
- * indexes them at compile time, as the standalone update does. The entry point checks the conv
- * cache's depth against the same bound. */
+/* q_len <= 16: the fold preloads a sequence's tokens into registers (CV=1 at T<=8, CV=2 at
+ * T=9..16; selected dynamically in r2d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip). The
+ * entry point checks the conv cache's depth against the same bound. */
 static const RadConstraint cGdnConvRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4), C_GE("q_len", 1),
-    C_LE("q_len", 8),
+    C_LE("q_len", 16),
 };
 static const RadConstraint cGdnGatedRmsNorm[] = {
     C_EQ("channels", 128),
