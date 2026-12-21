@@ -1208,7 +1208,7 @@ static int i8_nt_m16(long a, long ascale, long wq, long ws, long c,
     if (M > R2D_GEMM_FP8_MAX_M) return -2;
     const int use_a_ld = a_ld > 0 ? a_ld : K;
     const int use_sa_ld = sa_ld > 0 ? sa_ld : K / sb;
-    if (((M > 16) || (M > 8 && (K <= 1024 || N >= 8192))) &&
+    if (((M > 16) || (M > 8 && N >= 8192)) &&
         sk_want == 0 && (sb == 128 || sb == 256) && K >= sb && (K % sb) == 0 &&
         (N % 16) == 0 && (use_a_ld % 16) == 0 && ((uintptr_t)a % 16) == 0) {
         auto A = (const uint8_t*)a; auto As = (const float*)ascale;
