@@ -382,12 +382,13 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
   hipStream_t st = (hipStream_t)stream_i;
 #define R2D_AR_WIDE_LAUNCH(T, LN)                                                     \
   do {                                                                                 \
-    if (chain)                                                                         \
+    if (chain) {                                                                       \
+      r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);                                    \
       r2d_ar_oneshot_wide_exact_kernel<T, LN, WS, r4dchain><<<nb, nt, 0, st>>>(        \
           (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,   \
           (int4*)out, (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank,     \
           (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr);  \
-    else                                                                               \
+    } else                                                                             \
       r2d_ar_oneshot_wide_exact_kernel<T, LN, WS, R2dUnchained><<<nb, nt, 0, st>>>(    \
           (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,   \
           (int4*)out, (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank,     \

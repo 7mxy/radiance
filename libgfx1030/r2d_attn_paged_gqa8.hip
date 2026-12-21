@@ -1837,7 +1837,7 @@ static int g8_decode_i8_fdot2_launch(const R2dArgs* a, RadStream stream,
         CHK8();
         return 0;
     }
-    if (!gq && a->chain)
+    if (a->chain)
         hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, true, r4dchain, G8_GQA, KVB>),
                            grid, blk, 0, s, *a, splits, gq0);
     else

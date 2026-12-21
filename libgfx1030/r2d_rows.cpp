@@ -7368,6 +7368,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa12_bf16kv", "attn_decode_h256_gqa12_i8",
         "attn_decode_h256_gqa6_bs4_bf16kv", "attn_decode_h256_gqa6_bs4_i8",
         "attn_decode_ghq_h256_gqa6_bs4_i8",
+        "moe_gemm_bf16", "silu_mul_bf16",
         "attn_decode_h256_gqa12_i4r", "attn_decode_h256_gqa6_bs4_i4r",
         "attn_decode_h256_gqa12_i6r", "attn_decode_h256_gqa6_bs4_i6r",
         /* Qwen4-35B-A3B's rotated 4-token-page decode rows (gqa4_bs4 / gqa8_bs4); existing

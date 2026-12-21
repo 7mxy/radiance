@@ -1080,12 +1080,15 @@ void r2d_r4dchain_attn_splitkv_combine_vec(const R2dArgs a, int splits, int tile
                                                                        R2dGateQuant{});
     r2d_chain_done();
 }
-template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int GQ = 1, int ROT = 0>
+template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int GQ = 1, int ROT = 0,
+         class CH = R2dUnchained>
 __global__ __launch_bounds__(32 * JPB)
 void r2d_attn_splitkv_combine_vec_gq_kernel(const R2dArgs a, int splits, int tile,
                                              const R2dGateQuant gq)
 {
+    if (CH::on) r2d_chain_wait();
     splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, GQ, ROT>(a, splits, tile, gq);
+    if (CH::on) r2d_chain_done();
 }
 
 // Merge. PF16=1 reads normalised f16 partials and folds l into the weight; PF16=0 reads
@@ -1256,12 +1259,15 @@ void r2d_r4dchain_attn_splitkv_combine(const R2dArgs a, int splits, int tile)
     splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, 0, ROT>(a, splits, tile, R2dGateQuant{});
     r2d_chain_done();
 }
-template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int GQ = 1, int ROT = 0>
+template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int GQ = 1, int ROT = 0,
+         class CH = R2dUnchained>
 __global__ __launch_bounds__(HEAD_DIM)
 void r2d_attn_splitkv_combine_gq_kernel(const R2dArgs a, int splits, int tile,
                                          const R2dGateQuant gq)
 {
+    if (CH::on) r2d_chain_wait();
     splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, GQ, ROT>(a, splits, tile, gq);
+    if (CH::on) r2d_chain_done();
 }
 
 // The gated merges are instantiated by the bs4 and gqa12 units that include this body rather than by
@@ -1478,22 +1484,43 @@ static int decode_merge_launch(const R2dArgs* a, int splits, hipStream_t s,
     const int blocks = (jobs3 + JPB - 1) / JPB;
     if (gq && gq->rot) {
         /* GQ 3: the rotated int8 quantiser (attn_paged_gate_had_quant) */
-        if (vec)
+        if (vec && a->chain)
+            hipLaunchKernelGGL((r2d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 3, ROT, r4dchain>),
+                               dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, R2D_D_TILE, *gq);
+        else if (vec)
             hipLaunchKernelGGL((r2d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 3, ROT>),
                                dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, R2D_D_TILE, *gq);
+        else if (a->chain)
+            hipLaunchKernelGGL((r2d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 3, ROT, r4dchain>),
+                               dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
+                               splits, R2D_D_TILE, *gq);
         else
             hipLaunchKernelGGL((r2d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 3, ROT>),
                                dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
                                splits, R2D_D_TILE, *gq);
     } else if (gq) {
-        if (vec && gq->i8)
+        if (vec && gq->i8 && a->chain)
+            hipLaunchKernelGGL((r2d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 2, ROT, r4dchain>),
+                               dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, R2D_D_TILE, *gq);
+        else if (vec && gq->i8)
             hipLaunchKernelGGL((r2d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 2, ROT>),
+                               dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, R2D_D_TILE, *gq);
+        else if (vec && a->chain)
+            hipLaunchKernelGGL((r2d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 1, ROT, r4dchain>),
                                dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, R2D_D_TILE, *gq);
         else if (vec)
             hipLaunchKernelGGL((r2d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 1, ROT>),
                                dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, R2D_D_TILE, *gq);
+        else if (gq->i8 && a->chain)
+            hipLaunchKernelGGL((r2d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 2, ROT, r4dchain>),
+                               dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
+                               splits, R2D_D_TILE, *gq);
         else if (gq->i8)
             hipLaunchKernelGGL((r2d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 2, ROT>),
+                               dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
+                               splits, R2D_D_TILE, *gq);
+        else if (a->chain)
+            hipLaunchKernelGGL((r2d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 1, ROT, r4dchain>),
                                dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
                                splits, R2D_D_TILE, *gq);
         else
