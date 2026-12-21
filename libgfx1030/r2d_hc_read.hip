@@ -3306,6 +3306,12 @@ void hcf_dsum_dec1_kernel(
     if constexpr (CH::on) r2d_chain_done();
 }
 
+template <int CTRL>
+__device__ __forceinline__ float hcf_qperm(float v) {
+    return __builtin_bit_cast(float,
+        __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), CTRL, 0xF, 0xF, true));
+}
+
 template <int MR, class CH = R2dUnchained>
 __global__ __launch_bounds__(256)
 void hcf_up_dec1_kernel(
@@ -3317,11 +3323,10 @@ void hcf_up_dec1_kernel(
     const int R = blockIdx.x * 64 + wave * 8 + row_in_wave;
     const uint8_t* wrow = up + (long)R * uld;
     const float my_sc = __builtin_nontemporal_load((const float*)(wrow + 320) + sublane) * 256.0f;
-    const int rbase = row_in_wave << 2;
-    const float ws0 = __shfl(my_sc, rbase + 0, 32);
-    const float ws1 = __shfl(my_sc, rbase + 1, 32);
-    const float ws2 = __shfl(my_sc, rbase + 2, 32);
-    const float ws3 = __shfl(my_sc, rbase + 3, 32);
+    const float ws0 = hcf_qperm<0x00>(my_sc);
+    const float ws1 = hcf_qperm<0x55>(my_sc);
+    const float ws2 = hcf_qperm<0xAA>(my_sc);
+    const float ws3 = hcf_qperm<0xFF>(my_sc);
 
     float acc[MR];
 #pragma unroll
@@ -3357,10 +3362,10 @@ void hcf_up_dec1_kernel(
                                     d1.y, bd[5],
                                     r2d_hcf::fdot2(d1.z, bd[6],
                                                    r2d_hcf::fdot2_zero(d1.w, bd[7]))))))));
-            const float p0 = __shfl(dt, rbase + 0, 32);
-            const float p1 = __shfl(dt, rbase + 1, 32);
-            const float p2 = __shfl(dt, rbase + 2, 32);
-            const float p3 = __shfl(dt, rbase + 3, 32);
+            const float p0 = dt;
+            const float p1 = hcf_qperm<0x55>(dt);
+            const float p2 = hcf_qperm<0xAA>(dt);
+            const float p3 = hcf_qperm<0xFF>(dt);
             if (sublane == 0) {
                 acc[m] = fmaf(w0, p0, acc[m]);
                 acc[m] = fmaf(w1, p1, acc[m]);
