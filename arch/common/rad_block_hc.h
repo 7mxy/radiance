@@ -195,15 +195,15 @@ struct HyperConn {
                && (c.read_rows <= 0 || rows <= c.read_rows);
     }
     /* The four-rank exact decode step's write (the previous connection's plain write, whose
-     * all-reduce was folded into this read): T = 1..8 rows, one piece, no checkpoint cut. */
+     * all-reduce was folded into this read): T = 1..16 rows, one piece, no checkpoint cut. */
     bool wread_ar_takes(const HyperConn& prev, int64_t T, int64_t cut) const {
-        return op_wread_ar && T >= 1 && T <= 8 && T <= wread_rows && prev.op_write && prev.takes_ar(T)
+        return op_wread_ar && T >= 1 && T <= 16 && T <= wread_rows && prev.op_write && prev.takes_ar(T)
                && !prev.takes_gather(T) && prev.w.inj == inj_prev && prev.w.x.x == w.x.x
                && prev.w.h == w.h && (c.read_rows <= 0 || T <= c.read_rows)
                && (cut <= 0 || cut >= T);
     }
     bool gwread_ar_takes(const HyperConn& prev, int64_t T, int64_t cut) const {
-        return op_gwread_ar && T >= 1 && T <= 8 && T <= wread_rows && prev.op_write
+        return op_gwread_ar && T >= 1 && T <= 16 && T <= wread_rows && prev.op_write
                && prev.takes_gather(T) && prev.w.inj == inj_prev && prev.w.x.x == w.x.x
                && prev.w.h == w.h && (c.read_rows <= 0 || T <= c.read_rows)
                && (cut <= 0 || cut >= T);

@@ -3663,7 +3663,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
         long my_sc = 0, my_fl = 0, my_sq = 0, gctr = 0;
         if (ar_inst) {
             if (r2d_ar_hc_wide_info(ar_inst, &ari) != RAD_OK) return R2D_NO(RAD_E_INVAL);
-            if (!al(x->data, 16) || xrow != n || rows < 1 || rows > 8 || !injpp || !ip || !injp)
+            if (!al(x->data, 16) || xrow != n || rows < 1 || rows > 16 || !injpp || !ip || !injp)
                 return R2D_NO(RAD_E_SHAPE);
             use_host = !ari.host && ari.my_scratch_host != 0 &&
                        (long long)(rows * n * 2) <= ari.host_slot_bytes;
@@ -4414,7 +4414,7 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t,
     }
 
     if (ar_inst) {
-        if (!f8 || rows < 1 || rows > 8 || hc != 4 || !injp_t || !inj || !injw)
+        if (!f8 || rows < 1 || rows > 16 || hc != 4 || !injp_t || !inj || !injw)
             return R2D_NO(RAD_E_SHAPE);
         long long xr = 0;
         const long long xrow = r2d_rows_pitch(x, n, &xr);
@@ -4582,7 +4582,7 @@ extern "C" int r2d_rad_hc_gwread_ar(const RadArgs* a, RadStream s) {
     const long long rows = a->t[0].shape[0];
     const long long n = r2d_geti_or(a, "n", 0);
     const long long top_k = r2d_geti_or(a, "top_k", 0);
-    if (top_k < 1 || top_k > R2D_ARG_SLOTS || rows < 1 || rows > 8) return R2D_NO(RAD_E_SHAPE);
+    if (top_k < 1 || top_k > R2D_ARG_SLOTS || rows < 1 || rows > 16) return R2D_NO(RAD_E_SHAPE);
     const long long ye_ld = r2d_row_pitch(ye);
     const long long ew_ld = r2d_row_pitch(ew);
     const long long sh_ld = sh ? r2d_row_pitch(sh) : 0;

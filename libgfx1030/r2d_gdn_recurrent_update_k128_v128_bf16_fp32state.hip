@@ -228,13 +228,14 @@ struct RuConv {
 // A channel's conv state rewritten as gdn_conv_update does: shifted by one, the old history's
 // tail then this step's tokens. The launcher requires the window split to be R2D_GDN_CONV_W - 2,
 // so these are the same stores.
+template <int CVT>
 __device__ __forceinline__ void ru_conv_rewrite(unsigned short* sp, const unsigned short* hist,
                                                 const unsigned short* xs, int T, long cs_tok) {
   constexpr int NH = R2D_GDN_CONV_W - 2;
 #pragma unroll
   for (int i = 0; i < NH; ++i) sp[(size_t)i * cs_tok] = hist[i + 1];
 #pragma unroll
-  for (int t = 0; t < RU_CVT; ++t)
+  for (int t = 0; t < CVT; ++t)
     if (t < T) sp[(size_t)(t + NH) * cs_tok] = xs[t];
 }
 
@@ -288,8 +289,9 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
   const bool empty = (T <= 0);
   if (empty && !ANC) return;
   const int nacc = naccept ? naccept[n] : 1;
+  constexpr int CVT = (CV >= 2) ? 16 : RU_CVT;
   // Bound T and nacc before touching conv LDS (CVT) or anchor factor slots (RU_TMAX = 16).
-  if (CV && !empty && T > RU_CVT) return;
+  if (CV && !empty && T > CVT) return;
   if (ANC && ((!empty && T > RU_TMAX) || nacc < 0 || nacc > RU_TMAX)) return;
   // Staged L2-norm LDS (spart[64], sscl[32]) holds at most RU_TMAX tokens; fall back inline above.
   const bool use_stg = STG && T <= RU_TMAX;
@@ -305,15 +307,15 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
   static_assert(!CV || (NORM && VS == 1 && STG == 0), "the folded convolution is the decode shape");
   static_assert(RU_K == RU_V, "one LDS row pitch serves the q, k and v taps");
   constexpr int CW = R2D_GDN_CONV_W, CS = R2D_GDN_CONV_W - 1;
-  __shared__ unsigned short cvq[CV ? RU_CVT * RU_K : 1], cvk[CV ? RU_CVT * RU_K : 1];
-  __shared__ unsigned short cvv[CV ? RU_CVT * RU_V : 1];
+  __shared__ unsigned short cvq[CV ? CVT * RU_K : 1], cvk[CV ? CVT * RU_K : 1];
+  __shared__ unsigned short cvv[CV ? CVT * RU_V : 1];
   __shared__ int cvlast;
-  __shared__ unsigned short cvh[CV ? (CS - 1 + RU_CVT) * THR : 1];
-  constexpr int ZPT = (RU_CVT * RU_V + THR - 1) / THR;  // gate values a thread stages
-  __shared__ float sab[CV ? 2 * RU_CVT : 1];
-  __shared__ unsigned short szg[CV ? RU_CVT * RU_V : 1];
-  __shared__ float cvss[CV ? RU_CVT * 4 : 1];   // per (token, q|k, half): the half's sum of squares
-  __shared__ float cvsc[CV ? RU_CVT * 2 : 1];   // per token: q's scale, k's scale
+  __shared__ unsigned short cvh[CV ? (CS - 1 + CVT) * THR : 1];
+  constexpr int ZPT = (CVT * RU_V + THR - 1) / THR;  // gate values a thread stages
+  __shared__ float sab[CV ? 2 * CVT : 1];
+  __shared__ unsigned short szg[CV ? CVT * RU_V : 1];
+  __shared__ float cvss[CV ? CVT * 4 : 1];   // per (token, q|k, half): the half's sum of squares
+  __shared__ float cvsc[CV ? CVT * 2 : 1];   // per token: q's scale, k's scale
   const int G = H / Hg;                                 // workgroups that read one key head
   unsigned short* spa = nullptr;
   unsigned int arrived = 0;
@@ -328,12 +330,12 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
       const int cb = (2 * Hg + hv) * RU_V + tid;
       const unsigned short* xr = cv.x + (size_t)bos * cv.xpitch;
       float cwa[CW], cwb[CW], cba = 0.0f, cbb = 0.0f;
-      unsigned short cha[CS], chb[CS], cxa[RU_CVT], cxb[RU_CVT];
+      unsigned short cha[CS], chb[CS], cxa[CVT], cxb[CVT];
       unsigned short* spb = nullptr;
       float ca_b = 0.0f;
       unsigned short czg[ZPT];
 #pragma unroll
-      for (int t = 0; t < RU_CVT; ++t)
+      for (int t = 0; t < CVT; ++t)
         if (t < T) cxa[t] = xr[(size_t)t * cv.xpitch + ca];
       {
         const ushort4 w4 = *(const ushort4*)(cv.w + (size_t)ca * CW);
@@ -345,7 +347,7 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
       for (int i = 0; i < CS; ++i) cha[i] = spa[(size_t)(off + i) * cv.cs_tok];
       if (tid < RU_V) {
 #pragma unroll
-        for (int t = 0; t < RU_CVT; ++t)
+        for (int t = 0; t < CVT; ++t)
           if (t < T) cxb[t] = xr[(size_t)t * cv.xpitch + cb];
         const ushort4 w4 = *(const ushort4*)(cv.w + (size_t)cb * CW);
         cwb[0] = bf16_to_f32(w4.x); cwb[1] = bf16_to_f32(w4.y); cwb[2] = bf16_to_f32(w4.z); cwb[3] = bf16_to_f32(w4.w);
@@ -369,7 +371,7 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
 #pragma unroll
         for (int i = 0; i < CS; ++i) win[i] = bf16_to_f32(hist[i]);
 #pragma unroll
-        for (int t = 0; t < RU_CVT; ++t) {
+        for (int t = 0; t < CVT; ++t) {
           if (t < T) {
             win[CW - 1] = bf16_to_f32(xs[t]);
             float acc = bs;
@@ -385,11 +387,11 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
 #pragma unroll
       for (int i = 1; i < CS; ++i) cvh[(i - 1) * THR + tid] = cha[i];
 #pragma unroll
-      for (int t = 0; t < RU_CVT; ++t)
+      for (int t = 0; t < CVT; ++t)
         if (t < T) cvh[(CS - 1 + t) * THR + tid] = cxa[t];
       if (tid < RU_V) {
         conv(cwb, cbb, chb, cxb, cvv + tid);
-        ru_conv_rewrite(spb, chb, cxb, T, cv.cs_tok);
+        ru_conv_rewrite<CVT>(spb, chb, cxb, T, cv.cs_tok);
       }
       if (tid < 2 * T) sab[tid] = ca_b;
 #pragma unroll
@@ -789,14 +791,14 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
       ru_sync();
       if (!cvlast) return;
     }
-    unsigned short rh[CS], rx[RU_CVT];
+    unsigned short rh[CS], rx[CVT];
     rh[0] = 0;                                  /* never read: the oldest entry is shifted out */
 #pragma unroll
     for (int i = 1; i < CS; ++i) rh[i] = cvh[(i - 1) * THR + tid];
 #pragma unroll
-    for (int t = 0; t < RU_CVT; ++t)
+    for (int t = 0; t < CVT; ++t)
       rx[t] = t < T ? cvh[(CS - 1 + t) * THR + tid] : (unsigned short)0;
-    ru_conv_rewrite(spa, rh, rx, T, cv.cs_tok);
+    ru_conv_rewrite<CVT>(spa, rh, rx, T, cv.cs_tok);
   }
 }
 
@@ -1009,7 +1011,8 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                                     long sidx_stride, const void* nacc, const void* z,
                                     long z_pitch, const void* nw, float neps, int nact, int N,
                                     int H, int Hg, float scale, float thr, int state_fp16,
-                                    RadStream stream, int oq_mode, bool anc, bool chain = false) {
+                                    RadStream stream, int oq_mode, bool anc, bool chain = false,
+                                    int cv_mode = 1) {
   if (anc && sidx_stride < 6) return RAD_E_SHAPE;
   if (anc && sidx_stride * RU_FSTR > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
@@ -1026,14 +1029,24 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
   do { if (chain) RC_LAUNCH_CH(NM, NTC, ANCC, SDTC, r4dchain);                                 \
        else       RC_LAUNCH_CH(NM, NTC, ANCC, SDTC, R2dUnchained); } while (0)
 #define RC_LAUNCH_CH(NM, NTC, ANCC, SDTC, CH)                                                 \
-  hipLaunchKernelGGL((r2d_gdn_recurrent_update_kernel<1, NM, 1, NTC, ANCC, 0, SDTC, 1, CH>),   \
-                     grid, blk, 0, (hipStream_t)stream, nullptr, nullptr, nullptr, a, b,       \
-                     ab_stride, (const float*)A_log, (const float*)dt_bias,                    \
-                     (ru_state<SDTC>::T*)state, st_slot, st_head, (unsigned short*)o,          \
-                     (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,          \
-                     (const int*)sidx, sidx_stride, (const int*)nacc,                          \
-                     (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg,   \
-                     scale, thr, cv)
+  do { if (cv_mode == 2)                                                                      \
+         hipLaunchKernelGGL((r2d_gdn_recurrent_update_kernel<1, NM, 1, NTC, ANCC, 0, SDTC, 2, CH>), \
+                            grid, blk, 0, (hipStream_t)stream, nullptr, nullptr, nullptr, a, b, \
+                            ab_stride, (const float*)A_log, (const float*)dt_bias,            \
+                            (ru_state<SDTC>::T*)state, st_slot, st_head, (unsigned short*)o,  \
+                            (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,  \
+                            (const int*)sidx, sidx_stride, (const int*)nacc,                  \
+                            (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg, \
+                            scale, thr, cv);                                                  \
+       else                                                                                   \
+         hipLaunchKernelGGL((r2d_gdn_recurrent_update_kernel<1, NM, 1, NTC, ANCC, 0, SDTC, 1, CH>), \
+                            grid, blk, 0, (hipStream_t)stream, nullptr, nullptr, nullptr, a, b, \
+                            ab_stride, (const float*)A_log, (const float*)dt_bias,            \
+                            (ru_state<SDTC>::T*)state, st_slot, st_head, (unsigned short*)o,  \
+                            (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,  \
+                            (const int*)sidx, sidx_stride, (const int*)nacc,                  \
+                            (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg, \
+                            scale, thr, cv); } while (0)
 #define RC_PICKNT(ANCC, SDTC) \
   do { if (nt) RC_LAUNCH(1, ANCC, SDTC); else RC_LAUNCH(0, ANCC, SDTC); } while (0)
 #define RC_PICKANC(SDTC) \
@@ -1240,7 +1253,8 @@ static int gdn_conv_recurrent_impl(const RadArgs* a, RadStream s, bool had) {
     if (r2d_geti_or(a, "conv_width", 0) != R2D_GDN_CONV_W) return R2D_NO(RAD_E_UNSUPPORTED);
     const long long mql = cst->shape[2] - (R2D_GDN_CONV_W - 2);
     if (mql < 1) return R2D_NO(RAD_E_SHAPE);
-    if (mql > RU_CVT) return R2D_NO(RAD_E_UNSUPPORTED);
+    if (mql > 16) return R2D_NO(RAD_E_UNSUPPORTED);
+    const int cv_mode = (mql > RU_CVT) ? 2 : 1;
 
     /* The recurrent half's checks, as in r2d_rad_gdn_recurrent_update. */
     const int anc = ru_state_form(a);
@@ -1272,7 +1286,7 @@ static int gdn_conv_recurrent_impl(const RadArgs* a, RadStream s, bool had) {
         nacc ? nacc->data : nullptr, z->data, (long)z_row, nw->data, neps, nact, N, (int)H,
         (int)Hg, scale, thr, state->dtype == RAD_F16 ? 1 : 0, s,
         had ? 2 : (oq && oq->dtype == RAD_I8 ? 1 : 0), anc != 0,
-        r2d_geti_or(a, "chain", 0) != 0);
+        r2d_geti_or(a, "chain", 0) != 0, cv_mode);
 }
 
 extern "C" int r2d_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s) {
