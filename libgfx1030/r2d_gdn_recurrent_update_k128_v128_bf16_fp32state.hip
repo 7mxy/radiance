@@ -300,32 +300,22 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
   /* Read early so their latency overlaps the prologue's loads. */
   const float a_log_h = A_log[hv], dtb = dt_bias[hv];
 
-  // ---- CV: issue the convolution's inputs first so they are in flight during the anchor replay.
-  // Thread tid owns one q|k channel of the key head (q below RU_K, k above) and, below RU_V, one v
-  // channel of the value head.
+  // ---- CV: issue and compute the convolution into LDS BEFORE loading `h[RU_HK]`, so conv arrays
+  // (cwa/cwb/cha/chb/cxa/cxb/czg) never overlap `h[64]` + `kk[64]` and spill VGPRs.
   static_assert(!CV || (NORM && VS == 1 && STG == 0), "the folded convolution is the decode shape");
   static_assert(RU_K == RU_V, "one LDS row pitch serves the q, k and v taps");
   constexpr int CW = R2D_GDN_CONV_W, CS = R2D_GDN_CONV_W - 1;
   __shared__ unsigned short cvq[CV ? RU_CVT * RU_K : 1], cvk[CV ? RU_CVT * RU_K : 1];
   __shared__ unsigned short cvv[CV ? RU_CVT * RU_V : 1];
   __shared__ int cvlast;
-  /* The key head's history for the final rewrite (two newest history entries and this step's
-   * inputs, one channel per thread), parked in LDS: in registers across the token loop they spill. */
   __shared__ unsigned short cvh[CV ? (CS - 1 + RU_CVT) * THR : 1];
-  /* The token loop's per-token global reads (a, b and the output gate row) are also staged: at
-   * decode there is too little occupancy to hide a global load per token. They are issued here,
-   * parked in LDS at the convolution's barrier and read from there: `ca_b` is one token's a
-   * (tid < T) or b (T <= tid < 2T), `czg` this thread's strided share of the gate rows. */
   constexpr int ZPT = (RU_CVT * RU_V + THR - 1) / THR;  // gate values a thread stages
   __shared__ float sab[CV ? 2 * RU_CVT : 1];
   __shared__ unsigned short szg[CV ? RU_CVT * RU_V : 1];
-  float ca_b = 0.0f;
-  unsigned short czg[ZPT];
+  __shared__ float cvss[CV ? RU_CVT * 4 : 1];   // per (token, q|k, half): the half's sum of squares
+  __shared__ float cvsc[CV ? RU_CVT * 2 : 1];   // per token: q's scale, k's scale
   const int G = H / Hg;                                 // workgroups that read one key head
-  float cwa[CW], cwb[CW], cba = 0.0f, cbb = 0.0f;
-  unsigned short cha[CS], chb[CS], cxa[RU_CVT], cxb[RU_CVT];
   unsigned short* spa = nullptr;
-  unsigned short* spb = nullptr;
   unsigned int arrived = 0;
   if constexpr (CV) {
     if (!empty) {
@@ -337,6 +327,11 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
       const int ca = tid < RU_K ? hk * RU_K + tid : (Hg + hk) * RU_K + (tid - RU_K);
       const int cb = (2 * Hg + hv) * RU_V + tid;
       const unsigned short* xr = cv.x + (size_t)bos * cv.xpitch;
+      float cwa[CW], cwb[CW], cba = 0.0f, cbb = 0.0f;
+      unsigned short cha[CS], chb[CS], cxa[RU_CVT], cxb[RU_CVT];
+      unsigned short* spb = nullptr;
+      float ca_b = 0.0f;
+      unsigned short czg[ZPT];
 #pragma unroll
       for (int t = 0; t < RU_CVT; ++t)
         if (t < T) cxa[t] = xr[(size_t)t * cv.xpitch + ca];
@@ -368,6 +363,64 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
         if (zi < T * RU_V)
           czg[i] = zg[(size_t)(bos + zi / RU_V) * zg_pitch + (size_t)hv * RU_V + (zi % RU_V)];
       }
+      auto conv = [&](const float* wt, float bs, const unsigned short* hist,
+                      const unsigned short* xs, unsigned short* dst) {
+        float win[CW];
+#pragma unroll
+        for (int i = 0; i < CS; ++i) win[i] = bf16_to_f32(hist[i]);
+#pragma unroll
+        for (int t = 0; t < RU_CVT; ++t) {
+          if (t < T) {
+            win[CW - 1] = bf16_to_f32(xs[t]);
+            float acc = bs;
+#pragma unroll
+            for (int i = 0; i < CW; ++i) acc += wt[i] * win[i];
+            dst[t * RU_K] = f32_to_bf16(cp_silu(acc));
+#pragma unroll
+            for (int i = 0; i < CW - 1; ++i) win[i] = win[i + 1];
+          }
+        }
+      };
+      conv(cwa, cba, cha, cxa, (tid < RU_K ? cvq : cvk) + (tid & (RU_K - 1)));
+#pragma unroll
+      for (int i = 1; i < CS; ++i) cvh[(i - 1) * THR + tid] = cha[i];
+#pragma unroll
+      for (int t = 0; t < RU_CVT; ++t)
+        if (t < T) cvh[(CS - 1 + t) * THR + tid] = cxa[t];
+      if (tid < RU_V) {
+        conv(cwb, cbb, chb, cxb, cvv + tid);
+        ru_conv_rewrite(spb, chb, cxb, T, cv.cs_tok);
+      }
+      if (tid < 2 * T) sab[tid] = ca_b;
+#pragma unroll
+      for (int i = 0; i < ZPT; ++i) {
+        const int zi = tid + i * THR;
+        if (zi < T * RU_V) szg[zi] = czg[i];
+      }
+      ru_sync();
+      if (G > 1 && tid == 0)
+        arrived = __hip_atomic_fetch_add(cv.ctr + (size_t)n * Hg + hk, 1u, __ATOMIC_RELAXED,
+                                         __HIP_MEMORY_SCOPE_AGENT);
+      if (tid < 4 * T) {
+        const int ut = tid >> 2, wk = (tid >> 1) & 1, uh = tid & 1;
+        const unsigned short* src = (wk ? cvk : cvq) + ut * RU_K + uh * RU_HK;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < RU_HK; j += 8) {
+          const uint4 w = *(const uint4*)(src + j);
+          const unsigned short* e8 = (const unsigned short*)&w;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) { const float f = bf16_to_f32(e8[e]); ss += f * f; }
+        }
+        cvss[tid] = ss;
+      }
+      ru_sync();
+      if (tid < 2 * T) {
+        const int ut = tid >> 1, wk = tid & 1;
+        const float ssum = cvss[ut * 4 + wk * 2] + cvss[ut * 4 + wk * 2 + 1];
+        cvsc[tid] = wk ? __frsqrt_rn(ssum + 1e-6f) : __frsqrt_rn(ssum + 1e-6f) * scale;
+      }
+      ru_sync();
     }
   }
 
@@ -488,79 +541,6 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
     }
   }
   if (empty) return;
-
-  if constexpr (CV) {
-    // gdn_conv_update's token body, one channel per thread, into LDS instead of q, k and v.
-    auto conv = [&](const float* wt, float bs, const unsigned short* hist,
-                    const unsigned short* xs, unsigned short* dst) {
-      float win[CW];
-#pragma unroll
-      for (int i = 0; i < CS; ++i) win[i] = bf16_to_f32(hist[i]);
-#pragma unroll
-      for (int t = 0; t < RU_CVT; ++t) {
-        if (t < T) {
-          win[CW - 1] = bf16_to_f32(xs[t]);
-          float acc = bs;
-#pragma unroll
-          for (int i = 0; i < CW; ++i) acc += wt[i] * win[i];
-          dst[t * RU_K] = f32_to_bf16(cp_silu(acc));
-#pragma unroll
-          for (int i = 0; i < CW - 1; ++i) win[i] = win[i + 1];
-        }
-      }
-    };
-    conv(cwa, cba, cha, cxa, (tid < RU_K ? cvq : cvk) + (tid & (RU_K - 1)));
-#pragma unroll
-    for (int i = 1; i < CS; ++i) cvh[(i - 1) * THR + tid] = cha[i];
-#pragma unroll
-    for (int t = 0; t < RU_CVT; ++t)
-      if (t < T) cvh[(CS - 1 + t) * THR + tid] = cxa[t];
-    if (tid < RU_V) {
-      conv(cwb, cbb, chb, cxb, cvv + tid);
-      ru_conv_rewrite(spb, chb, cxb, T, cv.cs_tok);
-    }
-    if (tid < 2 * T) sab[tid] = ca_b;
-#pragma unroll
-    for (int i = 0; i < ZPT; ++i) {
-      const int zi = tid + i * THR;
-      if (zi < T * RU_V) szg[zi] = czg[i];
-    }
-    // All history is consumed (taps are in LDS), so after the barrier this workgroup no longer
-    // reads the key head's conv state and may arrive on the counter.
-    ru_sync();
-    if (G > 1 && tid == 0)
-      arrived = __hip_atomic_fetch_add(cv.ctr + (size_t)n * Hg + hk, 1u, __ATOMIC_RELAXED,
-                                       __HIP_MEMORY_SCOPE_AGENT);
-  }
-
-  // CV: every token's q and k l2 norms before the token loop, which then carries only the state's
-  // two dependent chains. A lane per (token, q|k, half) sums its 64 squares as the loop's lanes do,
-  // and the two halves close in the loop's exchange order (own half plus the other: commutative,
-  // so the same sum), so the scales are the same bits.
-  __shared__ float cvss[CV ? RU_CVT * 4 : 1];   // per (token, q|k, half): the half's sum of squares
-  __shared__ float cvsc[CV ? RU_CVT * 2 : 1];   // per token: q's scale, k's scale
-  if constexpr (CV) {
-    if (tid < 4 * T) {
-      const int ut = tid >> 2, wk = (tid >> 1) & 1, uh = tid & 1;
-      const unsigned short* src = (wk ? cvk : cvq) + ut * RU_K + uh * RU_HK;
-      float ss = 0.0f;
-#pragma unroll
-      for (int j = 0; j < RU_HK; j += 8) {
-        const uint4 w = *(const uint4*)(src + j);
-        const unsigned short* e8 = (const unsigned short*)&w;
-#pragma unroll
-        for (int e = 0; e < 8; ++e) { const float f = bf16_to_f32(e8[e]); ss += f * f; }
-      }
-      cvss[tid] = ss;
-    }
-    ru_sync();
-    if (tid < 2 * T) {
-      const int ut = tid >> 1, wk = tid & 1;
-      const float ssum = cvss[ut * 4 + wk * 2] + cvss[ut * 4 + wk * 2 + 1];
-      cvsc[tid] = wk ? __frsqrt_rn(ssum + 1e-6f) : __frsqrt_rn(ssum + 1e-6f) * scale;
-    }
-    ru_sync();
-  }
 
   const float alog = __expf(a_log_h);
 
