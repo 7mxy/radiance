@@ -1923,6 +1923,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.op_pf_router_v = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
                                                kPrefetchBlocksVerify);
         }
+        /* The next connection's down mixing matrix, read beside the feed-forward write's gather
+         * and all-reduce, which leaves memory idle longest. */
+        for (Layer& lay : m.layers)
+            lay.hc_mix.op_pf_down = decl_prefetch(b, lay.hc_mix.w_down, (int64_t)8 << 20);
     }
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
@@ -3524,6 +3528,9 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         if (!wfuse) dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
         rd(l.hc_ffn);
         l.mlp.step(c, batch);
+        if (batch->phase == RAD_PHASE_DECODE && li + 1 < (int64_t)m.layers.size())
+            prefetch_beside(c, m.layers[(size_t)(li + 1)].hc_mix.op_pf_down,
+                            m.layers[(size_t)(li + 1)].hc_mix.w_down, T);
         wdefer(l.hc_ffn);
         /* The request's control vector, on the stream the write just finished. */
         if (l.proj.steered()) wflush();

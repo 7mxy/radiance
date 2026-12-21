@@ -124,6 +124,8 @@ struct HyperConn {
      * `mix`), read from their encoding at declare. */
     bool       mix_e4m3 = false;
     rad_op     op_read = 0, op_write = 0;
+    /* The read's down mixing matrix prefetched beside the preceding connection's write. */
+    rad_op     op_pf_down = 0;
     /* hc_write_read: the previous connection's write folded into this read (declare_wread), over
      * rows [1, wread_rows]; 0 when not declared or not served. `inj_prev` is the previous
      * connection's gains, which must not be this connection's own `inj`. */
