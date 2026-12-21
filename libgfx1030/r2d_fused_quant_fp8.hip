@@ -260,7 +260,8 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
     uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
     uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
 
-    for (uint32_t kb = wave; kb < nkb; kb += blockDim.x / kWave) {
+    const uint32_t wpb = blockDim.x / kWave;
+    for (uint32_t kb = blockIdx.y * wpb + wave; kb < nkb; kb += gridDim.y * wpb) {
         float v[SUB][4];
         uint32_t c0[SUB];
 #pragma unroll
@@ -319,7 +320,8 @@ __global__ __launch_bounds__(1024) void gate_quant_fp8_kernel(
     uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
     uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
 
-    for (uint32_t kb = wave; kb < nkb; kb += blockDim.x / kWave) {
+    const uint32_t wpb = blockDim.x / kWave;
+    for (uint32_t kb = blockIdx.y * wpb + wave; kb < nkb; kb += gridDim.y * wpb) {
         float v[SUB][4];
         uint32_t c0[SUB];
 #pragma unroll
@@ -845,9 +847,15 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     const int grp = wide ? 2 * (int)kGroup : (int)kGroup;
     const int nkb = (n + grp - 1) / grp;
     if (!s_ld) s_ld = nkb;
-    // One wave per group, capped at r2d_act_threads' width. The width does not affect the numerics:
-    // there is no cross-row reduction and the rotation is wave-local (r2d_fwht.h).
-    const int thr = std::min(nkb, r2d_act_threads(M, n) / (int)kWave) * (int)kWave;
+    // One wave per group, capped at r2d_act_threads' width. For small M, split across grid.y
+    // so decode/draft passes saturate all WGPs (zero LDS, zero cross-wave dependency).
+    int thr = std::min(nkb, r2d_act_threads(M, n) / (int)kWave) * (int)kWave;
+    int gblocks = 1;
+    if (M < 36 && nkb > 1) {
+        const int wpb = (M <= 2) ? 1 : (M <= 8 ? 2 : 4);
+        thr = std::min(nkb, wpb) * (int)kWave;
+        gblocks = (nkb + wpb - 1) / wpb;
+    }
     /* The chained form at decode heights, the rotated forms only (libr4d's rule). */
     const bool ch = chain && rot && M <= (wide ? 64 : 64 * 16);
 #define R2D_GQ_R(a, R, I) R2D_GQ_RS(a, R, I, 1u)
@@ -855,8 +863,8 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     do { if (ch) R2D_GQ_RSC(a, R, I, SUB, r4dchain);                                           \
          else    R2D_GQ_RSC(a, R, I, SUB, R2dUnchained); } while (0)
 #define R2D_GQ_RSC(a, R, I, SUB, CH_)                                                           \
-    emit_rc = R2D_EMIT(stream, (gated_quant_fp8_kernel<a, R, I, SUB, CH_>), dim3((uint32_t)M),  \
-                       dim3(thr), \
+    emit_rc = R2D_EMIT(stream, (gated_quant_fp8_kernel<a, R, I, SUB, CH_>),                     \
+                       dim3((uint32_t)M, (uint32_t)gblocks), dim3(thr), \
                        0, (const uint16_t*)gu, (uint16_t*)y, (uint8_t*)q,                      \
                        (float*)s, (uint32_t)n, (uint32_t)nkb, (uint32_t)gu_ld, (uint32_t)y_ld,  \
                        (uint32_t)q_ld, (uint32_t)s_ld)
@@ -926,8 +934,14 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
     const int grp = wide ? 2 * (int)kGroup : (int)kGroup;
     const int nkb = (n + grp - 1) / grp;
     if (!s_ld) s_ld = nkb;
-    // A wave a group, capped at r2d_act_threads' width, as gated_quant_fp8 above.
-    const int thr = std::min(nkb, r2d_act_threads(M, n) / (int)kWave) * (int)kWave;
+    // A wave a group, capped at r2d_act_threads' width, split across grid.y for small M.
+    int thr = std::min(nkb, r2d_act_threads(M, n) / (int)kWave) * (int)kWave;
+    int gblocks = 1;
+    if (M < 36 && nkb > 1) {
+        const int wpb = (M <= 2) ? 1 : (M <= 8 ? 2 : 4);
+        thr = std::min(nkb, wpb) * (int)kWave;
+        gblocks = (nkb + wpb - 1) / wpb;
+    }
     /* A row is a (token, head) pair: decode heights are 64 tokens of up to 32 heads. The chained
      * form for the rotated forms only (libr4d's rule). */
     const bool ch = chain && rot && M <= 64 * 32;
@@ -936,8 +950,8 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
     do { if (ch) R2D_GTQ_KC(a, I, R, SUB, r4dchain);                                           \
          else    R2D_GTQ_KC(a, I, R, SUB, R2dUnchained); } while (0)
 #define R2D_GTQ_KC(a, I, R, SUB, CH_)                                                           \
-    emit_rc = R2D_EMIT(stream, (gate_quant_fp8_kernel<a, I, R, SUB, CH_>), dim3((uint32_t)M),   \
-                       dim3(thr), 0, \
+    emit_rc = R2D_EMIT(stream, (gate_quant_fp8_kernel<a, I, R, SUB, CH_>),                      \
+                       dim3((uint32_t)M, (uint32_t)gblocks), dim3(thr), 0, \
                        (const uint16_t*)g, (const uint16_t*)x,                                 \
                        (uint16_t*)y, (uint8_t*)q, (float*)s, (uint32_t)n, (uint32_t)nkb,        \
                        (uint32_t)g_ld, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)q_ld,          \
