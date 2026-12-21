@@ -1284,10 +1284,15 @@ static int g8_union_i8_launch(const R2dArgs* a, long long scratch_bytes, RadStre
 #if R2D_ATTN_GQ && R2D_ATTN_H256 && (G8_GQA == 6 || G8_GQA == 4) && G8_BLOCK_SIZE == 4
 /* Native non-DPP v_dot2c_f32_f16 split-KV paged decode for i8 KV (head_dim=256, bs=4, gqa=4/6):
  * reuses r2d_attn_qsa_union_i8_kernel's 16 KiB double-buffered sK/sV0/sV1 and fdot2 QK/PV math
- * across q_len = 1..8, num_seqs >= 1, causal + spec_parent tree masks, and chain. */
-template <int GQ, bool SPLIT, int KVB = 0>
+ * across q_len = 1..8 (QR_WAVES=2) or 1..12 (QR_WAVES=3 for gqa=6, i8), causal + spec_parent tree
+ * masks, and chain. */
+template <int GQ, bool SPLIT, int KVB = 0, int QR_WAVES = 2>
 __device__ __forceinline__
 void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQuant& gq) {
+    constexpr int MAX_Q = QR_WAVES * 4;
+    using TmaskT = typename std::conditional<(QR_WAVES > 2), uint64_t, uint32_t>::type;
+    constexpr int TMASK_SH = (QR_WAVES > 2) ? 16 : 8;
+    constexpr uint32_t TMASK_LO = (QR_WAVES > 2) ? 0xffffu : 0xffu;
     constexpr int ROWB = r2d_kv_rowb<KVB>();
     constexpr int KSOFF = r2d_kv_ksoff<KVB>();
     constexpr int VSOFF = KSOFF + 2;
@@ -1297,11 +1302,11 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
     struct DecodeSkInt {
         SkT sk[2][16][32];
         uint16_t ksc[2][16];
-        float qmeta[G8_GQA * 2][8];
+        float qmeta[G8_GQA * QR_WAVES][8];
     };
     union DecodeSk {
         typename std::conditional<INT_QK, DecodeSkInt, SkT[2][16][32]>::type body;
-        int tpar[8];
+        int tpar[MAX_Q];
     };
     __shared__ DecodeSk uK;
     auto& sK = [&]() -> SkT (&)[2][16][32] {
@@ -1348,22 +1353,22 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
     const int cnt = ctx > 0 ? ((ctx + 3) >> 2) : 1;
 
     if (a.spec_parent) {
-        for (int r = tid; r < qlen && r < 8; r += (G8_GQA * 2 * 32))
+        for (int r = tid; r < qlen && r < MAX_Q; r += (G8_GQA * QR_WAVES * 32))
             s_tpar[r] = a.spec_parent[qoff + r];
         __syncthreads();
     }
 
-    const int qh = w >> 1;
-    const int r_half = w & 1;
+    const int qh = (QR_WAVES == 2) ? (w >> 1) : (w / QR_WAVES);
+    const int r_half = (QR_WAVES == 2) ? (w & 1) : (w % QR_WAVES);
     const int qhead = kvh * G8_GQA + qh;
     const float mul = a.scale * 1.44269504089f;
     const int cz = a.causal_seq ? (int)((const unsigned char*)a.causal_seq)[seq] : a.causal;
     const int tbase = ctx - qlen;
-    const bool wave_live = (r_half == 0) || (qlen > 4);
+    const bool wave_live = (r_half == 0) || (qlen > r_half * 4);
 
     uint32_t qf[4][QW];
     int klimit[4];
-    uint32_t tmask_pack = 0u;
+    TmaskT tmask_pack = 0u;
     uint32_t trow_pack = 0u;
 #pragma unroll 1
     for (int r = 0; r < 4; ++r) {
@@ -1398,7 +1403,7 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
         }
         const int pos = ctx - qlen + qrow;
         klimit[r] = cz ? pos : (ctx - 1);
-        if (a.spec_parent && qrow < 8) {
+        if (a.spec_parent && qrow < MAX_Q) {
             int pj = s_tpar[qrow];
             if (pj != -2) {
                 trow_pack |= (1u << r);
@@ -1408,7 +1413,7 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
                     at = pj;
                     pj = s_tpar[pj];
                 }
-                tmask_pack |= ((tm & 0xffu) << (r * 8));
+                tmask_pack |= ((TmaskT)(tm & TMASK_LO) << (r * TMASK_SH));
             }
         }
     }
@@ -1451,7 +1456,7 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
                     sb = *(const uint16_t*)(kv_base + slot_v0 + VSOFF);
                     kc = r2d_kv_load8<KVB>(kv_base + slot_v1, 1, lane);
                     sc = *(const uint16_t*)(kv_base + slot_v1 + VSOFF);
-                } else {
+                } else if (w < 12) {
                     const int wm = w - 8;
                     const int pg_k = U[min(p0 + 2 + (wm >> 1), cnt - 1)];
                     const size_t slot_k0 = (size_t)pg_k * a.kv_block_stride
@@ -1502,7 +1507,7 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
                         __builtin_amdgcn_perm(vo[2], ve[2], 0x07060302u),
                         __builtin_amdgcn_perm(vo[3], ve[3], 0x05040100u),
                         __builtin_amdgcn_perm(vo[3], ve[3], 0x07060302u));
-                } else {
+                } else if (w < 12) {
                     const int kbase = 8 + 2 * (w - 8);
                     const uint32_t ksb_v = ks_v & 0xFFFFu;
                     r2d_sk_store<KVB>(sK, sKsc, buf, kbase + 0, lane, ka, ksa);
@@ -1634,7 +1639,7 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
                         }
 
                         const uint32_t tr = (trow_pack >> r) & 1u;
-                        const uint32_t tm = (tmask_pack >> (r * 8)) & 0xffu;
+                        const uint32_t tm = (uint32_t)((tmask_pack >> (r * TMASK_SH)) & TMASK_LO);
                         const bool valid = (key <= klimit[r]) &&
                                            (!tr || key < tbase || ((tm >> (key - tbase)) & 1u));
                         sc = valid ? sc : -INFINITY;
@@ -1783,26 +1788,74 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
     }
 }
 
-template <int GQ, bool SPLIT, class CH = R2dUnchained, int GQA = G8_GQA, int KVB = 0>
-__global__ __launch_bounds__(GQA * 2 * 32)
+template <int GQ, bool SPLIT, class CH = R2dUnchained, int GQA = G8_GQA, int KVB = 0, int QR_WAVES = 2>
+__global__ __launch_bounds__(GQA * QR_WAVES * 32)
 __attribute__((amdgpu_waves_per_eu(4, 8)))
 void r2d_attn_decode_i8_fdot2_kernel(const R2dArgs a, int splits, const R2dGateQuant gq) {
     if (CH::on) r2d_chain_wait();
-    r2d_attn_decode_i8_fdot2_body<GQ, SPLIT, KVB>(a, splits, gq);
+    r2d_attn_decode_i8_fdot2_body<GQ, SPLIT, KVB, QR_WAVES>(a, splits, gq);
     if (CH::on) r2d_chain_done();
 }
 
 template <int KVB = 0>
 static int g8_decode_i8_fdot2_launch(const R2dArgs* a, RadStream stream,
                                      const R2dGateQuant* gq = nullptr) {
+    constexpr int kMaxQLen = (G8_GQA == 6 && KVB == 0) ? 12 : 8;
+    const bool allow_cu_q = (G8_GQA == 6 && KVB == 0 && a->q_len > 8);
     if (a->k_descale || a->v_descale || a->window != 0 || a->kv_rep > 1 || a->q_ld != 0 ||
-        a->cu_q || a->q_len < 1 || a->q_len > 8 || a->head_dim != 256 || a->block_size != 4 ||
+        (!allow_cu_q && a->cu_q) || a->q_len < 1 || a->q_len > kMaxQLen || a->head_dim != 256 || a->block_size != 4 ||
         a->kv_heads <= 0 || a->q_heads / a->kv_heads != G8_GQA)
         return 1;
     const int splits = r2d_decode_splits(a, R2D_D_TILE);
     hipStream_t s = (hipStream_t)stream;
     const R2dGateQuant gq0 = gq ? *gq : R2dGateQuant{};
     const dim3 grid(splits, a->kv_heads, a->num_seqs);
+    if constexpr (G8_GQA == 6 && KVB == 0) {
+        if (a->q_len > 8) {
+            const dim3 blk3(G8_GQA * 3 * 32);
+            if (splits == 1) {
+                if (!gq) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, false, r4dchain, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, false, R2dUnchained, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                } else if (gq->rot) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<3, false, r4dchain, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<3, false, R2dUnchained, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                } else if (gq->i8) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<2, false, r4dchain, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<2, false, R2dUnchained, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                } else {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<1, false, r4dchain, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<1, false, R2dUnchained, G8_GQA, 0, 3>),
+                                           grid, blk3, 0, s, *a, 1, gq0);
+                }
+                CHK8();
+                return 0;
+            }
+            if (a->chain)
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, true, r4dchain, G8_GQA, 0, 3>),
+                                   grid, blk3, 0, s, *a, splits, gq0);
+            else
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, true, R2dUnchained, G8_GQA, 0, 3>),
+                                   grid, blk3, 0, s, *a, splits, gq0);
+            CHK8();
+            return decode_merge_launch<256, 1, 0, 0>(a, splits, s, gq);
+        }
+    }
     const dim3 blk(G8_GQA * 2 * 32);
     if (splits == 1) {
         if (!gq) {
@@ -1964,7 +2017,7 @@ void r2d_attn_prefill_i8_fdot2_kernel(const R2dArgs a) {
                     sb = *(const uint16_t*)(kv_base + slot_v0 + VSOFF);
                     kc = r2d_kv_load8<KVB>(kv_base + slot_v1, 1, lane);
                     sc = *(const uint16_t*)(kv_base + slot_v1 + VSOFF);
-                } else {
+                } else if (w < 12) {
                     const int wm = w - 8;
                     const int pg_k = U[min(p0 + 2 + (wm >> 1), cnt - 1)];
                     const size_t slot_k0 = (size_t)pg_k * a.kv_block_stride
@@ -2015,7 +2068,7 @@ void r2d_attn_prefill_i8_fdot2_kernel(const R2dArgs a) {
                         __builtin_amdgcn_perm(vo[2], ve[2], 0x07060302u),
                         __builtin_amdgcn_perm(vo[3], ve[3], 0x05040100u),
                         __builtin_amdgcn_perm(vo[3], ve[3], 0x07060302u));
-                } else {
+                } else if (w < 12) {
                     const int kbase = 8 + 2 * (w - 8);
                     const uint32_t ksb_v = ks_v & 0xFFFFu;
                     r2d_sk_store<KVB>(sK, sKsc, buf, kbase + 0, lane, ka, ksa);
