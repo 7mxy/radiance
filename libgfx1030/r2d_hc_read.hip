@@ -699,8 +699,8 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
         const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
         cw0[i] = __builtin_nontemporal_load((const uint32_t*)(wrow0 + k));
         cw1[i] = __builtin_nontemporal_load((const uint32_t*)(wrow1 + k));
-        cs0[i] = __builtin_nontemporal_load(wsc0 + sub0 + i) * 256.0f;
-        cs1[i] = __builtin_nontemporal_load(wsc1 + sub0 + i) * 256.0f;
+        cs0[i] = wsc0[sub0 + i] * 256.0f;
+        cs1[i] = wsc1[sub0 + i] * 256.0f;
     }
 
     float acc0[MR], acc1[MR];
@@ -2764,7 +2764,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
          * order, then silu of the mean over the streams, rounded to bf16, held as f16): every
          * block sums them for its rows rather than a launch before it. Four columns a thread. */
         const float inv_hc = 1.0f / (float)HC;
-        for (int idx = tid; idx < BM * (lr / 4); idx += NTH) {
+        for (int idx = tid; idx < ACC_N * (lr / 4); idx += NTH) {
             const int ml = idx / (lr / 4), jj = (idx - ml * (lr / 4)) * 4, m = m0 + ml;
             uint32_t w0 = 0u, w1 = 0u;
             if (m < rows) {
@@ -3484,9 +3484,13 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                 Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN)
 #define HCF_DN1_MR(MR_) do { if (sps == 5) HCF_DN1(MR_, 5); else HCF_DN1(MR_, 4); } while (0)
             if (rows == 1)       HCF_DN1_MR(1);
-            else if (rows <= 2)  HCF_DN1_MR(2);
-            else if (rows <= 4)  HCF_DN1_MR(4);
-            else if (rows <= 8)  HCF_DN1_MR(8);
+            else if (rows == 2)  HCF_DN1_MR(2);
+            else if (rows == 3)  HCF_DN1_MR(3);
+            else if (rows == 4)  HCF_DN1_MR(4);
+            else if (rows == 5)  HCF_DN1_MR(5);
+            else if (rows == 6)  HCF_DN1_MR(6);
+            else if (rows == 7)  HCF_DN1_MR(7);
+            else if (rows == 8)  HCF_DN1_MR(8);
             else                 HCF_DN1_MR(16);
 #undef HCF_DN1_MR
 #undef HCF_DN1
@@ -3565,10 +3569,22 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                 } else if (rows == 2) {
                     if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 2, 1);
                     else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 2, 1);
-                } else if (rows <= 4) {
+                } else if (rows == 3) {
+                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 3, 1);
+                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 3, 1);
+                } else if (rows == 4) {
                     if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 4, 1);
                     else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 4, 1);
-                } else if (rows <= 8) {
+                } else if (rows == 5) {
+                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 5, 1);
+                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 5, 1);
+                } else if (rows == 6) {
+                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 6, 1);
+                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 6, 1);
+                } else if (rows == 7) {
+                    if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 7, 1);
+                    else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 7, 1);
+                } else if (rows == 8) {
                     if (chain) HCF_UP_DEC_EX(1, 320, r4dchain, 8, 1);
                     else       HCF_UP_DEC_EX(1, 320, R2dUnchained, 8, 1);
                 } else {
