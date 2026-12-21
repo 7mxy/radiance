@@ -189,7 +189,7 @@ struct MtpHead {
     rad_weight w_enorm = 0, w_hnorm = 0, w_eh = 0, w_out_norm = 0;
     rad_weight w_attn_norm = 0, w_ffn_norm = 0, w_sc_norm = 0;
 
-    rad_op op_prev = 0, op_emb = 0, op_emb_ar = 0, op_enorm = 0, op_hnorm = 0, op_eh = 0;
+    rad_op op_prev = 0, op_emb = 0, op_emb_ar = 0, op_mm_scatter = 0, op_enorm = 0, op_hnorm = 0, op_eh = 0;
     rad_op op_attn_norm = 0, op_sc_gather = 0, op_sc_copy = 0, op_attn_add = 0;
     rad_op op_sel_gather = 0, op_sel_back = 0;
     rad_op op_ffn_norm = 0, op_sc_norm = 0, op_ffn_add = 0;
@@ -298,8 +298,14 @@ static int parse_config(const RadModelMeta* meta, Config& c) {
     c.gdp_nh      = meta_text_geti(meta, "gdp.num_householder", 3);
     if (const char* lb = meta_text_gets(meta, "gdp.decay.lower_bound", nullptr)) {
         if (*lb && std::strcmp(lb, "null") != 0) {
+            char* end = nullptr;
+            const double v = std::strtod(lb, &end);
+            if (!end || end == lb || *end != '\0' || !std::isfinite(v)) {
+                fprintf(stderr, "radiance: nemochonk: invalid gdp.decay.lower_bound '%s'\n", lb);
+                return RAD_E_INVAL;
+            }
             c.gdp_has_lb = true;
-            c.gdp_lb = std::strtod(lb, nullptr);
+            c.gdp_lb = v;
         }
     }
 
@@ -315,7 +321,15 @@ static int parse_config(const RadModelMeta* meta, Config& c) {
     c.expert_latent_dim  = meta_text_geti(meta, "moe.expert_latent_dim", 768);
     c.num_shared_experts = meta_text_geti(meta, "moe.num_shared_experts", 1);
     if (const char* bs = meta_text_gets(meta, "moe.router_bias_space", "score")) {
-        c.router_bias_space = (std::strcmp(bs, "logit") == 0) ? 1 : 0;
+        if (std::strcmp(bs, "score") == 0) {
+            c.router_bias_space = 0;
+        } else if (std::strcmp(bs, "logit") == 0) {
+            c.router_bias_space = 1;
+        } else {
+            fprintf(stderr, "radiance: nemochonk: unknown moe.router_bias_space '%s' "
+                            "(expected 'score' or 'logit')\n", bs);
+            return RAD_E_INVAL;
+        }
     }
 
     c.mtp_n_layers     = meta_text_geti(meta, "mtp.n_layers", 0);
@@ -326,6 +340,17 @@ static int parse_config(const RadModelMeta* meta, Config& c) {
     c.mtp_dsa_n_heads  = meta_text_geti(meta, "mtp.dsa.n_heads", c.dsa_n_heads);
     c.mtp_dsa_head_dim = meta_text_geti(meta, "mtp.dsa.head_dim", c.dsa_head_dim);
     c.mtp_dsa_norm_eps = meta_text_getf(meta, "mtp.dsa.norm_eps", c.dsa_norm_eps);
+    if (c.mtp_n_layers > 0 &&
+        (c.mtp_dsa_topk != c.dsa_topk || c.mtp_dsa_n_heads != c.dsa_n_heads ||
+         c.mtp_dsa_head_dim != c.dsa_head_dim ||
+         !std::isfinite(c.mtp_dsa_norm_eps) || c.mtp_dsa_norm_eps <= 0.0)) {
+        fprintf(stderr, "radiance: nemochonk: mtp.dsa geometry (heads=%lld, dim=%lld, topk=%lld, "
+                        "eps=%g) must match trunk dsa (heads=%lld, dim=%lld, topk=%lld)\n",
+                (long long)c.mtp_dsa_n_heads, (long long)c.mtp_dsa_head_dim,
+                (long long)c.mtp_dsa_topk, c.mtp_dsa_norm_eps,
+                (long long)c.dsa_n_heads, (long long)c.dsa_head_dim, (long long)c.dsa_topk);
+        return RAD_E_INVAL;
+    }
 
     const char* pat = meta_text_gets(meta, "hybrid_layer_pattern", nullptr);
     if (!pat || !*pat) {
@@ -827,7 +852,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          RAD_INT("seqs", g.max_seqs),
                                          RAD_INT("has_lower_bound", c.gdp_has_lb ? 1 : 0),
                                          RAD_F64("lower_bound", c.gdp_lb),
-                                         RAD_STR("dtype", "bf16")),
+                                         RAD_STR("dtype", "bf16"),
+                                         RAD_STR("state_form",
+                                                 g.max_spec > 0 ? "anchor" : "per_candidate")),
                               RAD_WEIGHTS(gb.a_log, gb.dt_bias)),
                            { m.gdp_q, m.gdp_k, m.gdp_v, m.gdp_a, m.gdp_b }, { m.gdp_o });
 
@@ -1136,7 +1163,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                              RAD_INT("top_k", c.top_k), RAD_STR("dtype", "bf16")),
                                   RAD_NOWEIGHTS),
                               { m.moe_e2, m.moe_ew, m.moe_sorted }, { m.moe_z_out });
-            if (g.world > 1) mb.op_lat_ar = decl_all_reduce_exact(b, g, m.moe_z_out);
+            if (g.world > 1)
+                mb.op_lat_ar = decl_all_reduce_exact(b, g, m.moe_z_out, DL, T, g.dtype);
             mb.op_lat_norm = rw(b, RAD_OP(b, "rmsnorm",
                                     RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", DL),
                                                RAD_F64("eps", c.norm_eps), RAD_STR("dtype", "bf16")),
@@ -1241,6 +1269,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                            RAD_WEIGHTS(m.w_emb)),
                         {}, { mtp.emb });
         if (g.world > 1) mtp.op_emb_ar = decl_all_reduce_exact(b, g, mtp.emb);
+        if (want_vision) {
+            mtp.op_mm_scatter = rw(b, RAD_OP(b, "scatter_rows",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
+                                                RAD_STR("dtype", "bf16")),
+                                     RAD_NOWEIGHTS),
+                                  { m.mm_rows, mtp.emb }, { mtp.emb });
+            if (!mtp.op_mm_scatter) return RAD_E_INVAL;
+        }
         auto mtp_rms = [&](rad_weight gw, rad_buf in, rad_buf out) -> rad_op {
             return rw(b, RAD_OP(b, "rmsnorm",
                          RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
@@ -1528,7 +1564,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                              RAD_INT("top_k", c.top_k), RAD_STR("dtype", "bf16")),
                                   RAD_NOWEIGHTS),
                               { m.moe_e2, m.moe_ew, m.moe_sorted }, { m.moe_z_out });
-            if (g.world > 1) mb.op_lat_ar = decl_all_reduce_exact(b, g, m.moe_z_out);
+            if (g.world > 1)
+                mb.op_lat_ar = decl_all_reduce_exact(b, g, m.moe_z_out, DL, T, g.dtype);
             mb.op_lat_norm = rw(b, RAD_OP(b, "rmsnorm",
                                     RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", DL),
                                                RAD_F64("eps", c.norm_eps), RAD_STR("dtype", "bf16")),
@@ -1672,6 +1709,19 @@ static void draft_pass(RadCtx* ctx, const Model& m, const RadBatch* batch) {
     RAD_ISSUE_N(ctx, mtp.op_emb, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_emb),
                 brows(mtp.emb, T));
     if (mtp.op_emb_ar) RAD_ISSUE_N(ctx, mtp.op_emb_ar, T * D, brows(mtp.emb, T), RAD_NONE);
+    if (batch->n_mm_rows > 0) {
+        const int64_t nmm = batch->n_mm_rows;
+        if (!mtp.op_mm_scatter || !m.op_mm_copy || nmm > T || !batch->mm_embd || !batch->mm_rows) {
+            rad_step_fail(ctx, "nemochonk: media rows supplied to MTP without active vision encoder");
+            return;
+        }
+        RAD_ISSUE_N(ctx, m.op_mm_copy, nmm, praw2(batch->mm_embd, RAD_BF16, nmm, D),
+                    brows(m.mm_rows, nmm));
+        if (m.op_mm_reduce)
+            RAD_ISSUE_N(ctx, m.op_mm_reduce, nmm * D, brows(m.mm_rows, nmm), RAD_NONE);
+        RAD_ISSUE_N(ctx, mtp.op_mm_scatter, nmm, brows(m.mm_rows, nmm),
+                    praw(batch->mm_rows, RAD_I32, nmm), brows(mtp.emb, T));
+    }
     RAD_ISSUE_N(ctx, mtp.op_enorm, T, brows(mtp.emb, T), RAD_W(mtp.w_enorm),
                 bcol(mtp.cat, 0, D, T));
     RAD_ISSUE_N(ctx, mtp.op_hnorm, T, brows(mtp.hidden, T), RAD_W(mtp.w_hnorm),

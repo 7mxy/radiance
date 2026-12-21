@@ -3260,8 +3260,10 @@ void Checkpoint::detect_import() {
          * GDP, router, latent projections, and shared experts in BF16 / F32 (read natively). */
         const char* packed = meta_.get("converted.PackMxfp4RoutedExperts");
         const char* fq     = meta_.get("moe.experts_fake_quant");
-        if ((packed && std::strcmp(packed, "true") == 0) ||
-            (fq && std::strcmp(fq, "mxfp4") == 0)) {
+        const bool is_packed = packed && (std::strcmp(packed, "1") == 0 ||
+                                          std::strcmp(packed, "true") == 0 ||
+                                          std::strcmp(packed, "True") == 0);
+        if (is_packed || (fq && std::strcmp(fq, "mxfp4") == 0)) {
             import_ = Import::QuarkMx;
             return;
         }

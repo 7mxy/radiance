@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <thread>
@@ -1780,6 +1781,71 @@ TEST(tekken_v15_parse_encode_decode_special_reasoning_digits_and_utf8) {
     }
     streamed += det.flush();
     CHECK_EQ(streamed, "caf\xc3\xa9 \xf0\x9f\x9a\x80");
+}
+
+TEST(tekken_v15_loads_sibling_tokenizer_config) {
+    /* parse_tekken_json() must load sibling tokenizer_config.json (chat_template, add_bos_token,
+     * bos/eos overrides) while keeping Tekken's <pad> id when tokenizer_config omits pad_token. */
+    const std::string dir = radtest::tmpdir() + "/tekken_sidecar";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    auto b64 = [](const std::string& raw) -> std::string {
+        static const char* kT = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        size_t i = 0;
+        while (i + 3 <= raw.size()) {
+            uint32_t v = ((uint8_t)raw[i] << 16) | ((uint8_t)raw[i + 1] << 8) | (uint8_t)raw[i + 2];
+            out.push_back(kT[(v >> 18) & 63]);
+            out.push_back(kT[(v >> 12) & 63]);
+            out.push_back(kT[(v >> 6) & 63]);
+            out.push_back(kT[v & 63]);
+            i += 3;
+        }
+        if (i < raw.size()) {
+            uint32_t v = (uint8_t)raw[i] << 16;
+            if (i + 1 < raw.size()) v |= (uint8_t)raw[i + 1] << 8;
+            out.push_back(kT[(v >> 18) & 63]);
+            out.push_back(kT[(v >> 12) & 63]);
+            out.push_back(i + 1 < raw.size() ? kT[(v >> 6) & 63] : '=');
+            out.push_back('=');
+        }
+        return out;
+    };
+    std::string js =
+        "{\"config\":{\"pattern\":\"\\\\S+|\\\\s+\","
+        "\"num_vocab_tokens\":1256,\"default_vocab_size\":1256,"
+        "\"default_num_special_tokens\":1000,\"version\":\"v15\"},"
+        "\"special_tokens\":["
+        "{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true},"
+        "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},"
+        "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true},"
+        "{\"rank\":11,\"token_str\":\"<pad>\",\"is_control\":true}"
+        "],\"vocab\":[";
+    for (int b = 0; b < 256; ++b) {
+        if (b) js += ",";
+        js += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64(std::string(1, (char)b)) + "\"}";
+    }
+    js += "]}";
+
+    const std::string tek_path = dir + "/tekken.json";
+    const std::string cfg_path = dir + "/tokenizer_config.json";
+    auto write_str = [](const std::string& p, const std::string& s) {
+        FILE* f = std::fopen(p.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        CHECK_EQ(std::fwrite(s.data(), 1, s.size(), f), s.size());
+        std::fclose(f);
+    };
+    write_str(tek_path, js);
+    write_str(cfg_path,
+              "{\"add_bos_token\":false,\"chat_template\":\"{{- bos_token -}}{% for m in messages %}{{ m.content }}{% endfor %}\"}");
+
+    VocabBuild vb;
+    CHECK_OK(parse_tekken_json(tek_path.c_str(), vb));
+    CHECK_EQ(vb.bos, 1);
+    CHECK_EQ(vb.eos, 2);
+    CHECK_EQ(vb.pad, 11);
+    CHECK(!vb.add_bos);
+    CHECK_EQ(vb.chat_template, std::string("{{- bos_token -}}{% for m in messages %}{{ m.content }}{% endfor %}"));
 }
 
 RAD_TEST_MAIN()

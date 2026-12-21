@@ -19,10 +19,13 @@ import argparse
 import base64
 import json
 import os
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 
 
 def f32_to_bf16_bytes(vals):
@@ -200,10 +203,25 @@ def generate_synthetic_checkpoint(out_dir, flash_mode=False):
             "image_token_id": 10,
             "num_hidden_layers": 1,
             "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_channels": 3,
             "patch_size": 14,
             "image_size": 224,
+            "max_image_size": 224,
+            "spatial_merge_size": 2,
+            "rope_theta": 10000.0,
+            "mm_projector_id": "patch_merge",
+            "add_pre_mm_projector_layer_norm": True,
+            "projector_gelu_tanh_approximate": True,
         },
-        "mtp": {"n_layers": 1, "depth": 3, "is_moe": True},
+        "mtp": {
+            "n_layers": 1,
+            "depth": 3,
+            "is_moe": True,
+            "shortcut_moe": not flash_mode,
+            "dsa": {"topk": 16, "n_heads": H_idx, "head_dim": D_idx, "norm_eps": 1e-6},
+        },
         "hybrid_layer_pattern": "M-*E",
         "layer_naming_convention": "megatron",
         "ffn_type": "squared_relu",
@@ -329,12 +347,59 @@ def generate_synthetic_checkpoint(out_dir, flash_mode=False):
         shard2[f"layers.2.experts.{e}.w2.weight"] = w2_c
         shard2[f"layers.2.experts.{e}.w2.weight_scale"] = w2_s
 
-    # Dummy vision + MTP tensors that MUST be cleanly skipped
-    shard2["vision_encoder.ln_pre.weight"] = make_bf16([64], 300, 1.0)
-    shard2["patch_merger.merging_layer.weight"] = make_bf16([64, 256], 301)
-    shard2["vision_language_adapter.w_in.weight"] = make_bf16([D, 64], 302)
-    shard2["mtp_norm.weight"] = make_bf16([D], 303, 1.0)
-    shard2["mtp_layers.0.gate.weight"] = make_bf16([E, D], 304)
+    # Valid tiny Pixtral vision tower + PatchMerger + VL adapter (tested both skipped under
+    # --language-model-only AND packed in full multimodal mode)
+    VW, VFF, VPS = 64, 128, 14
+    shard2["vision_encoder.patch_conv.weight"] = make_bf16([VW, 3, VPS, VPS], 300, 0.05)
+    shard2["vision_encoder.ln_pre.weight"] = make_bf16([VW], 301, 1.0)
+    shard2["vision_encoder.transformer.layers.0.attention_norm.weight"] = make_bf16([VW], 302, 1.0)
+    shard2["vision_encoder.transformer.layers.0.ffn_norm.weight"] = make_bf16([VW], 303, 1.0)
+    shard2["vision_encoder.transformer.layers.0.attention.wq.weight"] = make_bf16([VW, VW], 304)
+    shard2["vision_encoder.transformer.layers.0.attention.wk.weight"] = make_bf16([VW, VW], 305)
+    shard2["vision_encoder.transformer.layers.0.attention.wv.weight"] = make_bf16([VW, VW], 306)
+    shard2["vision_encoder.transformer.layers.0.attention.wo.weight"] = make_bf16([VW, VW], 307)
+    shard2["vision_encoder.transformer.layers.0.feed_forward.w1.weight"] = make_bf16([VFF, VW], 308)
+    shard2["vision_encoder.transformer.layers.0.feed_forward.w3.weight"] = make_bf16([VFF, VW], 309)
+    shard2["vision_encoder.transformer.layers.0.feed_forward.w2.weight"] = make_bf16([VW, VFF], 310)
+    shard2["pre_mm_projector_norm.weight"] = make_bf16([VW], 311, 1.0)
+    shard2["patch_merger.merging_layer.weight"] = make_bf16([VW, 4 * VW], 312)
+    shard2["vision_language_adapter.w_in.weight"] = make_bf16([D, VW], 313)
+    shard2["vision_language_adapter.w_out.weight"] = make_bf16([D, D], 314)
+
+    # Valid tiny native sequential MTP drafter (MistralLarge5MTP)
+    shard2["mtp_norm_e.weight"] = make_bf16([D], 320, 1.0)
+    shard2["mtp_norm_h.weight"] = make_bf16([D], 321, 1.0)
+    shard2["mtp_linear.weight"] = make_bf16([D, 2 * D], 322)
+    shard2["mtp_norm.weight"] = make_bf16([D], 323, 1.0)
+    shard2["mtp_layers.0.attention_norm.weight"] = make_bf16([D], 324, 1.0)
+    shard2["mtp_layers.0.ffn_norm.weight"] = make_bf16([D], 325, 1.0)
+    if not flash_mode:
+        shard2["mtp_layers.0.shortcut_moe_pre_norm.weight"] = make_bf16([D], 326, 1.0)
+    shard2["mtp_layers.0.attention.wq.weight"] = make_bf16([H_q * HD, D], 327)
+    shard2["mtp_layers.0.attention.wk.weight"] = make_bf16([HD, D], 328)
+    shard2["mtp_layers.0.attention.wv.weight"] = make_bf16([HD, D], 329)
+    shard2["mtp_layers.0.attention.wo.weight"] = make_bf16([D, H_q * HD], 330)
+    shard2["mtp_layers.0.attention.indexer.q_input_norm.weight"] = make_bf16([D], 331, 1.0)
+    shard2["mtp_layers.0.attention.indexer.q_input_norm.bias"] = make_bf16([D], 332, 0.0)
+    shard2["mtp_layers.0.attention.indexer.wq_b.weight"] = make_bf16([H_idx * D_idx, D], 333)
+    shard2["mtp_layers.0.attention.indexer.wk.weight"] = make_bf16([D_idx, D], 334)
+    shard2["mtp_layers.0.attention.indexer.k_norm.weight"] = make_bf16([D_idx], 335, 1.0)
+    shard2["mtp_layers.0.attention.indexer.k_norm.bias"] = make_bf16([D_idx], 336, 0.0)
+    shard2["mtp_layers.0.attention.indexer.weights_proj.weight"] = make_bf16([H_idx, D], 337)
+    shard2["mtp_layers.0.gate.weight"] = make_bf16([E, D], 338)
+    shard2["mtp_layers.0.router_biases"] = make_f32([E], [0.01 * i for i in range(E)])
+    shard2["mtp_layers.0.routed_expert_down_proj.weight"] = make_bf16([D_lat, D], 339)
+    shard2["mtp_layers.0.routed_expert_norm.weight"] = make_bf16([D_lat], 340, 1.0)
+    shard2["mtp_layers.0.routed_expert_up_proj.weight"] = make_bf16([D, D_lat], 341)
+    shard2["mtp_layers.0.shared_experts.w1.weight"] = make_bf16([D_exp, D], 342)
+    shard2["mtp_layers.0.shared_experts.w2.weight"] = make_bf16([D, D_exp], 343)
+    for e in range(E):
+        w1_c, w1_s = make_mxfp4(D_exp, D_lat, seed=400 + e)
+        w2_c, w2_s = make_mxfp4(D_lat, D_exp, seed=500 + e)
+        shard2[f"mtp_layers.0.experts.{e}.w1.weight"] = w1_c
+        shard2[f"mtp_layers.0.experts.{e}.w1.weight_scale"] = w1_s
+        shard2[f"mtp_layers.0.experts.{e}.w2.weight"] = w2_c
+        shard2[f"mtp_layers.0.experts.{e}.w2.weight_scale"] = w2_s
 
     s1_name = "consolidated-00001-of-00002.safetensors"
     s2_name = "consolidated-00002-of-00002.safetensors"
@@ -350,8 +415,13 @@ def generate_synthetic_checkpoint(out_dir, flash_mode=False):
         json.dump({"metadata": {"total_size": 0}, "weight_map": wmap}, f, indent=2)
 
 
-def run_case(build_dir, flash_mode, keep_dir=None):
-    label = "Flash-style (logit bias, decay LB=-20)" if flash_mode else "Nano-style (score bias, qscale_weight)"
+def run_case(build_dir, flash_mode, full_mm_mtp=False, keep_dir=None):
+    mode_tag = "full Vision+MTP" if full_mm_mtp else "language-model-only"
+    label = (
+        f"Flash-style ({mode_tag}, logit bias, decay LB=-20)"
+        if flash_mode
+        else f"Nano-style ({mode_tag}, score bias, qscale_weight)"
+    )
     print(f"=== Testing synthetic NemoChonk conversion: {label} ===")
     tmp_ctx = tempfile.TemporaryDirectory(prefix="nemochonk_synth_") if keep_dir is None else None
     work_dir = keep_dir if keep_dir is not None else tmp_ctx.name
@@ -368,12 +438,14 @@ def run_case(build_dir, flash_mode, keep_dir=None):
             rad_convert,
             "--home", rad_home,
             "--kernels", "libref",
-            "--language-model-only",
             "--max-tok", "64",
             "--max-ctx", "256",
-            ckpt_dir,
-            "-o", rad_path,
         ]
+        if full_mm_mtp:
+            cmd += ["--max-spec", "2"]
+        else:
+            cmd += ["--language-model-only", "--max-spec", "0"]
+        cmd += [ckpt_dir, "-o", rad_path]
         print("Running:", " ".join(cmd))
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
@@ -396,10 +468,14 @@ def run_case(build_dir, flash_mode, keep_dir=None):
 
         assert "nemochonk" in out_text, "Expected architecture nemochonk in rad-info output"
         assert "fp4_e2m1*e8m0[1x32]" in out_text, "Expected direct MXFP4 encoding fp4_e2m1*e8m0[1x32] for routed experts"
-        assert "vision_encoder" not in planes_text, "Vision tensors should be skipped!"
-        assert "vision_language_adapter" not in planes_text, "Vision adapter tensors should be skipped!"
-        assert "mtp" not in planes_text, "MTP tensors should be skipped!"
         assert "qscale_weight" not in planes_text, "Unused qscale_weight tensors should not be packed!"
+        if full_mm_mtp:
+            assert "v.patch.weight" in planes_text, "Expected Pixtral vision v.patch.weight plane!"
+            assert "v.linear2.weight" in planes_text, "Expected Pixtral VL adapter v.linear2.weight plane!"
+            assert "mtp.eh_proj.weight" in planes_text, "Expected native MTP mtp.eh_proj.weight plane!"
+        else:
+            assert "v.patch.weight" not in planes_text, "Vision tensors should be skipped under --language-model-only!"
+            assert "mtp.eh_proj.weight" not in planes_text, "MTP tensors should be skipped under --language-model-only!"
         assert os.path.getsize(rad_path) > 0
         print(f"PASS conversion ({label}): {rad_path} ({os.path.getsize(rad_path)} bytes, {len(planes_text.splitlines())} planes)")
 
@@ -411,6 +487,7 @@ def run_case(build_dir, flash_mode, keep_dir=None):
             kld_dir = os.path.join(work_dir, "kld_ref64")
             rec_yaml = os.path.join(work_dir, "rec64.yaml")
             chk_yaml = os.path.join(work_dir, "chk16.yaml")
+            spec_line = ""
             with open(rec_yaml, "w", encoding="utf-8") as yf:
                 yf.write(
                     f"server:\n"
@@ -455,6 +532,91 @@ def run_case(build_dir, flash_mode, keep_dir=None):
             comb = r2.stdout + "\n" + r2.stderr
             assert "top-1 agreement 100.000%" in comb, f"Expected 100% top-1 chunk parity:\n{comb[-1200:]}"
             print(f"PASS e2e forward + chunk parity ({label}): 100.000% top-1 agreement (64-tok vs 16-tok chunks)\n")
+
+            if full_mm_mtp:
+                # Real engine speculative decode parity test: n_spec=0 vs n_spec=2 (fixed window).
+                # Exercises live KVManager [A,A,A,B,B,B] layout, MtpHead draft_pass(), and
+                # gdp_recurrence state_form="anchor" rollback on rejected drafts!
+                def run_decode_once(n_spec):
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                    sock.close()
+                    srv_yaml = os.path.join(work_dir, f"srv_spec{n_spec}.yaml")
+                    with open(srv_yaml, "w", encoding="utf-8") as yf:
+                        yf.write(
+                            f"server:\n"
+                            f"  host: 127.0.0.1\n"
+                            f"  port: {port}\n"
+                            f"  radiance-home: {rad_home}\n"
+                            f"  kernels: libref\n"
+                            f"  debug-accept-reference-kernels: true\n"
+                            f"models:\n"
+                            f"  synth:\n"
+                            f"    model: {rad_path}\n"
+                            f"    max-model-len: 128\n"
+                            f"    max-num-batched-tokens: 64\n"
+                            f"    max-num-seqs: 2\n"
+                            f"    num-speculative-tokens: {n_spec}\n"
+                            f"    draft-window: fixed\n"
+                        )
+                    proc = subprocess.Popen(
+                        [radiance_bin, "--config", srv_yaml],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                    )
+                    try:
+                        deadline = time.time() + 30.0
+                        ready = False
+                        while time.time() < deadline:
+                            if proc.poll() is not None:
+                                _, err = proc.communicate()
+                                raise RuntimeError(f"radiance spec={n_spec} exited early ({proc.returncode}):\n{err[-2000:]}")
+                            try:
+                                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
+                                    if resp.status == 200:
+                                        ready = True
+                                        break
+                            except Exception:
+                                time.sleep(0.1)
+                        if not ready:
+                            raise RuntimeError(f"radiance spec={n_spec} did not become healthy")
+                        payload = json.dumps({
+                            "model": "synth",
+                            "prompt": "Hello world 123456 78901234 NemoChonk",
+                            "max_tokens": 12,
+                            "temperature": 0.0,
+                            "ignore_eos": True,
+                            "logprobs": 1,
+                        }).encode("utf-8")
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/v1/completions",
+                            data=payload,
+                            headers={"Content-Type": "application/json"},
+                        )
+                        with urllib.request.urlopen(req, timeout=30.0) as resp:
+                            body = json.loads(resp.read().decode("utf-8"))
+                        c0 = body["choices"][0]
+                        n_comp = body.get("usage", {}).get("completion_tokens", 0)
+                        assert n_comp == 12, f"Expected 12 completion tokens for spec={n_spec}, got {n_comp}: {body}"
+                        toks = (c0.get("logprobs") or {}).get("tokens")
+                        assert toks and len(toks) == 12, f"Expected 12 logprob tokens for spec={n_spec}, got {toks}"
+                        return c0["text"], toks
+                    finally:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+
+                txt_no_spec, toks_no_spec = run_decode_once(0)
+                txt_spec2, toks_spec2 = run_decode_once(2)
+                assert txt_no_spec == txt_spec2 and toks_no_spec == toks_spec2, (
+                    f"Greedy speculative decode mismatch (n_spec=0 vs n_spec=2)!\n"
+                    f"  n_spec=0: text={txt_no_spec!r} toks={toks_no_spec!r}\n"
+                    f"  n_spec=2: text={txt_spec2!r} toks={toks_spec2!r}"
+                )
+                print(f"PASS e2e MTP speculative decode + GDP anchor rollback parity ({label}): 12/12 tokens exact match (n_spec=0 == n_spec=2)\n")
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
@@ -465,8 +627,9 @@ def main():
     ap.add_argument("--build-dir", default="build", help="Path to radiance CMake build directory")
     ap.add_argument("--keep-dir", default=None, help="Optional dir to preserve Nano-style synthetic checkpoint & .rad")
     args = ap.parse_args()
-    run_case(args.build_dir, flash_mode=False, keep_dir=args.keep_dir)
-    run_case(args.build_dir, flash_mode=True, keep_dir=None)
+    run_case(args.build_dir, flash_mode=False, full_mm_mtp=False, keep_dir=args.keep_dir)
+    run_case(args.build_dir, flash_mode=True, full_mm_mtp=False, keep_dir=None)
+    run_case(args.build_dir, flash_mode=False, full_mm_mtp=True, keep_dir=None)
     print("ALL SYNTHETIC NEMOCHONK CONVERSION CHECKS PASSED!")
 
 

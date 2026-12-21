@@ -137,6 +137,9 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
     const int64_t nh = p_int(a, "num_householder", 3);
     const bool has_lb = p_int(a, "has_lower_bound", 0) != 0;
     const float lb = p_f32(a, "lower_bound", -20.0f);
+    const char* sf = p_str(a, "state_form", "per_candidate");
+    const bool anchor = sf && std::strcmp(sf, "anchor") == 0;
+    if (!anchor && sf && std::strcmp(sf, "per_candidate") != 0) return RAD_E_INVAL;
 
     if (H < 1 || dk < 1 || dv < 1 || nh < 1 || nh > 8) return RAD_E_SHAPE;
     for (int i = 0; i < 12; ++i) if (!a->t[i].data) return RAD_E_INVAL;
@@ -162,11 +165,38 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
     const int64_t pitch = (slots.rank == 2) ? slots.shape[1] : 1;
     const int64_t sl_c  = (slots.rank == 2) ? slots.stride[1] : 0;
     const bool verify   = (acc_t != nullptr) && (pitch > 1);
+    const int64_t fstep = dk + dv + 1;
+    const int64_t fstr  = 1 + nh * fstep;
+    const int64_t tmax  = anchor ? std::min<int64_t>(32, (dv * dk - 1) / fstr) : 0;
+    if (anchor && (pitch < 2 || tmax < 1)) return RAD_E_SHAPE;
     const float q_scale = 1.0f / std::sqrt((float)dk);
     constexpr float kL2Eps = 1e-6f;
 
     const int64_t st0 = state.stride[0], st1 = state.stride[1],
                   st2 = state.stride[2], st3 = state.stride[3];
+
+    if (anchor) {
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            const int64_t t0 = cu_at(&cu, s);
+            const int64_t t1 = cu_at(&cu, s + 1);
+            if (t0 < 0 || t1 < t0 || t1 > M) return RAD_E_SHAPE;
+            const int64_t a_slot = ld_int(slots.dtype, slots.data, s * slots.stride[0]);
+            const int64_t b_slot = ld_int(slots.dtype, slots.data,
+                                          s * slots.stride[0] + (pitch / 2) * sl_c);
+            if (a_slot >= n_slots || b_slot >= n_slots) return RAD_E_SHAPE;
+            if (a_slot >= 0 && (b_slot < 0 || b_slot == a_slot)) return RAD_E_SHAPE;
+            if (verify && a_slot >= 0) {
+                const int64_t na = ld_int(acc_t->dtype, acc_t->data, offlin(acc_t, s));
+                if (na < 1 || na > tmax || (t1 - t0) > tmax) return RAD_E_SHAPE;
+                for (int64_t h = 0; h < H; ++h) {
+                    const float cnt = ((const float*)state.data)[b_slot * st0 + h * st1];
+                    if (!std::isfinite(cnt) || cnt < 0.0f || cnt > (float)tmax ||
+                        cnt != std::floor(cnt) || (cnt > 0.0f && na > (int64_t)cnt))
+                        return RAD_E_SHAPE;
+                }
+            }
+        }
+    }
 
     for (int64_t s = 0; s < n_seqs; ++s) {
         const int64_t t0 = cu_at(&cu, s);
@@ -174,9 +204,12 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
         if (t1 <= t0) continue;
         int64_t na = verify ? ld_int(acc_t->dtype, acc_t->data, offlin(acc_t, s)) : 1;
         if (na < 1) na = 1;
-        if (na > pitch) na = pitch;
+        if (!anchor && na > pitch) na = pitch;
         const int64_t read_slot = ld_int(slots.dtype, slots.data,
-                                         s * slots.stride[0] + (verify ? (na - 1) * sl_c : 0));
+                                         s * slots.stride[0] + ((!anchor && verify) ? (na - 1) * sl_c : 0));
+        const int64_t scratch_slot = anchor
+            ? ld_int(slots.dtype, slots.data, s * slots.stride[0] + (pitch / 2) * sl_c)
+            : -1;
         if (read_slot < 0 || read_slot >= n_slots) continue;
 
         REF_PAR_FOR(H * (t1 - t0) * dv * dk)
@@ -185,11 +218,43 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
             const float dt_b = ldt(&dt_bias, h * dt_bias.stride[0]);
             std::vector<float> S((size_t)(dv * dk));
             std::vector<float> kh((size_t)dk), qh((size_t)dk);
+            auto factor_at = [&](int64_t idx) -> float& {
+                return ((float*)state.data)[scratch_slot * st0 + h * st1 +
+                                            (idx / dk) * st2 + (idx % dk) * st3];
+            };
 
             for (int64_t vi = 0; vi < dv; ++vi)
                 for (int64_t ki = 0; ki < dk; ++ki)
                     S[(size_t)(vi * dk + ki)] =
                         ((const float*)state.data)[read_slot * st0 + h * st1 + vi * st2 + ki * st3];
+
+            if (anchor && verify) {
+                const int64_t cnt = (int64_t)factor_at(0);
+                const int64_t n_rep = cnt > 0 ? std::min<int64_t>(na, cnt) : 0;
+                for (int64_t r = 0; r < n_rep; ++r) {
+                    const int64_t f = 1 + r * fstr;
+                    const float dec = factor_at(f);
+                    if (dec < 0.0f) std::fill(S.begin(), S.end(), 0.0f);
+                    else for (float& sv : S) sv *= dec;
+                    for (int64_t j = 0; j < nh; ++j) {
+                        const int64_t fj = f + 1 + j * fstep;
+                        for (int64_t ki = 0; ki < dk; ++ki) kh[(size_t)ki] = factor_at(fj + ki);
+                        const float beta = factor_at(fj + dk + dv);
+                        for (int64_t vi = 0; vi < dv; ++vi) {
+                            float* row = S.data() + vi * dk;
+                            float sk = 0.0f;
+                            for (int64_t ki = 0; ki < dk; ++ki) sk += row[ki] * kh[(size_t)ki];
+                            const float vv = factor_at(fj + dk + vi);
+                            const float delta = beta * (vv - sk);
+                            for (int64_t ki = 0; ki < dk; ++ki) row[ki] += delta * kh[(size_t)ki];
+                        }
+                    }
+                }
+                for (int64_t vi = 0; vi < dv; ++vi)
+                    for (int64_t ki = 0; ki < dk; ++ki)
+                        ((float*)state.data)[read_slot * st0 + h * st1 + vi * st2 + ki * st3] =
+                            S[(size_t)(vi * dk + ki)];
+            }
 
             for (int64_t t = t0; t < t1; ++t) {
                 const int64_t p = ld_int(pos.dtype, pos.data, t * pos.stride[0]);
@@ -201,6 +266,9 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
                 if (has_lb && g < lb) g = lb;
                 const float decay = std::exp(g);
                 for (float& sv : S) sv *= decay;
+
+                const int64_t rec_base = (anchor && verify) ? (1 + (t - t0) * fstr) : 0;
+                if (anchor && verify) factor_at(rec_base) = (p == 0) ? -1.0f : decay;
 
                 /* N_H sequential Householder rank-1 updates. */
                 for (int64_t j = 0; j < nh; ++j) {
@@ -220,11 +288,18 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
                     const int64_t vb = rowoff(&v, t, H * nh * dv) +
                                        ((h * nh + j) * dv) * laststride(&v);
 
+                    const int64_t fj = (anchor && verify) ? (rec_base + 1 + j * fstep) : 0;
+                    if (anchor && verify) {
+                        for (int64_t ki = 0; ki < dk; ++ki) factor_at(fj + ki) = kh[(size_t)ki];
+                        factor_at(fj + dk + dv) = beta;
+                    }
+
                     for (int64_t vi = 0; vi < dv; ++vi) {
                         float* row = S.data() + vi * dk;
                         float sk = 0.0f;
                         for (int64_t ki = 0; ki < dk; ++ki) sk += row[ki] * kh[(size_t)ki];
                         const float vv = ldt(&v, vb + vi * laststride(&v));
+                        if (anchor && verify) factor_at(fj + dk + vi) = vv;
                         const float delta = beta * (vv - sk);
                         for (int64_t ki = 0; ki < dk; ++ki) row[ki] += delta * kh[(size_t)ki];
                     }
@@ -249,7 +324,7 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
                     stt(&o, ob + vi * laststride(&o), acc);
                 }
 
-                if (verify) {
+                if (!anchor && verify) {
                     const int64_t step_i = t - t0;
                     if (step_i < pitch) {
                         const int64_t w_slot =
@@ -269,6 +344,9 @@ int ref_gdp_recurrence(const RadArgs* a, RadStream) {
                     for (int64_t ki = 0; ki < dk; ++ki)
                         ((float*)state.data)[read_slot * st0 + h * st1 + vi * st2 + ki * st3] =
                             S[(size_t)(vi * dk + ki)];
+                if (anchor) factor_at(0) = 0.0f;
+            } else if (anchor) {
+                factor_at(0) = (float)(t1 - t0);
             }
         }
     }
@@ -341,21 +419,31 @@ int ref_quant_fp8_pow2(const RadArgs* a, RadStream) {
     REF_PAR_FOR(M * n)
     for (int64_t r = 0; r < M; ++r) {
         float am = 0.0f;
-        for (int64_t d = 0; d < n; ++d)
-            am = std::max(am, std::fabs(ldt(&x, r * x.stride[0] + d * x.stride[1])));
-        if (am == 0.0f) {
-            stt(&s, r * s.stride[0], 0.0f);
-            for (int64_t d = 0; d < n; ++d) stt(&q, r * q.stride[0] + d * q.stride[1], 0.0f);
-            continue;
+        for (int64_t d = 0; d < n; ++d) {
+            const float m = std::fabs(ldt(&x, r * x.stride[0] + d * x.stride[1]));
+            if (m > am) am = m;
         }
-        int exponent = 0;
-        const float frac = std::frexp(am * (1.0f / 448.0f), &exponent);
-        const float sc = std::ldexp(1.0f, exponent - (frac == 0.5f));
-        const float inv = 1.0f / sc;
+        float sc = 0.0f;
+        float inv = 0.0f;
+        if (am > 0.0f) {
+            if (std::isfinite(am)) {
+                int exponent = 0;
+                const float frac = std::frexp(am * (1.0f / 448.0f), &exponent);
+                sc = std::ldexp(1.0f, exponent - (frac == 0.5f));
+                inv = 1.0f / sc;
+            } else {
+                sc = am;
+                inv = 0.0f;
+            }
+        }
         stt(&s, r * s.stride[0], sc);
         for (int64_t d = 0; d < n; ++d) {
-            const float v = ldt(&x, r * x.stride[0] + d * x.stride[1]);
-            stt(&q, r * q.stride[0] + d * q.stride[1], std::clamp(v * inv, -448.0f, 448.0f));
+            const float raw = ldt(&x, r * x.stride[0] + d * x.stride[1]);
+            float v = (am > 0.0f) ? (raw * inv) : (std::isnan(raw) ? raw : 0.0f);
+            if (std::isnan(v)) v = std::fabs(v);
+            else if (v > 448.0f) v = 448.0f;
+            else if (v < -448.0f) v = -448.0f;
+            stt(&q, r * q.stride[0] + d * q.stride[1], v);
         }
     }
     return RAD_OK;
@@ -405,7 +493,7 @@ int ref_sparse_mqa_attn(const RadArgs* a, RadStream) {
             float denom = 0.0f;
 
             for (int64_t i = 0; i < cnt; ++i) {
-                const int64_t sl = srow[i];
+                const int64_t sl = srow[i * slots.stride[1]];
                 if (sl < 0 || sl >= n_pages * bs) continue;
                 const int64_t pg = sl / bs, off = sl % bs;
                 const int64_t ko = pg * kp0 + off * kp2;

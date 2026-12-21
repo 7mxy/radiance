@@ -42,10 +42,13 @@ namespace {
 
 /* ==================================================================== libref dlopen helper */
 
-struct RefLib {
+struct KernelLib {
+    const char* soname = nullptr;
     void* handle = nullptr;
     int (*count_fn)(void) = nullptr;
     const RadKernelInfo* (*at_fn)(int) = nullptr;
+
+    explicit KernelLib(const char* so) : soname(so) {}
 
     bool load() {
         if (handle) return true;
@@ -57,12 +60,12 @@ struct RefLib {
             while (pos <= h.size()) {
                 size_t col = h.find(':', pos);
                 std::string dir = (col == std::string::npos) ? h.substr(pos) : h.substr(pos, col - pos);
-                if (!dir.empty()) paths.push_back(dir + "/kernels/libref.so");
+                if (!dir.empty()) paths.push_back(dir + "/kernels/" + soname);
                 if (col == std::string::npos) break;
                 pos = col + 1;
             }
         }
-        paths.push_back("radiance_home/kernels/libref.so");
+        paths.push_back(std::string("radiance_home/kernels/") + soname);
         for (const auto& p : paths) {
             handle = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (handle) break;
@@ -84,7 +87,8 @@ struct RefLib {
     }
 };
 
-RefLib g_ref;
+KernelLib g_ref("libref.so");
+KernelLib g_avx("libavx.so");
 
 uint16_t f32_bf16(float x) {
     uint32_t u = 0;
@@ -113,8 +117,9 @@ RadTensor make_t(void* data, uint32_t dt, std::initializer_list<int64_t> sh) {
     return t;
 }
 
-int call_op(const char* op, std::initializer_list<RadTensor> ts, std::initializer_list<RadParam> ps) {
-    RadLaunchFn fn = g_ref.find(op);
+int call_op_lib(KernelLib& lib, const char* op, std::initializer_list<RadTensor> ts,
+                std::initializer_list<RadParam> ps) {
+    RadLaunchFn fn = lib.find(op);
     if (!fn) return RAD_E_UNSUPPORTED;
     std::vector<RadTensor> tv(ts);
     std::vector<RadParam> pv(ps);
@@ -125,6 +130,10 @@ int call_op(const char* op, std::initializer_list<RadTensor> ts, std::initialize
     a.n_p = (int)pv.size();
     a.world_size = 1;
     return fn(&a, nullptr);
+}
+
+int call_op(const char* op, std::initializer_list<RadTensor> ts, std::initializer_list<RadParam> ps) {
+    return call_op_lib(g_ref, op, ts, ps);
 }
 
 /* ==================================================================== arch meta builders */
@@ -163,9 +172,9 @@ struct NcMeta {
         add("max_position_embeddings", "1048576");
         add("hybrid_layer_pattern", flash ? flash_pat : nano_pat);
         add("residual.wide_residual.num_residuals", "3");
-        add("residual.wide_residual.max_forget_scale", "0.1");
-        add("gdp.n_heads", std::to_string(Hgdp));
-        add("gdp.k_head_dim", "128");
+        add("residual.wide_residual.retention.max_forget", "0.1");
+        add("gdp.n_v_heads", std::to_string(Hgdp));
+        add("gdp.qk_head_dim", "128");
         add("gdp.v_head_dim", "64");
         add("gdp.conv_kernel_size", "4");
         add("gdp.num_householder", "3");
@@ -178,11 +187,11 @@ struct NcMeta {
         add("moe.num_experts_per_tok", "10");
         add("moe.num_shared_experts", "1");
         add("moe.expert_hidden_dim", std::to_string(Dexp));
-        add("moe.latent_dim", std::to_string(Dlat));
+        add("moe.expert_latent_dim", std::to_string(Dlat));
         add("moe.routed_scale", "3.16");
         add("moe.router_bias_space", flash ? "logit" : "score");
         add("moe.experts_fake_quant", "mxfp4");
-        add("activation.clamp_scale", "16.0");
+        add("squared_relu_tanh_clamp_scale", "16.0");
         add("mtp.n_layers", "1");
         add("mtp.depth", "3");
         add("mtp.is_moe", "true");
@@ -248,16 +257,26 @@ TEST(nemochonk_declare_nano_and_flash_world1_and_world4) {
             CHECK_EQ(mdl->n_expert_local, 512 / world);
             CHECK_EQ(mdl->c.router_bias_space, flash ? 1 : 0);
             CHECK_EQ(mdl->c.gdp_has_lb, flash);
+            CHECK_EQ(mdl->c.gdp_n_heads, flash ? 40 : 24);
+            CHECK_EQ(mdl->c.gdp_k_dim, 128);
+            CHECK_EQ(mdl->c.expert_latent_dim, flash ? 1536 : 768);
+            CHECK_NEAR((float)mdl->c.max_forget, 0.1f, 1e-6f);
+            CHECK_NEAR((float)mdl->c.clamp_scale, 16.0f, 1e-6f);
 
-            /* Verify router bias_space and gdp_recurrence has_lower_bound in declared ops. */
-            int n_gdp = 0, n_dsa = 0, n_router = 0, n_mxfp4_moe = 0;
+            /* Verify router bias_space, gdp_recurrence state_form & has_lower_bound,
+             * and moe_z_out all_reduce numel width = expert_latent_dim. */
+            int n_gdp = 0, n_dsa = 0, n_router = 0, n_mxfp4_moe = 0, n_lat_ar = 0;
             for (const auto& op : b.ops) {
                 if (op.op == "gdp_recurrence") {
                     ++n_gdp;
                     int64_t has_lb = -1;
-                    for (const auto& p : op.p)
+                    std::string sf;
+                    for (const auto& p : op.p) {
                         if (p.key == "has_lower_bound") has_lb = p.ival;
+                        if (p.key == "state_form") sf = p.sval;
+                    }
                     CHECK_EQ(has_lb, flash ? 1 : 0);
+                    CHECK_EQ(sf, std::string("per_candidate"));
                 } else if (op.op == "sparse_mqa_attn") {
                     ++n_dsa;
                 } else if (op.op == "router_sigmoid_topk") {
@@ -268,12 +287,21 @@ TEST(nemochonk_declare_nano_and_flash_world1_and_world4) {
                     CHECK_EQ(bs, flash ? 1 : 0);
                 } else if (op.op == "moe_gemm_q") {
                     ++n_mxfp4_moe;
+                } else if (op.op == "all_reduce" && !op.writes.empty() &&
+                           op.writes[0] == mdl->moe_z_out) {
+                    ++n_lat_ar;
+                    int64_t lo = -1, hi = -1;
+                    for (const auto& p : op.p)
+                        if (p.key == "numel") { lo = p.ival; hi = p.ihi; }
+                    CHECK_EQ(lo, mdl->c.expert_latent_dim);
+                    CHECK_EQ(hi, ctx.max_tok * mdl->c.expert_latent_dim);
                 }
             }
             CHECK_EQ(n_gdp, flash ? 40 : 32);
             CHECK_EQ(n_dsa, flash ? 12 : 8);
             CHECK_EQ(n_router, flash ? 36 : 28);
             CHECK_EQ(n_mxfp4_moe, (flash ? 36 : 28) * 2);
+            CHECK_EQ(n_lat_ar, world > 1 ? (flash ? 36 : 28) : 0);
 
             /* Confirm zero vision or MTP mappings were declared. */
             for (const auto& w : b.weights) {
@@ -322,15 +350,32 @@ TEST(nemochonk_declare_mtp_and_probe_nano_vs_flash) {
         CHECK_EQ(saw_sc_norm, !flash);
         CHECK(saw_mtp_exp);
 
-        int n_dsa = 0, n_router = 0, n_ple = 0;
+        int n_dsa = 0, n_router = 0, n_ple = 0, n_gdp_anchor = 0, n_lat_ar = 0;
         for (const auto& op : b.ops) {
             if (op.op == "sparse_mqa_attn") ++n_dsa;
             if (op.op == "router_sigmoid_topk") ++n_router;
             if (op.op == "ple_conv") ++n_ple;
+            if (op.op == "gdp_recurrence") {
+                std::string sf;
+                for (const auto& p : op.p)
+                    if (p.key == "state_form") sf = p.sval;
+                CHECK_EQ(sf, std::string("anchor"));
+                ++n_gdp_anchor;
+            }
+            if (op.op == "all_reduce" && !op.writes.empty() && op.writes[0] == mdl->moe_z_out) {
+                int64_t lo = -1, hi = -1;
+                for (const auto& p : op.p)
+                    if (p.key == "numel") { lo = p.ival; hi = p.ihi; }
+                CHECK_EQ(lo, mdl->c.expert_latent_dim);
+                CHECK_EQ(hi, ctx.max_tok * mdl->c.expert_latent_dim);
+                ++n_lat_ar;
+            }
         }
         CHECK_EQ(n_dsa, (flash ? 12 : 8) + 1);
         CHECK_EQ(n_router, (flash ? 36 : 28) + 1);
         CHECK_EQ(n_ple, (flash ? 40 : 32) * 3);
+        CHECK_EQ(n_gdp_anchor, flash ? 40 : 32);
+        CHECK_EQ(n_lat_ar, (flash ? 36 : 28) + 1);
 
         nemochonk::g_models[1].reset();
     }
@@ -403,7 +448,7 @@ TEST(nemochonk_declare_vision_pixtral_and_probe) {
             CHECK_EQ(n_eattn, 30);
             CHECK_EQ(n_merge, 1);
             CHECK_EQ(n_gelu_tanh, 1);
-            CHECK_EQ(n_scatter, 1);
+            CHECK_EQ(n_scatter, mdl->have_mtp ? 2 : 1);
 
             /* Verify native Mistral wq/wk RoPE row permutation (head_dim=128, half=64):
              * dest row 0 -> src 0, dest row 1 -> src 2, dest row 64 -> src 1, dest row 65 -> src 3. */
@@ -1064,6 +1109,797 @@ TEST(nemochonk_ref_mxfp4_dequant_moe_gemm_parity) {
             const float want = bf16_f32(f32_bf16(acc));
             CHECK_NEAR(bf16_f32(y[(size_t)(m * N + n)]), want, std::max(1e-2f, std::fabs(want) * 1e-2f));
         }
+    }
+}
+
+/* ==================================================================== 8. Review regression tests */
+
+TEST(nemochonk_metadata_validation_rejects_invalid_values) {
+    auto rebuild_kv = [](NcMeta& m) {
+        m.kp.clear(); m.vp.clear();
+        for (size_t i = 0; i < m.k.size(); ++i) {
+            m.kp.push_back(m.k[i].c_str());
+            m.vp.push_back(m.v[i].c_str());
+        }
+        m.meta.n_kv = (int)m.kp.size();
+        m.meta.kv_key = m.kp.data();
+        m.meta.kv_val = m.vp.data();
+    };
+    auto set_kv = [&](NcMeta& m, const char* key, const char* val) {
+        for (size_t i = 0; i < m.k.size(); ++i) {
+            if (m.k[i] == key) { m.v[i] = val; rebuild_kv(m); return; }
+        }
+        m.k.push_back(key);
+        m.v.push_back(val);
+        rebuild_kv(m);
+    };
+
+    /* 1. Invalid gdp.decay.lower_bound (NaN, Inf, trailing junk) */
+    for (const char* bad_lb : { "nan", "inf", "-inf", "-20.0junk", "abc" }) {
+        NcMeta m(true);
+        set_kv(m, "gdp.decay.lower_bound", bad_lb);
+        RadBuilder b{};
+        RadBuildCtx ctx = nc_ctx(0, 1);
+        CHECK_EQ(nemochonk::declare(&b, &m.meta, &ctx), RAD_E_INVAL);
+        nemochonk::g_models[0].reset();
+    }
+
+    /* 2. Unknown moe.router_bias_space */
+    {
+        NcMeta m(false);
+        set_kv(m, "moe.router_bias_space", "bogus_space");
+        RadBuilder b{};
+        RadBuildCtx ctx = nc_ctx(0, 1);
+        CHECK_EQ(nemochonk::declare(&b, &m.meta, &ctx), RAD_E_INVAL);
+        nemochonk::g_models[0].reset();
+    }
+
+    /* 3. Mismatched mtp.dsa.* geometry vs trunk dsa */
+    for (const char* key : { "mtp.dsa.n_heads", "mtp.dsa.head_dim", "mtp.dsa.topk" }) {
+        NcMeta m(false);
+        set_kv(m, key, "999");
+        RadBuilder b{};
+        RadBuildCtx ctx = nc_ctx(0, 1);
+        CHECK_EQ(nemochonk::declare(&b, &m.meta, &ctx), RAD_E_INVAL);
+        nemochonk::g_models[0].reset();
+    }
+}
+
+TEST(nemochonk_gdp_recurrence_engine_anchor_layout_rollback) {
+    /* Verify state_form="anchor" with KVManager's exact width-6 row [A, A, A, B, B, B]
+     * across 2 concurrent sequences, prefill -> verify -> partial rejection -> all rejected ->
+     * all accepted, matching 1-token-at-a-time golden on BOTH libref and libavx. */
+    const int64_t H = 2, dk = 64, dv = 32, nh = 3;
+    const int64_t N_TOK = 14;
+    auto make_seq_inputs = [&](int seed) {
+        struct SeqIn {
+            std::vector<float> q, k, v, adec, b;
+        } in;
+        in.q.resize((size_t)(N_TOK * H * dk));
+        in.k.resize((size_t)(N_TOK * H * nh * dk));
+        in.v.resize((size_t)(N_TOK * H * nh * dv));
+        in.adec.resize((size_t)(N_TOK * H));
+        in.b.resize((size_t)(N_TOK * H * nh));
+        for (size_t i = 0; i < in.q.size(); ++i) in.q[i] = std::sin((float)(seed * 31 + i + 1) * 0.13f);
+        for (size_t i = 0; i < in.k.size(); ++i) in.k[i] = std::cos((float)(seed * 17 + i + 2) * 0.21f);
+        for (size_t i = 0; i < in.v.size(); ++i) in.v[i] = std::sin((float)(seed * 11 + i + 3) * 0.09f);
+        for (size_t i = 0; i < in.adec.size(); ++i) in.adec[i] = 0.4f + 0.15f * (float)((seed + i) % 7);
+        for (size_t i = 0; i < in.b.size(); ++i) in.b[i] = -0.2f + 0.3f * (float)((seed + i) % 5);
+        return in;
+    };
+    const auto s0 = make_seq_inputs(1);
+    const auto s1 = make_seq_inputs(2);
+    std::vector<float> A_log = { 0.9f, 1.7f }, dt_bias = { 0.2f, 0.6f };
+
+    /* Sequence 0 committed token indices:
+     *   prefill [0,1], verify1 [2,3,4,5] -> accept 2 ([2,3]),
+     *   verify2 [6,7,8,9] -> accept 1 ([6]), verify3 [10,11,12,13] -> accept 4 ([10..13]).
+     * Sequence 1 committed token indices:
+     *   prefill [0,1,2], verify1 [3,4,5,6] -> accept 3 ([3,4,5]),
+     *   verify2 [7,8,9,10] -> accept 2 ([7,8]), verify3 [11,12,13] -> accept 3 ([11..13]). */
+    const std::vector<int64_t> gold_s0 = { 0, 1, 2, 3, 6, 10, 11, 12, 13 };
+    const std::vector<int64_t> gold_s1 = { 0, 1, 2, 3, 4, 5, 7, 8, 11, 12, 13 };
+    auto run_golden = [&](const auto& in, const std::vector<int64_t>& idxs,
+                          std::vector<float>& o_out, std::vector<float>& S_out) {
+        S_out.assign((size_t)(2 * H * dv * dk), 0.0f);
+        o_out.assign((size_t)(idxs.size() * H * dv), 0.0f);
+        for (size_t step = 0; step < idxs.size(); ++step) {
+            const int64_t idx = idxs[step];
+            std::vector<int32_t> cu = { 0, 1 }, sl = { 0 }, pos = { (int32_t)step };
+            CHECK_EQ(call_op("gdp_recurrence",
+                             { make_t((void*)(in.q.data() + idx * H * dk), RAD_F32, { 1, H * dk }),
+                               make_t((void*)(in.k.data() + idx * H * nh * dk), RAD_F32, { 1, H * nh * dk }),
+                               make_t((void*)(in.v.data() + idx * H * nh * dv), RAD_F32, { 1, H * nh * dv }),
+                               make_t((void*)(in.adec.data() + idx * H), RAD_F32, { 1, H }),
+                               make_t((void*)(in.b.data() + idx * H * nh), RAD_F32, { 1, H * nh }),
+                               make_t(A_log.data(), RAD_F32, { H }),
+                               make_t(dt_bias.data(), RAD_F32, { H }),
+                               make_t(S_out.data(), RAD_F32, { 2, H, dv, dk }),
+                               make_t(cu.data(), RAD_I32, { 2 }),
+                               make_t(sl.data(), RAD_I32, { 1 }),
+                               make_t(pos.data(), RAD_I32, { 1 }),
+                               make_t(o_out.data() + step * H * dv, RAD_F32, { 1, H * dv }) },
+                             { RAD_INT("M", 1), RAD_INT("n_heads", H), RAD_INT("k_dim", dk),
+                               RAD_INT("v_dim", dv), RAD_INT("num_householder", nh), RAD_INT("seqs", 1),
+                               RAD_INT("has_lower_bound", 1), RAD_F64("lower_bound", -20.0),
+                               RAD_STR("dtype", "f32"), RAD_STR("state_form", "per_candidate") }),
+                     RAD_OK);
+        }
+    };
+    std::vector<float> o_gold0, S_gold0, o_gold1, S_gold1;
+    run_golden(s0, gold_s0, o_gold0, S_gold0);
+    run_golden(s1, gold_s1, o_gold1, S_gold1);
+
+    for (KernelLib* lib : { &g_ref, &g_avx }) {
+        if (!lib->load()) continue;
+        /* KVManager layout for max_seqs=2, state_copies=2 -> n_states=4, span=2:
+         *   seq 0 row: [0, 0, 0, 2, 2, 2]
+         *   seq 1 row: [1, 1, 1, 3, 3, 3] */
+        std::vector<float> S_anc((size_t)(4 * H * dv * dk), 0.0f);
+        std::vector<int32_t> sl_eng = {
+            0, 0, 0, 2, 2, 2,
+            1, 1, 1, 3, 3, 3,
+        };
+
+        auto run_batch = [&](const std::vector<int64_t>& idx0, const std::vector<int32_t>& pos0,
+                             const std::vector<int64_t>& idx1, const std::vector<int32_t>& pos1,
+                             const std::vector<int32_t>* acc_vec,
+                             std::vector<float>& o_out) {
+            const int64_t M = (int64_t)(idx0.size() + idx1.size());
+            std::vector<float> q((size_t)(M * H * dk)), k((size_t)(M * H * nh * dk)),
+                               v((size_t)(M * H * nh * dv)), ad((size_t)(M * H)),
+                               bv((size_t)(M * H * nh));
+            std::vector<int32_t> pos;
+            int64_t r = 0;
+            auto pack = [&](const auto& src, const std::vector<int64_t>& idxs,
+                            const std::vector<int32_t>& ps) {
+                for (size_t i = 0; i < idxs.size(); ++i, ++r) {
+                    const int64_t ix = idxs[i];
+                    std::copy_n(src.q.data() + ix * H * dk, H * dk, q.data() + r * H * dk);
+                    std::copy_n(src.k.data() + ix * H * nh * dk, H * nh * dk, k.data() + r * H * nh * dk);
+                    std::copy_n(src.v.data() + ix * H * nh * dv, H * nh * dv, v.data() + r * H * nh * dv);
+                    std::copy_n(src.adec.data() + ix * H, H, ad.data() + r * H);
+                    std::copy_n(src.b.data() + ix * H * nh, H * nh, bv.data() + r * H * nh);
+                    pos.push_back(ps[i]);
+                }
+            };
+            pack(s0, idx0, pos0);
+            pack(s1, idx1, pos1);
+            std::vector<int32_t> cu = { 0, (int32_t)idx0.size(), (int32_t)M };
+            o_out.assign((size_t)(M * H * dv), 0.0f);
+            RadTensor acc_t{};
+            if (acc_vec) acc_t = make_t((void*)acc_vec->data(), RAD_I32, { 2 });
+            if (acc_vec) {
+                CHECK_EQ(call_op_lib(*lib, "gdp_recurrence",
+                                     { make_t(q.data(), RAD_F32, { M, H * dk }),
+                                       make_t(k.data(), RAD_F32, { M, H * nh * dk }),
+                                       make_t(v.data(), RAD_F32, { M, H * nh * dv }),
+                                       make_t(ad.data(), RAD_F32, { M, H }),
+                                       make_t(bv.data(), RAD_F32, { M, H * nh }),
+                                       make_t(A_log.data(), RAD_F32, { H }),
+                                       make_t(dt_bias.data(), RAD_F32, { H }),
+                                       make_t(S_anc.data(), RAD_F32, { 4, H, dv, dk }),
+                                       make_t(cu.data(), RAD_I32, { 3 }),
+                                       make_t(sl_eng.data(), RAD_I32, { 2, 6 }),
+                                       make_t(pos.data(), RAD_I32, { M }),
+                                       make_t(o_out.data(), RAD_F32, { M, H * dv }),
+                                       acc_t },
+                                     { RAD_INT("M", M), RAD_INT("n_heads", H), RAD_INT("k_dim", dk),
+                                       RAD_INT("v_dim", dv), RAD_INT("num_householder", nh),
+                                       RAD_INT("seqs", 2), RAD_INT("has_lower_bound", 1),
+                                       RAD_F64("lower_bound", -20.0), RAD_STR("dtype", "f32"),
+                                       RAD_STR("state_form", "anchor") }),
+                         RAD_OK);
+            } else {
+                CHECK_EQ(call_op_lib(*lib, "gdp_recurrence",
+                                     { make_t(q.data(), RAD_F32, { M, H * dk }),
+                                       make_t(k.data(), RAD_F32, { M, H * nh * dk }),
+                                       make_t(v.data(), RAD_F32, { M, H * nh * dv }),
+                                       make_t(ad.data(), RAD_F32, { M, H }),
+                                       make_t(bv.data(), RAD_F32, { M, H * nh }),
+                                       make_t(A_log.data(), RAD_F32, { H }),
+                                       make_t(dt_bias.data(), RAD_F32, { H }),
+                                       make_t(S_anc.data(), RAD_F32, { 4, H, dv, dk }),
+                                       make_t(cu.data(), RAD_I32, { 3 }),
+                                       make_t(sl_eng.data(), RAD_I32, { 2, 6 }),
+                                       make_t(pos.data(), RAD_I32, { M }),
+                                       make_t(o_out.data(), RAD_F32, { M, H * dv }) },
+                                     { RAD_INT("M", M), RAD_INT("n_heads", H), RAD_INT("k_dim", dk),
+                                       RAD_INT("v_dim", dv), RAD_INT("num_householder", nh),
+                                       RAD_INT("seqs", 2), RAD_INT("has_lower_bound", 1),
+                                       RAD_F64("lower_bound", -20.0), RAD_STR("dtype", "f32"),
+                                       RAD_STR("state_form", "anchor") }),
+                         RAD_OK);
+            }
+        };
+
+        std::vector<float> o_pf, o_v1, o_v2, o_v3, o_v4;
+        /* Step 1: Prefill (no accepted operand -> commits A, clears B[0]=0). */
+        run_batch({ 0, 1 }, { 0, 1 }, { 0, 1, 2 }, { 0, 1, 2 }, nullptr, o_pf);
+
+        /* Step 2: Verify 1 after prefill (acc={1, 1}, B[0]==0 -> replays 0). */
+        std::vector<int32_t> acc1 = { 1, 1 };
+        run_batch({ 2, 3, 4, 5 }, { 2, 3, 4, 5 }, { 3, 4, 5, 6 }, { 3, 4, 5, 6 }, &acc1, o_v1);
+
+        /* Step 3: Verify 2 after partial rejection (seq0 acc=2, seq1 acc=3). */
+        std::vector<int32_t> acc2 = { 2, 3 };
+        run_batch({ 6, 7, 8, 9 }, { 4, 5, 6, 7 }, { 7, 8, 9, 10 }, { 6, 7, 8, 9 }, &acc2, o_v2);
+
+        /* Step 4: Verify 3 after seq0 rejects all drafts (acc=1) and seq1 accepts 2 (acc=2). */
+        std::vector<int32_t> acc3 = { 1, 2 };
+        run_batch({ 10, 11, 12, 13 }, { 5, 6, 7, 8 }, { 11, 12, 13 }, { 8, 9, 10 }, &acc3, o_v3);
+
+        /* Step 5: Finalize all accepted tokens (seq0 acc=4, seq1 acc=3) so anchor slots hold
+         * the exact final state matching S_gold0 and S_gold1. */
+        std::vector<int32_t> acc4 = { 4, 3 };
+        run_batch({ 0 }, { 9 }, { 0 }, { 11 }, &acc4, o_v4);
+
+        const int64_t row_w = H * dv;
+        for (int64_t i = 0; i < 2 * row_w; ++i)
+            CHECK_NEAR(o_pf[(size_t)i], o_gold0[(size_t)i], 1e-5f);
+        for (int64_t i = 0; i < 3 * row_w; ++i)
+            CHECK_NEAR(o_pf[(size_t)(2 * row_w + i)], o_gold1[(size_t)i], 1e-5f);
+        for (int64_t i = 0; i < 2 * row_w; ++i)
+            CHECK_NEAR(o_v1[(size_t)i], o_gold0[(size_t)(2 * row_w + i)], 1e-5f);
+        for (int64_t i = 0; i < 3 * row_w; ++i)
+            CHECK_NEAR(o_v1[(size_t)(4 * row_w + i)], o_gold1[(size_t)(3 * row_w + i)], 1e-5f);
+        for (int64_t i = 0; i < 1 * row_w; ++i)
+            CHECK_NEAR(o_v2[(size_t)i], o_gold0[(size_t)(4 * row_w + i)], 1e-5f);
+        for (int64_t i = 0; i < 2 * row_w; ++i)
+            CHECK_NEAR(o_v2[(size_t)(4 * row_w + i)], o_gold1[(size_t)(6 * row_w + i)], 1e-5f);
+        for (int64_t i = 0; i < 4 * row_w; ++i)
+            CHECK_NEAR(o_v3[(size_t)i], o_gold0[(size_t)(5 * row_w + i)], 1e-5f);
+        for (int64_t i = 0; i < 3 * row_w; ++i)
+            CHECK_NEAR(o_v3[(size_t)(4 * row_w + i)], o_gold1[(size_t)(8 * row_w + i)], 1e-5f);
+
+        const int64_t S_elems = H * dv * dk;
+        for (int64_t i = 0; i < S_elems; ++i) {
+            CHECK_NEAR(S_anc[(size_t)(0 * S_elems + i)], S_gold0[(size_t)i], 1e-5f);
+            CHECK_NEAR(S_anc[(size_t)(1 * S_elems + i)], S_gold1[(size_t)i], 1e-5f);
+        }
+    }
+}
+
+TEST(nemochonk_quant_fp8_pow2_nan_and_inf_parity) {
+    const int64_t M = 3, n = 4;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    /* Row 0: finite + NaN; Row 1: zeros + NaN; Row 2: finite + Inf */
+    std::vector<float> x = {
+        1.0f, qnan, -2.0f, 0.5f,
+        0.0f, qnan,  0.0f, 0.0f,
+        1.0f, pinf, -2.0f, 0.0f,
+    };
+    std::vector<uint8_t> q_ref((size_t)(M * n)), q_avx((size_t)(M * n));
+    std::vector<float> s_ref((size_t)M), s_avx((size_t)M);
+
+    CHECK_EQ(call_op_lib(g_ref, "quant_fp8_pow2",
+                         { make_t(x.data(), RAD_F32, { M, n }),
+                           make_t(q_ref.data(), RAD_F8E4M3, { M, n }),
+                           make_t(s_ref.data(), RAD_F32, { M, 1 }) },
+                         { RAD_INT("M", M), RAD_INT("n", n), RAD_STR("dtype", "f32") }),
+             RAD_OK);
+
+    /* NaN elements must always produce E4M3 NaN (0x7F); row 0 scale comes from finite max (2.0). */
+    CHECK_NEAR(s_ref[0], std::ldexp(1.0f, -7), 1e-9f);
+    CHECK_EQ(q_ref[1], (uint8_t)0x7fu);
+    CHECK_EQ(s_ref[1], 0.0f);
+    CHECK_EQ(q_ref[4], (uint8_t)0x00u);
+    CHECK_EQ(q_ref[5], (uint8_t)0x7fu);
+    CHECK(std::isinf(s_ref[2]));
+    CHECK_EQ(q_ref[9], (uint8_t)0x7fu);
+
+    if (g_avx.load()) {
+        CHECK_EQ(call_op_lib(g_avx, "quant_fp8_pow2",
+                             { make_t(x.data(), RAD_F32, { M, n }),
+                               make_t(q_avx.data(), RAD_F8E4M3, { M, n }),
+                               make_t(s_avx.data(), RAD_F32, { M, 1 }) },
+                             { RAD_INT("M", M), RAD_INT("n", n), RAD_STR("dtype", "f32") }),
+                 RAD_OK);
+        for (size_t i = 0; i < q_ref.size(); ++i) CHECK_EQ(q_avx[i], q_ref[i]);
+        for (int64_t r = 0; r < M; ++r) {
+            if (std::isinf(s_ref[(size_t)r])) CHECK(std::isinf(s_avx[(size_t)r]));
+            else CHECK_NEAR(s_avx[(size_t)r], s_ref[(size_t)r], 1e-9f);
+        }
+    }
+}
+
+TEST(nemochonk_router_bias_space_invalid_rejected_across_backends) {
+    std::vector<float> logits = { 0.0f, 1.0f, 2.0f, 3.0f };
+    std::vector<float> bias   = { 0.0f, 0.0f, 0.0f, 0.0f };
+    std::vector<int32_t> ids(1, -1);
+    std::vector<float> w(1, 0.0f);
+    for (KernelLib* lib : { &g_ref, &g_avx }) {
+        if (!lib->load()) continue;
+        for (int64_t bad : { (int64_t)-1, (int64_t)2, (int64_t)99 }) {
+            CHECK_EQ(call_op_lib(*lib, "router_sigmoid_topk",
+                                 { make_t(logits.data(), RAD_F32, { 1, 4 }),
+                                   make_t(bias.data(), RAD_F32, { 4 }),
+                                   make_t(ids.data(), RAD_I32, { 1, 1 }),
+                                   make_t(w.data(), RAD_F32, { 1, 1 }) },
+                                 { RAD_INT("M", 1), RAD_INT("n_expert", 4), RAD_INT("top_k", 1),
+                                   RAD_INT("norm", 1), RAD_F64("route_scale", 3.16),
+                                   RAD_STR("dtype", "f32"), RAD_INT("bias_space", bad) }),
+                     RAD_E_SHAPE);
+        }
+    }
+}
+
+TEST(nemochonk_sparse_mqa_noncontiguous_slots_stride1) {
+    const int64_t M = 2, H = 2, D = 8, bs = 4, pages = 2, max_sel = 3;
+    std::vector<float> q((size_t)(M * H * D)), kv((size_t)(pages * 1 * bs * 2 * D));
+    for (size_t i = 0; i < q.size(); ++i) q[i] = std::sin((float)(i + 1) * 0.23f);
+    for (size_t i = 0; i < kv.size(); ++i) kv[i] = std::cos((float)(i + 3) * 0.17f);
+
+    /* Contiguous slots: row 0 = {0, 3, 5}, row 1 = {1, 4, 6} */
+    std::vector<int32_t> slots_contig = { 0, 3, 5, 1, 4, 6 };
+    /* Strided slots with stride[1] = 2 and sentinel -999 in between */
+    std::vector<int32_t> slots_strided = {
+        0, -999, 3, -999, 5, -999, -999,
+        1, -999, 4, -999, 6, -999, -999,
+    };
+    RadTensor sl_st{};
+    sl_st.data = slots_strided.data();
+    sl_st.dtype = RAD_I32;
+    sl_st.rank = 2;
+    sl_st.shape[0] = M; sl_st.shape[1] = max_sel;
+    sl_st.stride[0] = 7; sl_st.stride[1] = 2;
+
+    std::vector<int32_t> len = { 3, 3 };
+    std::vector<float> o_contig((size_t)(M * H * D), 0.0f);
+    CHECK_EQ(call_op("sparse_mqa_attn",
+                     { make_t(q.data(), RAD_F32, { M, H * D }),
+                       make_t(kv.data(), RAD_F32, { pages, 1, bs, 2 * D }),
+                       make_t(slots_contig.data(), RAD_I32, { M, max_sel }),
+                       make_t(len.data(), RAD_I32, { M }),
+                       make_t(o_contig.data(), RAD_F32, { M, H * D }) },
+                     { RAD_INT("M", M), RAD_INT("n_head", H), RAD_INT("head_dim", D),
+                       RAD_INT("max_sel", max_sel), RAD_INT("block_size", bs),
+                       RAD_F64("scale", 1.0 / std::sqrt((double)D)),
+                       RAD_STR("dtype", "f32"), RAD_STR("kv_dtype", "f32") }),
+             RAD_OK);
+
+    for (KernelLib* lib : { &g_ref, &g_avx }) {
+        if (!lib->load()) continue;
+        std::vector<float> o_st((size_t)(M * H * D), 0.0f);
+        CHECK_EQ(call_op_lib(*lib, "sparse_mqa_attn",
+                             { make_t(q.data(), RAD_F32, { M, H * D }),
+                               make_t(kv.data(), RAD_F32, { pages, 1, bs, 2 * D }),
+                               sl_st,
+                               make_t(len.data(), RAD_I32, { M }),
+                               make_t(o_st.data(), RAD_F32, { M, H * D }) },
+                             { RAD_INT("M", M), RAD_INT("n_head", H), RAD_INT("head_dim", D),
+                               RAD_INT("max_sel", max_sel), RAD_INT("block_size", bs),
+                               RAD_F64("scale", 1.0 / std::sqrt((double)D)),
+                               RAD_STR("dtype", "f32"), RAD_STR("kv_dtype", "f32") }),
+                 RAD_OK);
+        for (size_t i = 0; i < o_contig.size(); ++i)
+            CHECK_NEAR(o_st[i], o_contig[i], 1e-5f);
+    }
+}
+
+TEST(nemochonk_pixtral_vision_forward_parity_and_step_dispatch) {
+    /* 1. End-to-end numerical parity of PixtralVision ops on libref:
+     *    1-layer tiny ViT (4x4 patches = 16 patches -> 2x2 merge -> 4 tokens),
+     *    width=16, heads=2, hd=8, ff=16, embd=12, theta=10000.0, verifying that
+     *    Mistral interleaved wq/wk permutation + pixtral_rope + attn_dense +
+     *    pixtral_merge + merger + gelu_tanh adapter matches direct closed-form FP32! */
+    const int64_t GH = 4, GW = 4, P = GH * GW, merge = 2, R = P / (merge * merge);
+    const int64_t W = 16, H = 2, HD = 8, FF = 16, D = 12, PD = 12;
+    const float theta = 10000.0f, eps = 1e-5f;
+
+    auto mk_f32 = [](size_t n, int seed, float sc = 0.25f) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i)
+            v[i] = sc * std::sin((float)(seed * 19 + i + 1) * 0.31f);
+        return v;
+    };
+    auto to_bf16 = [](const std::vector<float>& a) {
+        std::vector<uint16_t> b(a.size());
+        for (size_t i = 0; i < a.size(); ++i) b[i] = f32_bf16(a[i]);
+        return b;
+    };
+
+    const auto pixels_f = mk_f32((size_t)(P * PD), 1, 0.5f);
+    const auto w_patch_f = mk_f32((size_t)(W * PD), 2, 0.2f);
+    const auto w_pre_f   = mk_f32((size_t)W, 3, 0.5f);
+    const auto w_n1_f    = mk_f32((size_t)W, 4, 0.5f);
+    const auto w_wq_inter_f = mk_f32((size_t)(W * W), 5, 0.2f);
+    const auto w_wk_inter_f = mk_f32((size_t)(W * W), 6, 0.2f);
+    const auto w_wv_f    = mk_f32((size_t)(W * W), 7, 0.2f);
+    const auto w_wo_f    = mk_f32((size_t)(W * W), 8, 0.2f);
+    const auto w_n2_f    = mk_f32((size_t)W, 9, 0.5f);
+    const auto w_gu_f    = mk_f32((size_t)(2 * FF * W), 10, 0.2f);
+    const auto w_down_f  = mk_f32((size_t)(W * FF), 11, 0.2f);
+    const auto w_post_f  = mk_f32((size_t)W, 12, 0.5f);
+    const auto w_mrg_f   = mk_f32((size_t)(W * 4 * W), 13, 0.15f);
+    const auto w_l1_f    = mk_f32((size_t)(D * W), 14, 0.2f);
+    const auto w_l2_f    = mk_f32((size_t)(D * D), 15, 0.2f);
+
+    /* Apply the exact same Mistral complex-interleaved -> half-split row permutation
+     * that PixtralVision::declare emits via RAD_MAP_ROWS for wq and wk. */
+    std::vector<float> w_qkv_perm((size_t)(3 * W * W));
+    for (int64_t r = 0; r < W; ++r) {
+        const int64_t head = r / HD, d = r % HD;
+        const int64_t src_r = head * HD + (d < HD / 2 ? 2 * d : 2 * (d - HD / 2) + 1);
+        std::copy_n(w_wq_inter_f.data() + src_r * W, W, w_qkv_perm.data() + r * W);
+        std::copy_n(w_wk_inter_f.data() + src_r * W, W, w_qkv_perm.data() + (W + r) * W);
+        std::copy_n(w_wv_f.data() + r * W, W, w_qkv_perm.data() + (2 * W + r) * W);
+    }
+
+    /* Coordinates [4, P] = (row, col, seg_h, seg_w) */
+    std::vector<int32_t> coord((size_t)(4 * P));
+    for (int64_t r = 0; r < GH; ++r)
+        for (int64_t c = 0; c < GW; ++c) {
+            const int64_t idx = r * GW + c;
+            coord[(size_t)(0 * P + idx)] = (int32_t)r;
+            coord[(size_t)(1 * P + idx)] = (int32_t)c;
+            coord[(size_t)(2 * P + idx)] = (int32_t)GH;
+            coord[(size_t)(3 * P + idx)] = (int32_t)GW;
+        }
+    std::vector<int32_t> cu = { 0, (int32_t)P };
+
+    /* Run libref ops mirroring PixtralVision::step() */
+    auto pixels = to_bf16(pixels_f);
+    auto wp = to_bf16(w_patch_f), wpre = to_bf16(w_pre_f), wn1 = to_bf16(w_n1_f);
+    auto wqkv = to_bf16(w_qkv_perm), wwo = to_bf16(w_wo_f), wn2 = to_bf16(w_n2_f);
+    auto wgu = to_bf16(w_gu_f), wdn = to_bf16(w_down_f), wpost = to_bf16(w_post_f);
+    auto wmrg = to_bf16(w_mrg_f), wl1 = to_bf16(w_l1_f), wl2 = to_bf16(w_l2_f);
+
+    std::vector<uint16_t> x(P * W), h(P * W), qkv(P * 3 * W), att(P * W), o(P * W);
+    std::vector<uint16_t> gu(P * 2 * FF), ffn(P * FF), packed(R * 4 * W), merged(R * W);
+    std::vector<uint16_t> proj(R * D), out(R * D);
+
+    CHECK_EQ(call_op("gemm_nt", { make_t(pixels.data(), RAD_BF16, { P, PD }),
+                                  make_t(wp.data(), RAD_BF16, { W, PD }),
+                                  make_t(x.data(), RAD_BF16, { P, W }) },
+                     { RAD_INT("M", P), RAD_INT("N", W), RAD_INT("K", PD), RAD_STR("dtype", "bf16") }), RAD_OK);
+    auto run_norm = [&](std::vector<uint16_t>& src, std::vector<uint16_t>& w, std::vector<uint16_t>& dst) {
+        CHECK_EQ(call_op("rmsnorm_p", { make_t(src.data(), RAD_BF16, { P, W }),
+                                        make_t(dst.data(), RAD_BF16, { P, W }) },
+                         { RAD_INT("M", P), RAD_INT("n", W), RAD_F64("eps", eps), RAD_STR("dtype", "bf16") }), RAD_OK);
+        CHECK_EQ(call_op("mul_weight", { make_t(dst.data(), RAD_BF16, { P, W }),
+                                         make_t(w.data(), RAD_BF16, { W }),
+                                         make_t(dst.data(), RAD_BF16, { P, W }) },
+                         { RAD_INT("M", P), RAD_INT("n", W), RAD_STR("dtype", "bf16") }), RAD_OK);
+    };
+    run_norm(x, wpre, x);
+    run_norm(x, wn1, h);
+    CHECK_EQ(call_op("gemm_nt", { make_t(h.data(), RAD_BF16, { P, W }),
+                                  make_t(wqkv.data(), RAD_BF16, { 3 * W, W }),
+                                  make_t(qkv.data(), RAD_BF16, { P, 3 * W }) },
+                     { RAD_INT("M", P), RAD_INT("N", 3 * W), RAD_INT("K", W), RAD_STR("dtype", "bf16") }), RAD_OK);
+    CHECK_EQ(call_op("pixtral_rope", { make_t(qkv.data(), RAD_BF16, { P, 3 * W }),
+                                       make_t(coord.data(), RAD_I32, { 2, P }) },
+                     { RAD_INT("M", P), RAD_INT("head_dim", HD), RAD_INT("n_head", H),
+                       RAD_F64("theta", theta), RAD_STR("dtype", "bf16") }), RAD_OK);
+    RadTensor q_v = make_t(qkv.data(), RAD_BF16, { P, W }); q_v.stride[0] = 3 * W;
+    RadTensor k_v = make_t(qkv.data() + W, RAD_BF16, { P, W }); k_v.stride[0] = 3 * W;
+    RadTensor v_v = make_t(qkv.data() + 2 * W, RAD_BF16, { P, W }); v_v.stride[0] = 3 * W;
+    CHECK_EQ(call_op("attn_dense", { q_v, k_v, v_v, make_t(cu.data(), RAD_I32, { 2 }),
+                                     make_t(att.data(), RAD_BF16, { P, W }) },
+                     { RAD_INT("M", P), RAD_INT("head_dim", HD), RAD_INT("gqa", 1),
+                       RAD_INT("causal", 0), RAD_INT("max_seqlen", P),
+                       RAD_F64("scale", 1.0 / std::sqrt((double)HD)), RAD_STR("dtype", "bf16") }), RAD_OK);
+    CHECK_EQ(call_op("gemm_nt", { make_t(att.data(), RAD_BF16, { P, W }),
+                                  make_t(wwo.data(), RAD_BF16, { W, W }),
+                                  make_t(o.data(), RAD_BF16, { P, W }) },
+                     { RAD_INT("M", P), RAD_INT("N", W), RAD_INT("K", W), RAD_STR("dtype", "bf16") }), RAD_OK);
+    CHECK_EQ(call_op("add", { make_t(x.data(), RAD_BF16, { P, W }),
+                              make_t(o.data(), RAD_BF16, { P, W }),
+                              make_t(x.data(), RAD_BF16, { P, W }) },
+                     { RAD_INT("M", P), RAD_INT("n", W), RAD_STR("dtype", "bf16") }), RAD_OK);
+    run_norm(x, wn2, h);
+    CHECK_EQ(call_op("gemm_nt", { make_t(h.data(), RAD_BF16, { P, W }),
+                                  make_t(wgu.data(), RAD_BF16, { 2 * FF, W }),
+                                  make_t(gu.data(), RAD_BF16, { P, 2 * FF }) },
+                     { RAD_INT("M", P), RAD_INT("N", 2 * FF), RAD_INT("K", W), RAD_STR("dtype", "bf16") }), RAD_OK);
+    RadTensor g_v = make_t(gu.data(), RAD_BF16, { P, FF }); g_v.stride[0] = 2 * FF;
+    RadTensor u_v = make_t(gu.data() + FF, RAD_BF16, { P, FF }); u_v.stride[0] = 2 * FF;
+    CHECK_EQ(call_op("silu", { g_v, g_v },
+                     { RAD_INT("M", P), RAD_INT("n", FF), RAD_STR("dtype", "bf16") }), RAD_OK);
+    CHECK_EQ(call_op("mul", { g_v, u_v, make_t(ffn.data(), RAD_BF16, { P, FF }) },
+                     { RAD_INT("M", P), RAD_INT("n", FF), RAD_STR("dtype", "bf16") }), RAD_OK);
+    CHECK_EQ(call_op("gemm_nt", { make_t(ffn.data(), RAD_BF16, { P, FF }),
+                                  make_t(wdn.data(), RAD_BF16, { W, FF }),
+                                  make_t(o.data(), RAD_BF16, { P, W }) },
+                     { RAD_INT("M", P), RAD_INT("N", W), RAD_INT("K", FF), RAD_STR("dtype", "bf16") }), RAD_OK);
+    CHECK_EQ(call_op("add", { make_t(x.data(), RAD_BF16, { P, W }),
+                              make_t(o.data(), RAD_BF16, { P, W }),
+                              make_t(x.data(), RAD_BF16, { P, W }) },
+                     { RAD_INT("M", P), RAD_INT("n", W), RAD_STR("dtype", "bf16") }), RAD_OK);
+    run_norm(x, wpost, h);
+    CHECK_EQ(call_op("pixtral_merge", { make_t(h.data(), RAD_BF16, { P, W }),
+                                        make_t(coord.data(), RAD_I32, { 4, P }),
+                                        make_t(packed.data(), RAD_BF16, { R, 4 * W }) },
+                     { RAD_INT("M", P), RAD_INT("n", W), RAD_INT("merge", merge), RAD_STR("dtype", "bf16") }), RAD_OK);
+    CHECK_EQ(call_op("gemm_nt", { make_t(packed.data(), RAD_BF16, { R, 4 * W }),
+                                  make_t(wmrg.data(), RAD_BF16, { W, 4 * W }),
+                                  make_t(merged.data(), RAD_BF16, { R, W }) },
+                     { RAD_INT("M", R), RAD_INT("N", W), RAD_INT("K", 4 * W), RAD_STR("dtype", "bf16") }), RAD_OK);
+    CHECK_EQ(call_op("gemm_nt", { make_t(merged.data(), RAD_BF16, { R, W }),
+                                  make_t(wl1.data(), RAD_BF16, { D, W }),
+                                  make_t(proj.data(), RAD_BF16, { R, D }) },
+                     { RAD_INT("M", R), RAD_INT("N", D), RAD_INT("K", W), RAD_STR("dtype", "bf16") }), RAD_OK);
+    CHECK_EQ(call_op("gelu_tanh", { make_t(proj.data(), RAD_BF16, { R, D }),
+                                    make_t(proj.data(), RAD_BF16, { R, D }) },
+                     { RAD_INT("M", R), RAD_INT("n", D), RAD_STR("dtype", "bf16") }), RAD_OK);
+    CHECK_EQ(call_op("gemm_nt", { make_t(proj.data(), RAD_BF16, { R, D }),
+                                  make_t(wl2.data(), RAD_BF16, { D, D }),
+                                  make_t(out.data(), RAD_BF16, { R, D }) },
+                     { RAD_INT("M", R), RAD_INT("N", D), RAD_INT("K", D), RAD_STR("dtype", "bf16") }), RAD_OK);
+
+    /* Independent closed-form FP32 reference using Mistral's NATIVE complex interleaved 2D RoPE
+     * directly on unpermuted w_wq_inter_f / w_wk_inter_f! */
+    auto mm_f32 = [](const std::vector<float>& A, const std::vector<float>& B,
+                     int64_t M_, int64_t N_, int64_t K_) {
+        std::vector<float> C((size_t)(M_ * N_), 0.0f);
+        for (int64_t m = 0; m < M_; ++m)
+            for (int64_t n = 0; n < N_; ++n) {
+                float s = 0.0f;
+                for (int64_t k = 0; k < K_; ++k) s += A[(size_t)(m * K_ + k)] * B[(size_t)(n * K_ + k)];
+                C[(size_t)(m * N_ + n)] = s;
+            }
+        return C;
+    };
+    auto rms_f32 = [&](const std::vector<float>& A, const std::vector<float>& g_, int64_t M_, int64_t N_) {
+        std::vector<float> Y((size_t)(M_ * N_));
+        for (int64_t m = 0; m < M_; ++m) {
+            float ss = 0.0f;
+            for (int64_t n = 0; n < N_; ++n) ss += A[(size_t)(m * N_ + n)] * A[(size_t)(m * N_ + n)];
+            const float inv = 1.0f / std::sqrt(ss / (float)N_ + eps);
+            for (int64_t n = 0; n < N_; ++n) Y[(size_t)(m * N_ + n)] = A[(size_t)(m * N_ + n)] * inv * g_[(size_t)n];
+        }
+        return Y;
+    };
+    auto xr = rms_f32(mm_f32(pixels_f, w_patch_f, P, W, PD), w_pre_f, P, W);
+    auto hr = rms_f32(xr, w_n1_f, P, W);
+    auto qr = mm_f32(hr, w_wq_inter_f, P, W, W);
+    auto kr = mm_f32(hr, w_wk_inter_f, P, W, W);
+    auto vr = mm_f32(hr, w_wv_f, P, W, W);
+    /* Mistral interleaved 2D axial RoPE: even pair index -> row freq, odd pair index -> col freq. */
+    for (int64_t p = 0; p < P; ++p) {
+        const float py = (float)coord[(size_t)(0 * P + p)];
+        const float px = (float)coord[(size_t)(1 * P + p)];
+        for (int64_t hh = 0; hh < H; ++hh) {
+            for (int64_t pair = 0; pair < HD / 2; ++pair) {
+                const int64_t f_idx = (pair & 1) ? pair - 1 : pair;
+                const float freq = std::pow(theta, -(float)(2 * f_idx) / (float)HD);
+                const float ang = ((pair & 1) ? px : py) * freq;
+                const float cs = std::cos(ang), sn = std::sin(ang);
+                const size_t i0 = (size_t)(p * W + hh * HD + 2 * pair);
+                const float q0 = qr[i0], q1 = qr[i0 + 1];
+                qr[i0] = q0 * cs - q1 * sn; qr[i0 + 1] = q0 * sn + q1 * cs;
+                const float k0 = kr[i0], k1 = kr[i0 + 1];
+                kr[i0] = k0 * cs - k1 * sn; kr[i0 + 1] = k0 * sn + k1 * cs;
+            }
+        }
+    }
+    std::vector<float> attr((size_t)(P * W), 0.0f);
+    const float sc = 1.0f / std::sqrt((float)HD);
+    for (int64_t hh = 0; hh < H; ++hh) {
+        for (int64_t qi = 0; qi < P; ++qi) {
+            std::vector<float> scores((size_t)P);
+            float mx = -1e30f;
+            for (int64_t ki = 0; ki < P; ++ki) {
+                float d = 0.0f;
+                for (int64_t j = 0; j < HD; ++j)
+                    d += qr[(size_t)(qi * W + hh * HD + j)] * kr[(size_t)(ki * W + hh * HD + j)];
+                scores[(size_t)ki] = d * sc;
+                mx = std::max(mx, scores[(size_t)ki]);
+            }
+            float den = 0.0f;
+            for (int64_t ki = 0; ki < P; ++ki) { scores[(size_t)ki] = std::exp(scores[(size_t)ki] - mx); den += scores[(size_t)ki]; }
+            for (int64_t ki = 0; ki < P; ++ki)
+                for (int64_t j = 0; j < HD; ++j)
+                    attr[(size_t)(qi * W + hh * HD + j)] += (scores[(size_t)ki] / den) * vr[(size_t)(ki * W + hh * HD + j)];
+        }
+    }
+    auto or1 = mm_f32(attr, w_wo_f, P, W, W);
+    for (size_t i = 0; i < xr.size(); ++i) xr[i] += or1[i];
+    hr = rms_f32(xr, w_n2_f, P, W);
+    auto gur = mm_f32(hr, w_gu_f, P, 2 * FF, W);
+    std::vector<float> ffnr((size_t)(P * FF));
+    for (int64_t p = 0; p < P; ++p)
+        for (int64_t f = 0; f < FF; ++f) {
+            const float g = gur[(size_t)(p * 2 * FF + f)];
+            const float u = gur[(size_t)(p * 2 * FF + FF + f)];
+            ffnr[(size_t)(p * FF + f)] = (g / (1.0f + std::exp(-g))) * u;
+        }
+    auto or2 = mm_f32(ffnr, w_down_f, P, W, FF);
+    for (size_t i = 0; i < xr.size(); ++i) xr[i] += or2[i];
+    hr = rms_f32(xr, w_post_f, P, W);
+    /* Channel-major 2x2 Pixtral merge: [c, dr, dc] order */
+    std::vector<float> packr((size_t)(R * 4 * W), 0.0f);
+    for (int64_t br = 0; br < GH / 2; ++br)
+        for (int64_t bc = 0; bc < GW / 2; ++bc) {
+            const int64_t dst = br * (GW / 2) + bc;
+            for (int64_t c = 0; c < W; ++c)
+                for (int64_t dr = 0; dr < 2; ++dr)
+                    for (int64_t dc = 0; dc < 2; ++dc) {
+                        const int64_t src = (br * 2 + dr) * GW + (bc * 2 + dc);
+                        packr[(size_t)(dst * 4 * W + c * 4 + dr * 2 + dc)] = hr[(size_t)(src * W + c)];
+                    }
+        }
+    auto mrgr = mm_f32(packr, w_mrg_f, R, W, 4 * W);
+    auto prjr = mm_f32(mrgr, w_l1_f, R, D, W);
+    const float kS2Pi = std::sqrt(2.0f / 3.14159265358979323846f);
+    for (float& v : prjr) v = 0.5f * v * (1.0f + std::tanh(kS2Pi * (v + 0.044715f * v * v * v)));
+    auto outr = mm_f32(prjr, w_l2_f, R, D, D);
+
+    for (size_t i = 0; i < outr.size(); ++i)
+        CHECK_NEAR(bf16_f32(out[i]), outr[i], std::max(5e-3f, std::fabs(outr[i]) * 5e-2f));
+
+    /* 2. Verify PixtralVision::step() dispatches the full encoder graph cleanly via fake RadCtx. */
+    NcMeta vm(false);
+    auto add_kv = [&](const char* key, const char* val) { vm.k.push_back(key); vm.v.push_back(val); };
+    add_kv("vision_encoder.hidden_size", "64");
+    add_kv("vision_encoder.intermediate_size", "128");
+    add_kv("vision_encoder.num_hidden_layers", "2");
+    add_kv("vision_encoder.num_attention_heads", "4");
+    add_kv("vision_encoder.patch_size", "14");
+    add_kv("vision_encoder.max_image_size", "224");
+    add_kv("vision_encoder.spatial_merge_size", "2");
+    add_kv("vision_encoder.rope_theta", "10000.0");
+    add_kv("vision_encoder.mm_projector_id", "patch_merge");
+    add_kv("vision_encoder.add_pre_mm_projector_layer_norm", "1");
+    add_kv("vision_encoder.projector_gelu_tanh_approximate", "1");
+    vm.kp.clear(); vm.vp.clear();
+    for (size_t i = 0; i < vm.k.size(); ++i) { vm.kp.push_back(vm.k[i].c_str()); vm.vp.push_back(vm.v[i].c_str()); }
+    vm.meta.n_kv = (int)vm.kp.size(); vm.meta.kv_key = vm.kp.data(); vm.meta.kv_val = vm.vp.data();
+
+    RadBuilder vb{};
+    RadBuildCtx vctx = nc_ctx(0, 1);
+    vctx.max_enc_patches = 16;
+    CHECK_EQ(nemochonk::declare(&vb, &vm.meta, &vctx), RAD_OK);
+
+    RadCtx rctx{};
+    rctx.b = &vb;
+    RadBatch batch{};
+    batch.enc = RAD_MM_IMAGE;
+    batch.enc_n_patch = 16;
+    batch.enc_n_seg = 1;
+    batch.enc_max_seg = 16;
+    std::vector<uint16_t> enc_px(16 * 3 * 14 * 14, 0);
+    int32_t seg_h[1] = { 4 }, seg_w[1] = { 4 };
+    batch.enc_pixels = enc_px.data();
+    batch.enc_coord  = coord.data();
+    batch.enc_cu     = cu.data();
+    batch.enc_seg_h  = seg_h;
+    batch.enc_seg_w  = seg_w;
+    nemochonk::step(&rctx, &batch);
+    CHECK(rctx.step_fail.empty());
+    int saw_rope = 0, saw_attn = 0, saw_merge = 0, saw_gelu = 0;
+    for (const auto& iss : rctx.issues) {
+        const RecOp* ro = vb.op_of(iss.op);
+        if (!ro) continue;
+        if (ro->op == "pixtral_rope") ++saw_rope;
+        if (ro->op == "attn_dense") ++saw_attn;
+        if (ro->op == "pixtral_merge") ++saw_merge;
+        if (ro->op == "gelu_tanh") ++saw_gelu;
+    }
+    CHECK_EQ(saw_rope, 2);
+    CHECK_EQ(saw_attn, 2);
+    CHECK_EQ(saw_merge, 1);
+    CHECK_EQ(saw_gelu, 1);
+    nemochonk::g_models[0].reset();
+}
+
+TEST(nemochonk_mtp_draft_pass_media_injection_and_kv_reuse) {
+    /* Exercise draft_pass() for both Nano (shortcut_moe=true) and Flash (shortcut_moe=false)
+     * at world=4 with active vision encoder, verifying:
+     *   - history pass (draft_pass=-1) with n_mm_rows > 0 issues cast + all_reduce + scatter_rows
+     *     targeting mtp.emb,
+     *   - trunk DSA KV & index caches are reused at mtp.dsa.kv_layer,
+     *   - shortcut_moe gathers mtp.x before attn_add,
+     *   - serial proposal pass (draft_pass=2) runs cleanly through logits_gemm. */
+    for (bool flash : { false, true }) {
+        NcMeta m(flash);
+        auto add_kv = [&](const char* key, const char* val) { m.k.push_back(key); m.v.push_back(val); };
+        add_kv("vision_encoder.hidden_size", "64");
+        add_kv("vision_encoder.intermediate_size", "128");
+        add_kv("vision_encoder.num_hidden_layers", "1");
+        add_kv("vision_encoder.num_attention_heads", "4");
+        add_kv("vision_encoder.patch_size", "14");
+        add_kv("vision_encoder.max_image_size", "224");
+        add_kv("vision_encoder.spatial_merge_size", "2");
+        m.kp.clear(); m.vp.clear();
+        for (size_t i = 0; i < m.k.size(); ++i) { m.kp.push_back(m.k[i].c_str()); m.vp.push_back(m.v[i].c_str()); }
+        m.meta.n_kv = (int)m.kp.size(); m.meta.kv_key = m.kp.data(); m.meta.kv_val = m.vp.data();
+
+        RadBuilder b{};
+        RadBuildCtx ctx = nc_ctx(0, 4);
+        ctx.max_spec = 3;
+        ctx.max_enc_patches = 64;
+        CHECK_EQ(nemochonk::declare(&b, &m.meta, &ctx), RAD_OK);
+        const auto* mdl = nemochonk::g_models[0].get();
+        REQUIRE(mdl != nullptr && mdl->have_mtp && mdl->mtp.op_mm_scatter != 0);
+
+        int32_t tok_ids[4] = { 1, 2, 3, 4 };
+        int32_t out_ids[4] = { 0, 1, 2, 3 };
+        int32_t dout_ids[2] = { 1, 3 };
+        int32_t pos[4] = { 0, 1, 2, 3 };
+        int32_t cu[2] = { 0, 4 };
+        int32_t slot_map[4] = { 0, 1, 2, 3 };
+        int32_t bt[4] = { 0, 1, 2, 3 };
+        int32_t mm_rows[2] = { 1, 2 };
+        std::vector<uint16_t> mm_embd((size_t)(2 * mdl->c.n_embd), 0);
+
+        RadKVGroupBatch kvs[2]{};
+        kvs[0].group = mdl->kv_dsa_kv;
+        kvs[0].slot_mapping = slot_map;
+        kvs[0].block_table = bt;
+        kvs[0].block_table_pitch = 4;
+        kvs[1].group = mdl->kv_dsa_idx;
+        kvs[1].slot_mapping = slot_map;
+        kvs[1].block_table = bt;
+        kvs[1].block_table_pitch = 4;
+
+        /* 1. History pass (draft_pass = -1) with 2 multimodal rows */
+        RadCtx rctx{};
+        rctx.b = &b; rctx.rank = 0; rctx.world = 4;
+        RadBatch hb{};
+        hb.draft_pass = -1;
+        hb.n_tok = 4;
+        hb.n_seq = 1;
+        hb.n_out = 4;
+        hb.n_draft_out = 2;
+        hb.token_ids = tok_ids;
+        hb.out_ids = out_ids;
+        hb.draft_out_ids = dout_ids;
+        hb.positions = pos;
+        hb.cu_seqlens = cu;
+        hb.n_mm_rows = 2;
+        hb.mm_rows = mm_rows;
+        hb.mm_embd = mm_embd.data();
+        hb.kv = kvs;
+        hb.n_kv_groups = 2;
+        nemochonk::step(&rctx, &hb);
+        CHECK(rctx.step_fail.empty());
+
+        bool saw_mm_copy = false, saw_mm_ar = false, saw_mm_scatter = false;
+        bool saw_kv_store = false, saw_idx_store = false, saw_sc_gather = false, saw_logits = false;
+        for (const auto& iss : rctx.issues) {
+            if (iss.op == mdl->op_mm_copy) saw_mm_copy = true;
+            if (iss.op == mdl->op_mm_reduce) saw_mm_ar = true;
+            if (iss.op == mdl->mtp.op_mm_scatter) saw_mm_scatter = true;
+            if (iss.op == mdl->mtp.dsa.op_kv_store) saw_kv_store = true;
+            if (iss.op == mdl->mtp.dsa.op_idx_store) saw_idx_store = true;
+            if (mdl->mtp.shortcut_moe && iss.op == mdl->mtp.op_sc_gather) saw_sc_gather = true;
+            if (iss.op == mdl->mtp.op_head) saw_logits = true;
+        }
+        CHECK(saw_mm_copy);
+        CHECK(saw_mm_ar);
+        CHECK(saw_mm_scatter);
+        CHECK(saw_kv_store);
+        CHECK(saw_idx_store);
+        CHECK_EQ(saw_sc_gather, !flash);
+        CHECK(saw_logits);
+
+        /* 2. Proposal pass (draft_pass = 2, text-only single token) */
+        RadCtx pctx{};
+        pctx.b = &b; pctx.rank = 0; pctx.world = 4;
+        int32_t cu1[2] = { 0, 1 };
+        RadBatch pb = hb;
+        pb.draft_pass = 2;
+        pb.n_tok = 1;
+        pb.n_out = 0;
+        pb.n_draft_out = 1;
+        pb.n_mm_rows = 0;
+        pb.mm_rows = nullptr;
+        pb.mm_embd = nullptr;
+        pb.cu_seqlens = cu1;
+        nemochonk::step(&pctx, &pb);
+        CHECK(pctx.step_fail.empty());
+        bool saw_prop_logits = false, saw_sc_copy = false;
+        for (const auto& iss : pctx.issues) {
+            if (iss.op == mdl->mtp.op_head) saw_prop_logits = true;
+            if (mdl->mtp.shortcut_moe && iss.op == mdl->mtp.op_sc_copy) saw_sc_copy = true;
+        }
+        CHECK(saw_prop_logits);
+        CHECK_EQ(saw_sc_copy, !flash);
+
+        nemochonk::g_models[0].reset();
     }
 }
 

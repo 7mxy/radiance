@@ -97,7 +97,9 @@ int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool 
                     mask->rank != 1 || mask->shape[0] < lg.shape[0] || mask->dtype != RAD_I32 ||
                     !vl->data || !mask->data)))
         return RAD_E_SHAPE;
-    const bool logit_bias = p_int(a, "bias_space", 0) != 0;
+    const int64_t bias_space = p_int(a, "bias_space", 0);
+    if (bias_space != 0 && bias_space != 1) return RAD_E_SHAPE;
+    const bool logit_bias = bias_space == 1;
     const int64_t gsz = grouped ? ne / ng : 0;
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
         const RadTensor* bsel =

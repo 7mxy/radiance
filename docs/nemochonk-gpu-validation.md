@@ -17,7 +17,7 @@ This document covers full multimodal support (language + Pixtral vision), native
    - Register-cached single-pass `wide_res_read_rmsnorm` (`n <= 6144`) and LDS-cached `wide_res_write`.
 3. **Gated DeltaProduct (GDP) Recurrent Layers**:
    - Uses Radiance's rolling `ple_conv` (`width = 4`) + specialized vectorized BF16 `dk = 128` `gdp_recurrence_split_bf16_dk128_kernel` (`float4` state I/O, `uint2` contiguous `q`/`k` loads, zero inner-loop dtype branches).
-   - Full speculative verify rollback via `slots[seqs, pitch]` + optional 13th operand `num_accepted` (`libref`, `libavx`, `libgfx1030`).
+   - Full speculative verify rollback via `state_form = "anchor"` (committed state at column `0`, per-token Householder replay factor scratch at column `width/2`, matching `KVManager`'s `state_copies = 2` `[A,A,A,B,B,B]` layout) + optional 13th operand `num_accepted` (`libref`, `libavx`, `libgfx1030`).
 4. **NoPE Sparse Multi-Query Attention (DSA + Lightning Indexer)**:
    - `quant_fp8_pow2`, `dsa_index_store`, LDS FP8 LUT `dsa_token_score`, 4-pass wave32 radix `dsa_token_select`, and 4-head LDS-shared + Split-KV `sparse_mqa_attn` (`kv_fp8_ok = 1`, `kv-cache-dtype: fp8`).
 5. **Shortcut Latent OCP MXFP4 MoE (`512` routed experts, `top-10` + `1` shared expert)**:
@@ -47,7 +47,7 @@ This document covers full multimodal support (language + Pixtral vision), native
 
 ## 3. Verified Live Benchmarks (`fogbox`, 4× V620 180W, `p2p: "off"`, `:8097`)
 
-### 3.1 `NemoChonk-Nano-95B-A7B-Preview` (`55.68 GiB` `.rad`, 100% VRAM-resident)
+### 3.1 `NemoChonk-Nano-95B-A7B-Preview` (`58.80 GiB` `.rad`, 100% VRAM-resident)
 
 | Benchmark | Pre-MTP Baseline | Tuned (`26976ff2`, `depth=3 adaptive`, `wht6`, `4096` batch) | Gain |
 |---|---|---|---|
@@ -65,7 +65,7 @@ This document covers full multimodal support (language + Pixtral vision), native
 | Vision (`448×448` shapes/count, `560×196` OCR, 2-image) | — | **`1.19–2.25 s` E2E** (exact spatial RoPE, `RADIANCE-4096` verbatim OCR, 2-image) | verified |
 | Vision high-res (`1400×1400`, 10K patches / 2.5K tok) | `80.90 s` (`embed_attn`) | **`8.02 s` E2E** (`attn_dense_h128_bf16`, `VmSwap = 0`) | **10.1×** |
 
-### 3.2 `NemoChonk-Flash-422B-A24B-Preview` (`237.36 GiB` `.rad`, `expert_tiered` + LFU heat engine)
+### 3.2 `NemoChonk-Flash-422B-A24B-Preview` (`240.54 GiB` `.rad`, `expert_tiered` + LFU heat engine)
 
 | Benchmark | Pre-MTP / Pre-Heat Baseline (`128×4`) | Tuned (`142,86,142,142`, `depth=5 adaptive`, `4096` batch/ckpt, `RADIANCE_PREFILL_RING_SCALE=1.5`, warm `expert-profile`) | Gain |
 |---|---|---|---|

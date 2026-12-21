@@ -728,7 +728,8 @@ void read_config_json(const std::string& dir, VocabBuild& out, bool use_post_pro
     const int32_t bos = token_id("bos_token"), eos = token_id("eos_token");
     if (out.bos < 0 || (!use_post_processor_ids && bos >= 0)) out.bos = bos;
     if (out.eos < 0 || (!use_post_processor_ids && eos >= 0)) out.eos = eos;
-    out.pad = token_id("pad_token");
+    const int32_t pad = token_id("pad_token");
+    if (pad >= 0 || out.pad < 0) out.pad = pad;
     out.unk = out.unk >= 0 ? out.unk : token_id("unk_token");
     out.sep = token_id("sep_token");
     out.eot = eos >= 0 ? eos : out.eos;
@@ -1227,6 +1228,13 @@ int parse_tekken_json(const char* path, VocabBuild& out) {
         return RAD_E_FORMAT;
     }
     RAD_TRY(parse_tekken_json_buf(text, path, out));
+
+    /* Load sibling tokenizer_config.json / chat_template.jinja when present. */
+    const std::string p(path);
+    const size_t slash = p.find_last_of('/');
+    read_config(slash == std::string::npos ? std::string() : p.substr(0, slash + 1),
+                out, /*use_post_processor_ids=*/false);
+
     RAD_INFO("tokenizer: %s (tekken) -> %zu tokens, %zu merges, %zu chain steps",
              path, out.tokens.size(), out.merges.size(), out.steps.size());
     for (const VocabStep& s : out.steps) RAD_INFO("tokenizer:   %s", step_describe(s).c_str());

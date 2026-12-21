@@ -3,11 +3,17 @@
 {%- for message in messages -%}
   {%- if message["role"] == "system" -%}
     {{- "[SYSTEM_PROMPT]" -}}
+    {%- if message["reasoning_content"] is defined and message["reasoning_content"] -%}
+      {{- "[THINK]" + message["reasoning_content"] + "[/THINK]" -}}
+    {%- endif -%}
     {%- if message["content"] is string -%}
       {{- message["content"] -}}
     {%- elif message["content"] is iterable -%}
       {%- for part in message["content"] -%}
-        {%- if part["type"] == "text" -%}{{- part["text"] -}}{%- endif -%}
+        {%- if part["type"] == "thinking" -%}
+          {%- set think = part["thinking"] if (part["thinking"] is defined and part["thinking"]) else (part["text"] if (part["text"] is defined and part["text"]) else "") -%}
+          {%- if think -%}{{- "[THINK]" + think + "[/THINK]" -}}{%- endif -%}
+        {%- elif part["type"] == "text" -%}{{- part["text"] -}}{%- endif -%}
       {%- endfor -%}
     {%- endif -%}
     {{- "[/SYSTEM_PROMPT]" -}}
@@ -34,7 +40,10 @@
         {{- message["content"] -}}
       {%- elif message["content"] is iterable -%}
         {%- for part in message["content"] -%}
-          {%- if part["type"] == "text" -%}{{- part["text"] -}}{%- endif -%}
+          {%- if part["type"] == "thinking" -%}
+            {%- set think = part["thinking"] if (part["thinking"] is defined and part["thinking"]) else (part["text"] if (part["text"] is defined and part["text"]) else "") -%}
+            {%- if think -%}{{- "[THINK]" + think + "[/THINK]" -}}{%- endif -%}
+          {%- elif part["type"] == "text" -%}{{- part["text"] -}}{%- endif -%}
         {%- endfor -%}
       {%- endif -%}
     {%- endif -%}

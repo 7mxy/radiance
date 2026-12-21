@@ -913,6 +913,9 @@ endforeach()
 if(TARGET libavx AND TARGET glm5next_test)
   add_dependencies(glm5next_test libavx)
 endif()
+if(TARGET libavx AND TARGET nemochonk_test)
+  add_dependencies(nemochonk_test libavx)
+endif()
 if(TARGET glm AND TARGET glm5next_test)
   add_dependencies(glm5next_test glm)
 endif()
@@ -1199,6 +1202,15 @@ if(RAD_PYTHON3 AND EXISTS ${CMAKE_SOURCE_DIR}/dashboard/package.json)
   set_tests_properties(dashboard_page PROPERTIES
     LABELS "fast;unit"
     TIMEOUT ${RAD_TEST_TIMEOUT})
+endif()
+if(RAD_PYTHON3 AND TARGET rad-convert AND TARGET rad-info AND TARGET radiance AND TARGET libref AND TARGET nemochonk)
+  add_test(NAME nemochonk_synthetic_e2e
+           COMMAND ${RAD_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/test_nemochonk_synthetic.py
+                   --build-dir ${CMAKE_BINARY_DIR})
+  set_tests_properties(nemochonk_synthetic_e2e PROPERTIES
+    LABELS "e2e"
+    TIMEOUT 300
+    ENVIRONMENT "ROCR_VISIBLE_DEVICES=99;RADIANCE_HOST_VRAM_MIB=1024;OMP_NUM_THREADS=2")
 endif()
 # The header's digest proves sources and its own claim agree, nothing more: it cannot catch a
 # tamper of the committed served bytes that rewrites that digest to match. This hashes the

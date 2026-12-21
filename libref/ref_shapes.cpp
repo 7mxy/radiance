@@ -4472,6 +4472,8 @@ SHAPE_FN(gdp_conv_step) {
 }
 
 SHAPE_FN(gdp_recurrence) {
+    const char* form = gs(p, n_p, "state_form");
+    if (form && !std::strcmp(form, "anchor")) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), H = G("n_heads"), dk = G("k_dim"), dv = G("v_dim"),
                   nh = gi(p, n_p, "num_householder", 3), S = gi(p, n_p, "seqs", 1);

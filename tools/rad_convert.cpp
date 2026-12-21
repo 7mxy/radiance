@@ -280,6 +280,9 @@ void usage() {
         "                       draft_head and all trunk weights) from a safetensors drafter\n"
         "                       directory into a new output container.\n"
         "                       Supports --recipe (at most one), --home, --kernels and --plan-only.\n"
+        "      --language-model-only      convert only the language model (omit vision and audio\n"
+        "                       encoders; combine with --max-spec 0 to omit draft heads;\n"
+        "                       incompatible with --add-vision and --replace-draft)\n"
         "      --reuse-only     with --reuse, refuse any weight not found with matching encoding,\n"
         "                       quantiser, options, shape and expert slot; no fresh conversion\n"
         "      --changed FILE   with --reuse: checkpoint tensors (one name a line) "
@@ -540,7 +543,7 @@ int main(int argc, char** argv) {
     }
 
     if (!vision_base.empty()) {
-        if (in.empty() || out.empty() || in_place || list_quant || !reuse_path.empty() ||
+        if (in.empty() || out.empty() || in_place || list_quant || language_model_only || !reuse_path.empty() ||
             reuse_only || !recipe_files.empty() || !quant_flags.empty() || !set_kv.empty() ||
             !expert_stats.empty() || !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
             !add_files.empty() || !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() ||
@@ -558,7 +561,7 @@ int main(int argc, char** argv) {
     }
     if (!replace_draft_base.empty()) {
         if (in.empty() || out.empty() || recipe_files.size() > 1 || in_place || list_quant ||
-            !reuse_path.empty() || !reuse_more.empty() || reuse_only || !quant_flags.empty() ||
+            language_model_only || !reuse_path.empty() || !reuse_more.empty() || reuse_only || !quant_flags.empty() ||
             !set_kv.empty() || !expert_stats.empty() || !arch_override.empty() ||
             !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() || !add_files.empty() ||
             !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() || !lora_map.empty() ||
