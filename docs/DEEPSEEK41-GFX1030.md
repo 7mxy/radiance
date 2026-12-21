@@ -69,7 +69,7 @@ Across 180 W baseline -> final promoted build, **16K prefill improved `+67.5%` (
 
 ## Exact long-context prefill experiment
 
-Two independent changes were tested together on four Radeon PRO V620s, each at 180 W, using ROCm 7.2.4, TP4, P2P enabled, the 1214 IQR model, an 8192-token batch cap, a 70 GiB host pool, and speculation disabled. The matched control was built from `5fc51f52c3384cc4316b2a21080fa375ce229563`. All measurements below refer to that base and the experimental plugins built from it.
+Two independent changes were tested together on four Radeon PRO V620s, each at 180 W, using ROCm 7.2.4, TP4, P2P enabled, the 1214 IQR model, an 8192-token batch cap, a 70 GiB host pool, and speculation disabled. The historical matched build was rooted at `5fc51f52c3384cc4316b2a21080fa375ce229563` with the local serving compatibility work, including the BF16 compressor support in [PR #53](https://github.com/opengfx1030/radiance/pull/53). The performance table below refers to that matched experimental build. PR #53 is a prerequisite to serving this model on the current upstream gfx1030 kernel.
 
 - `RADIANCE_DS41_INDEX_SHARDQ=1` enables query-row partitioning for single-sequence TP4 prefill with H32/D128/top512, 256-row score runs, and live widths above 2048. Each rank scores and selects 64 contiguous rows using the existing kernels. An exact all-gather concatenates 512 selected I32 indices per row. The candidate-producing layer continues to run on every rank. Smaller, ragged, mixed, multi-sequence, speculative, and decode steps use the existing path. The feature is disabled by default. `RADIANCE_DS41_INDEX_SHARDQ_TRACE=1` enables per-step dispatch counts for qualification.
 - The IQR MoE specialization uses complete 128-column tiles within a 256-row B2/L15 trellis run, group128 activations, two equal weight classes, skip-tail routing, 78–96 local experts and top6. It is restricted to the measured gate/up `(M=2048, N=4608, K=5120, parts=2)` and sorted down `(M=12288, N=5120, K=2304, parts=1)` projections on gfx1030. It removes the dead predecessor-sharing LDS path and weight-wave boundary checks while retaining the original direct predecessor fetch and arithmetic.
@@ -86,7 +86,27 @@ The index fixture passed all 20 full F32 score and I32 top-k byte comparisons, i
 | 131072 | 1014.64 | 1255.35 | +23.72% |
 | 204800 | 854.16 | 1154.67 | +35.18% |
 
-All 11 uncached requests returned the same 64 generated token IDs as their prompt-matched references. The 8K and 32K rows are medians of three requests, including the 8K warmups. Other rows are single samples with differing prior thermal history. The shorter-prompt differences need repeated matched measurements. Full-vocabulary logits, KLD, broader model quality, concurrent serving and the rebased source's end-to-end performance remain to be qualified.
+All 11 uncached requests returned the same 64 generated token IDs as their prompt-matched references. The 8K and 32K rows are medians of three requests, including the 8K warmups. Other rows are single samples with differing prior thermal history. The shorter-prompt differences need repeated matched measurements. Concurrent serving and the updated source's end-to-end throughput remain to be qualified.
+
+### Current-source regression and full-vocabulary quality
+
+Native builds at upstream `1b0653e9a233b35d9f6e135be29c66ee51c40190` and PR head `b3adf62c8c4058f421f5466547ecbceec104d929` completed matched coverage of all 678 gfx1030 selftest rows. The baseline parent crashed partway, so the remaining 599 rows were run independently following its matched 79-row prefix. The reconstructed baseline and candidate logs contained the same 13,631 ordered result markers, including 78 existing failure subchecks in the IQR logits and W4A8 MoE paths and 246 skip subchecks. All seven targeted isolated reruns also matched. No additional failure or coverage loss was found. The 20 ShardQ and 12 routed IQR focused fixtures again passed full byte parity and actual shader dispatch on the native builds.
+
+For the model KLD test, both arms incorporated the exact four commits from PR #53. The unmodified upstream base had aborted on the first compressor GEMM because the existing gfx1030 launcher refused its BF16 weights. Both compatibility kernels passed the exact M2048/N1024/K5120 benchmark, pitched small-M forms, and native BF16/F32 selftests. The matched compatible model used TP4, P2P enabled, speculation disabled, single-sequence 2048-token batches and the same full-vocabulary teacher-forced corpus of five documents.
+
+| Quality measure | Result |
+|---|---:|
+| Scored positions | 9,293 |
+| Vocabulary size | 129,280 |
+| Raw F32 logits compared | 1,201,399,040 |
+| Bit-different values | 0 |
+| Maximum absolute logit difference | 0 |
+| Independent F64 KL divergence (both directions) | 0 |
+| Argmax agreement | 100% |
+| Nonfinite logits | 0 |
+| Independent perplexity (both arms) | 1.5906984523 |
+
+Both raw logit matrices have SHA-256 `c2fb956b9185ea1b681753ea1ff26c37529490f7ede1f73dbe2cbaed57ac672d`. The native KLD report, which stores the reference log-probabilities in F16, reported mean `3.63044e-8` and maximum `1.22199e-6`. The exact raw F32 comparison establishes that the nonzero native measurement comes from the reference representation. The candidate exercised 176 ShardQ runs per rank and 960 actual `CompleteRun=true` MoE launches per rank. Results are scoped to the tested model, corpus and chunk geometry.
 
 ### Reproduce the focused comparisons
 
