@@ -66,3 +66,46 @@ Across 180 W baseline -> final promoted build, **16K prefill improved `+67.5%` (
 - **Host AVX oracle (`rad-avx-check --op embed_lookup_planes`):** `0.000e+00` worst relative L2 across scalar, AVX, and AVX2 (`4`-thread byte-identical determinism).
 - **`r2d_selftest` on 4× V620 (`gfx1030`, `p2p: off`):** `ds41_attn_sparse_sink_d512_bf16`, `ds41_index_score_d128_bf16`, `ds41_rope_rows_bf16`, `ds41_vit_rope2d_bf16`, `gemm_nt_f32_bf16`, `mhc_post_collapse_rmsnorm_bf16`, `mhc_mix_bf16`, `moe_gemm_mxfp4a8`, `moe_gemm_iqr`, `ar_twoshot_4rank_exact_host`, `ar_twoshot_4rank_exact_lane_host`, `ar_gather_4rank_host`, `--perfar4` (`EXACT`), and `--perfds41` (`attn_sparse_sink` `19.4 ms`, `index_score` `50.3 ms`).
 - **End-to-end 768K gates:** `/health` 200, canary exact-match gate, `VmSwap = 0`, `0.00 GiB` NUMA cross-node spill, `fn-fault = clean`.
+
+## Exact long-context prefill experiment
+
+Two independent changes were tested together on four Radeon PRO V620s, each at 180 W, using ROCm 7.2.4, TP4, P2P enabled, the 1214 IQR model, an 8192-token batch cap, a 70 GiB host pool, and speculation disabled. The matched control was built from `5fc51f52c3384cc4316b2a21080fa375ce229563`. All measurements below refer to that base and the experimental plugins built from it.
+
+- `RADIANCE_DS41_INDEX_SHARDQ=1` enables query-row partitioning for single-sequence TP4 prefill with H32/D128/top512, 256-row score runs, and live widths above 2048. Each rank scores and selects 64 contiguous rows using the existing kernels. An exact all-gather concatenates 512 selected I32 indices per row. The candidate-producing layer continues to run on every rank. Smaller, ragged, mixed, multi-sequence, speculative, and decode steps use the existing path. The feature is disabled by default. `RADIANCE_DS41_INDEX_SHARDQ_TRACE=1` enables per-step dispatch counts for qualification.
+- The IQR MoE specialization uses complete 128-column tiles within a 256-row B2/L15 trellis run, group128 activations, two equal weight classes, skip-tail routing, 78–96 local experts and top6. It is restricted to the measured gate/up `(M=2048, N=4608, K=5120, parts=2)` and sorted down `(M=12288, N=5120, K=2304, parts=1)` projections on gfx1030. It removes the dead predecessor-sharing LDS path and weight-wave boundary checks while retaining the original direct predecessor fetch and arithmetic.
+
+The index fixture passed all 20 full F32 score and I32 top-k byte comparisons, including masked and unmasked selection, permuted cache pages, independent CPU score samples, and padding checks. The slowest of four sequentially measured 64-row virtual ranks reduced local score-plus-select latency by 66.38–74.43% against the original 256-row run. The model test includes the actual TP4 gather cost. Routed expert fixtures passed complete BF16 output equality, untouched unowned rows, and unchanged activations/scales. Across pinned host, device, mixed-residency, and steady interleaved runs, measured MoE latency improvements were about 1.3–3.1% on the favorable cases. The steady balanced device-resident run favored the candidate in all ten paired rounds for both projections.
+
+| Prompt tokens | Control (tok/s) | Combined (tok/s) | Change |
+|---:|---:|---:|---:|
+| 512 | 1287.56 | 1170.03 | -9.13% |
+| 1024 | 1493.96 | 1468.72 | -1.69% |
+| 4096 | 1474.97 | 1462.15 | -0.87% |
+| 8192 | 1456.63 | 1492.33 | +2.45% |
+| 32768 | 1345.76 | 1444.22 | +7.32% |
+| 131072 | 1014.64 | 1255.35 | +23.72% |
+| 204800 | 854.16 | 1154.67 | +35.18% |
+
+All 11 uncached requests returned the same 64 generated token IDs as their prompt-matched references. The 8K and 32K rows are medians of three requests, including the 8K warmups. Other rows are single samples with differing prior thermal history. The shorter-prompt differences need repeated matched measurements. Full-vocabulary logits, KLD, broader model quality, concurrent serving and the rebased source's end-to-end performance remain to be qualified.
+
+### Reproduce the focused comparisons
+
+Build the control and candidate with identical flags and target gfx1030. Run the following commands from the source root on a dedicated test GPU, with `CONTROL_SO` and `CANDIDATE_SO` pointing to their respective `libgfx1030.so` files. The fixture inputs are seeded synthetic data and require no model checkpoint.
+
+```sh
+for fixture in gfx1030_index_shardq gfx1030_moe_run256; do
+    c++ -std=c++17 -O2 -ffp-contract=off -D__HIP_PLATFORM_AMD__=1 \
+        -Iabi -I/opt/rocm/include tests/benchmarks/$fixture.cpp \
+        -L/opt/rocm/lib -Wl,-rpath,/opt/rocm/lib -lamdhip64 -ldl -o /tmp/$fixture
+done
+/tmp/gfx1030_index_shardq "$CONTROL_SO"
+for projection in gate down; do
+    for residency in host device; do
+        /tmp/gfx1030_moe_run256 "$CONTROL_SO" "$CANDIDATE_SO" "$projection" 90 "$residency"
+    done
+done
+```
+
+Each fixture aborts on parity failure. The index fixture reports three six-launch timing samples for the full run and each of four virtual ranks. The MoE fixture reports five six-launch samples for each control/candidate/control arm and three routing distributions. Append `--dispatch-only` with `AMD_LOG_LEVEL=4` to verify the actual selected shader names. The index fixture expects `ds41_index_score_tiled8_h32_kernel` and the same unsplit top-k selector for all five launches. The MoE fixture expects the 16/32/64-row prefill kernels, instantiated with `CompleteRun=true` only in its candidate arm.
+
+For an engine comparison, use the same model, settings, and token-ID prompts in every arm. Send one uncached request at a time to `/v1/completions` with raw prompt IDs, `temperature=0`, `seed=0`, `ignore_eos=true`, `max_tokens=64`, `return_token_ids=true`, and streaming usage enabled. Between requests, wait until idle, reset the prefix cache and verify zero cached tokens in the response. Run three 8192/32768 alternating pairs followed by 131072, 204800, 512, 1024 and 4096. Compute prefill throughput from prompt tokens divided by time to first token and compare the full returned token-ID arrays. Repeat long and short workloads with matched warmup order for stronger timing evidence. Run `ctest --test-dir build -R 'deepseek41_test|gfx1030_moe_complete_run_test'` for the graph and selector regression tests.
