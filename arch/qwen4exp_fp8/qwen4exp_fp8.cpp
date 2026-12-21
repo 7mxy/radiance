@@ -3458,13 +3458,15 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
      * wherever anything between would read the stream. */
     const bool wfuse = !m.calib.on && !m.moecfg.calib && !dbg_resid_on();
     const HyperConn* pend = nullptr;
+    const bool wfuse_ar = wfuse && T >= 1 && T <= 8 && g.world == 4 && ar_wide_write_exact(g, 4);
     auto wflush = [&] { if (pend) { pend->write(c, T, 0, T); pend = nullptr; } };
     auto wdefer = [&](const HyperConn& hcn) {
         wflush();
-        if (wfuse && !hcn.takes_ar(T)) pend = &hcn;
+        if (wfuse && (!hcn.takes_ar(T) || (wfuse_ar && !hcn.takes_gather(T)))) pend = &hcn;
         else hcn.write(c, T, 0, T);
     };
     auto rd = [&](const HyperConn& hcn) {
+        if (pend && hcn.wread_ar_takes(*pend, T, batch->ckpt_cut)) { hcn.wread_ar(c, T); pend = nullptr; return; }
         if (pend && hcn.wread_takes(*pend, T, batch->ckpt_cut)) { hcn.wread(c, T); pend = nullptr; return; }
         wflush();
         hcn.read_pieces(c, T, batch->ckpt_cut);

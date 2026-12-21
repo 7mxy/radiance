@@ -37,6 +37,17 @@ struct R2dArWidePeers {
   int rank[NPEERS];
 };
 
+/* Scalar view of a four-rank all-reduce instance for a caller that launches its own kernel on
+ * the same handshake/scratch protocol (the fused connection write and read in r2d_hc_read.hip). */
+struct R2dArHcWideInfo {
+  long peer_scratch[3], peer_flags[3];
+  long my_scratch, my_flags, my_seq, gate_ctr, slot16;
+  long peer_scratch_host[3], peer_flags_host[3];
+  long my_scratch_host, my_flags_host, my_seq_host;
+  long host_slot_bytes, host_slot16;
+  int rank, host, shared_host_mb;
+};
+
 __device__ __forceinline__ void r2d_ar_store_sys_rel(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }

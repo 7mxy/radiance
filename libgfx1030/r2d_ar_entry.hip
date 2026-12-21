@@ -24,6 +24,7 @@
 #include "r2d.h"
 #include "r2d_ar_shards.h"
 #include "r2d_ar_links.h"
+#include "r2d_ar_wide.h"
 #include "r2d_chain.h"
 
 #include <condition_variable>
@@ -695,6 +696,31 @@ extern "C" int r2d_rad_ar_mhc_wide_host_init(const RadParam* p, int n_p, int ran
 extern "C" void r2d_rad_ar_fini(void* instance) {
     /* One fini per successful init; the instance is shared, so the last release frees it. */
     release((ArInst*)instance);
+}
+
+extern "C" int r2d_ar_hc_wide_info(void* instance, R2dArHcWideInfo* out) {
+    const ArInst* in = static_cast<const ArInst*>(instance);
+    if (!in || !out || in->world != 4) return RAD_E_INVAL;
+    for (int i = 0; i < 3; ++i) {
+        out->peer_scratch[i] = in->peer_scratch[i];
+        out->peer_flags[i] = in->peer_flags[i];
+        out->peer_scratch_host[i] = in->peer_scratch_host[i];
+        out->peer_flags_host[i] = in->peer_flags_host[i];
+    }
+    out->my_scratch = in->my_scratch;
+    out->my_flags = in->my_flags;
+    out->my_seq = in->my_seq;
+    out->gate_ctr = in->gate_ctr;
+    out->slot16 = in->slot16;
+    out->my_scratch_host = in->my_scratch_host;
+    out->my_flags_host = in->my_flags_host;
+    out->my_seq_host = in->my_seq_host;
+    out->host_slot_bytes = in->host_slot_bytes;
+    out->host_slot16 = in->host_slot16;
+    out->rank = in->rank;
+    out->host = in->host;
+    out->shared_host_mb = in->shared_host_mb;
+    return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ launch helpers */
