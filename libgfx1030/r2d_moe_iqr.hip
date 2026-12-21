@@ -148,7 +148,7 @@ __device__ __forceinline__ T* uniform(T* p) {
  * less 126 times the lane's activation sum, so read as an f32 it is 12582912 plus the lane's sum
  * and one fma folds it; 12582912 times the factors leaves at the end. Returns lane l's share: row
  * m's sum over the wave of tile row red16_row(l), in v[m]. */
-constexpr uint32_t kDotRows = 2;
+constexpr uint32_t kDotRows = 4;
 template <class F, uint32_t KW, uint32_t NR>
 __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph, uint32_t lane,
                                         const int8_t* const (&xrow)[kDotRows],
@@ -192,15 +192,11 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
                 as_nxt[m] = r2d_gptr<float>(uniform(xsr[m]))[kb_n >> ash];
             }
         }
-        uint32_t xs[NR][4];
         float s[NR];
         int b0[NR];
         const float fb = fb_cur;
 #pragma unroll
         for (uint32_t m = 0; m < NR; ++m) {
-#pragma unroll
-            for (uint32_t e = 0; e < 4; ++e)
-                xs[m][e] = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
             s[m] = fb * as_cur[m];
             fsum[m] += s[m];
             b0[m] = kRbBias -
@@ -215,15 +211,19 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
             {
                 const uint32_t h0 = r2d_mad_u24_ss(D::state(cw, mw, q, 0u), A, Bc) & m3f;
 #pragma unroll
-                for (uint32_t m = 0; m < NR; ++m)
-                    d[m] = r2d_sdot4_3op((int)h0, (int)xs[m][0], b0[m]);
+                for (uint32_t m = 0; m < NR; ++m) {
+                    const uint32_t xse = __builtin_amdgcn_perm(0u, xc[m], 0x00000000u);
+                    d[m] = r2d_sdot4_3op((int)h0, (int)xse, b0[m]);
+                }
             }
 #pragma unroll
             for (uint32_t e = 1; e < 4; ++e) {
                 const uint32_t h = r2d_mad_u24_ss(D::state(cw, mw, q, e), A, Bc) & m3f;
 #pragma unroll
-                for (uint32_t m = 0; m < NR; ++m)
-                    d[m] = r2d_sdot4_u7((int)h, (int)xs[m][e], d[m]);
+                for (uint32_t m = 0; m < NR; ++m) {
+                    const uint32_t xse = __builtin_amdgcn_perm(0u, xc[m], e * 0x01010101u);
+                    d[m] = r2d_sdot4_u7((int)h, (int)xse, d[m]);
+                }
             }
             /* the stream's position q is tile row 15 - q */
 #pragma unroll
@@ -457,28 +457,34 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
 #pragma unroll
             for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
             if (!pad) {
-                if (rem == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
-                else           dot_run<F, KW, 2u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
+                if (rem == 1u)      dot_run<F, KW, 1u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
+                else if (rem == 2u) dot_run<F, KW, 2u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
+                else if (rem == 3u) dot_run<F, KW, 3u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
+                else                dot_run<F, KW, 4u>(c, rt, kph, lane, bdrow, bdsr, ash, v);
             }
-            float o = r2d_pick(lane < 16u, v[0], v[1]);
-            if constexpr (KW > 1u) {
-                if (base > 0u) __syncthreads();
-                red(wave)[lane] = o;
-                __syncthreads();
-                if (kph == 0u) {
-                    o = 0.0f;
+            const uint32_t q = red16_row(lane);
+            const uint32_t half = lane >> 4;
+            for (uint32_t pair = 0u; pair < rem; pair += 2u) {
+                float o = r2d_pick(lane < 16u, v[pair], v[pair + 1u]);
+                if constexpr (KW > 1u) {
+                    if (base > 0u || pair > 0u) __syncthreads();
+                    red(wave)[lane] = o;
+                    __syncthreads();
+                    if (kph == 0u) {
+                        o = 0.0f;
 #pragma unroll
-                    for (uint32_t w = 0; w < KW; ++w) o += red(rtb * KW + w)[lane];
-                    const uint32_t m = lane >> 4, q = red16_row(lane);
+                        for (uint32_t w = 0; w < KW; ++w) o += red(rtb * KW + w)[lane];
+                        const uint32_t m = pair + half;
+                        if (m < rem)
+                            Y[(size_t)(rs + base + m) * y_ld + part * fy + tin * 16u + q] =
+                                f32_to_bf16(!pad && bdok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
+                    }
+                } else {
+                    const uint32_t m = pair + half;
                     if (m < rem)
                         Y[(size_t)(rs + base + m) * y_ld + part * fy + tin * 16u + q] =
                             f32_to_bf16(!pad && bdok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
                 }
-            } else {
-                const uint32_t m = lane >> 4, q = red16_row(lane);
-                if (m < rem)
-                    Y[(size_t)(rs + base + m) * y_ld + part * fy + tin * 16u + q] =
-                        f32_to_bf16(!pad && bdok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
             }
         }
         return;
@@ -488,23 +494,35 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
 #pragma unroll
         for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
         if (!pad) {
-            if (nrows == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, drow, dsr, ash, v);
-            else             dot_run<F, KW, 2u>(c, rt, kph, lane, drow, dsr, ash, v);
+            if (nrows == 1u)      dot_run<F, KW, 1u>(c, rt, kph, lane, drow, dsr, ash, v);
+            else if (nrows == 2u) dot_run<F, KW, 2u>(c, rt, kph, lane, drow, dsr, ash, v);
+            else if (nrows == 3u) dot_run<F, KW, 3u>(c, rt, kph, lane, drow, dsr, ash, v);
+            else                  dot_run<F, KW, 4u>(c, rt, kph, lane, drow, dsr, ash, v);
         }
-        /* Lanes 0-15 hold row 0's sums and 16-31 the same; the upper half takes row 1's. */
-        float o = r2d_pick(lane < 16u, v[0], v[1]);
-        if constexpr (KW > 1u) {
-            red(wave)[lane] = o;
-            __syncthreads();
-            if (kph != 0u) return;
-            o = 0.0f;
+        const uint32_t q = red16_row(lane);
+        const uint32_t half = lane >> 4;
+        for (uint32_t pair = 0u; pair < nrows; pair += 2u) {
+            float o = r2d_pick(lane < 16u, v[pair], v[pair + 1u]);
+            if constexpr (KW > 1u) {
+                if (pair > 0u) __syncthreads();
+                red(wave)[lane] = o;
+                __syncthreads();
+                if (kph == 0u) {
+                    o = 0.0f;
 #pragma unroll
-            for (uint32_t w = 0; w < KW; ++w) o += red(rtb * KW + w)[lane];
+                    for (uint32_t w = 0; w < KW; ++w) o += red(rtb * KW + w)[lane];
+                    const uint32_t m = pair + half;
+                    if (m < nrows)
+                        Y[(size_t)(rs + m) * y_ld + part * fy + tin * 16u + q] =
+                            f32_to_bf16(!pad && dok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
+                }
+            } else {
+                const uint32_t m = pair + half;
+                if (m < nrows)
+                    Y[(size_t)(rs + m) * y_ld + part * fy + tin * 16u + q] =
+                        f32_to_bf16(!pad && dok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
+            }
         }
-        const uint32_t m = lane >> 4, q = red16_row(lane);
-        if (m < nrows)
-            Y[(size_t)(rs + m) * y_ld + part * fy + tin * 16u + q] =
-                f32_to_bf16(!pad && dok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
         return;
     }
 
