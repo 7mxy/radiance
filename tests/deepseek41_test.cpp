@@ -952,3 +952,101 @@ TEST(ds41_vision_patch_weight_declares_column_pad_to_multiple_of_eight) {
     CHECK_EQ(patch_w->d.shape[0], (int64_t)1024);
     CHECK_EQ(patch_w->d.shape[1], (int64_t)592);
 }
+
+/* ShardQ uses the same row-part score op, selecting a 64-row subrun and preserving the full
+ * query-side and cache-side metadata. The exact gather concatenates rank blocks in row order. */
+TEST(ds41_index_shardq_graph_row_ownership_and_fallback) {
+    struct Env {
+        std::string prior;
+        bool had = false;
+        Env() {
+            if (const char* p = std::getenv("RADIANCE_DS41_INDEX_SHARDQ")) { had = true; prior = p; }
+            setenv("RADIANCE_DS41_INDEX_SHARDQ", "1", 1);
+        }
+        ~Env() { if (had) setenv("RADIANCE_DS41_INDEX_SHARDQ", prior.c_str(), 1);
+                 else unsetenv("RADIANCE_DS41_INDEX_SHARDQ"); }
+    } env;
+    std::vector<int> coverage(2048, 0);
+    for (int rank = 0; rank < 4; ++rank) {
+        Ds41Meta dm(2, false, false, 4);
+        MetaKV mk(dm.meta);
+        mk.set("deepseek41.attention.output_group_count", "4");
+        mk.set("deepseek41.expert_count", "16"); mk.m.n_expert = 16;
+        mk.set("deepseek41.attention.indexer.head_count", "32");
+        mk.set("deepseek41.attention.indexer.source_layers", "1,2,3");
+        mk.set("deepseek41.attention.indexer.top_k", "512");
+        mk.set("deepseek41.attention.indexer.candidate_source_layer", "1");
+        mk.set("deepseek41.attention.indexer.candidate_top_k_blocks", "16");
+        mk.set("deepseek41.attention.indexer.candidate_block_size", "32");
+        RadBuildCtx build = ds41_ctx(RAD_F8E4M3, rank, 4);
+        build.max_tok = 2048; build.max_ctx = 1048576;
+        RadBuilder b; b.kv_block = 2; ds41_encs(b);
+        const int rc = deepseek41::declare(&b, mk.meta(), &build);
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        REQUIRE(m.index_shardq);
+        REQUIRE_EQ(m.irows, 256);
+        REQUIRE_EQ(m.iparts, 8);
+        CHECK(m.layers[1].i_cand != 0);
+        CHECK(m.layers[1].i_shards.empty());
+        CHECK_EQ(m.layers[1].i_shard_gather, rad_op(0));
+        for (int l : {2, 3}) {
+            const auto& L = m.layers[l];
+            REQUIRE_EQ(L.i_shards.size(), size_t(8));
+            for (int p = 0; p < 8; ++p) {
+                const auto& op = b.ops[L.i_shards[p]-1];
+                CHECK_EQ(op.op, std::string("index_score"));
+                auto rowpart=std::find_if(op.p.begin(),op.p.end(),[](const auto& v){return v.key=="row_part";});
+                REQUIRE(rowpart != op.p.end());
+                CHECK_EQ(rowpart->ival, 4*p+rank);
+                if(l==2) for(int q=0;q<64;++q) ++coverage[(4*p+rank)*64+q];
+            }
+        }
+        auto eligible = kit(b, {}, {2048}, 8192);
+        auto short_p = kit(b, {}, {256}, 8192);
+        auto early = kit(b, {}, {512}, 0);
+        auto ragged = kit(b, {}, {513}, 8192);
+        auto multi = kit(b, {}, {1024,1024}, 8192);
+        auto mixed = kit(b, {1}, {1023}, 8192);
+        auto dec = kit(b, {1}, {});
+        auto passes=run_passes(b,deepseek41::step,{eligible.get(),short_p.get(),early.get(),ragged.get(),multi.get(),mixed.get(),dec.get()},rank,4);
+        REQUIRE(steps_ok(passes));
+        REQUIRE_EQ(passes.size(), size_t(7));
+        for (size_t i=0;i<passes.size();++i) {
+            const auto& issues=passes[i]->issues;
+            for (int l : {2,3}) {
+                const auto& L=m.layers[l];
+                int ns=0, nt=0, ng=0;
+                for (size_t j=0;j<issues.size();++j) {
+                    const auto& call=issues[j];
+                    if(std::find(L.i_shards.begin(),L.i_shards.end(),call.op)!=L.i_shards.end()) {
+                        ++ns; CHECK_EQ(call.n,64); CHECK_EQ(call.opd[0].rows,2048);
+                        CHECK_EQ(call.opd[6].rows,64);
+                    }
+                    if(call.op==L.i_shard_topk) {
+                        const int p=nt++;
+                        CHECK_EQ(call.n,64); CHECK_EQ(call.opd[0].rows,64);
+                        CHECK_EQ(call.opd[1].offset,(p*256+rank*64)*m.kwords);
+                        CHECK_EQ(call.opd[3].handle,m.sel_part);
+                        CHECK(call.opd[2].raw == eligible->pos.data()+p*256+rank*64);
+                    }
+                    if(call.op==L.i_shard_gather) {
+                        const int p=ng++;
+                        CHECK_EQ(call.n,64*512); CHECK_EQ(call.opd[0].handle,m.sel_part);
+                        CHECK_EQ(call.opd[0].rows,64); CHECK_EQ(call.opd[1].handle,m.sel);
+                        CHECK_EQ(call.opd[1].rows,256); CHECK_EQ(call.opd[1].offset,p*256*512);
+                        REQUIRE(j>=2); CHECK_EQ(issues[j-1].op,L.i_shard_topk);
+                    }
+                }
+                CHECK_EQ(ns,i==0?8:0); CHECK_EQ(nt,ns); CHECK_EQ(ng,ns);
+            }
+        }
+        // Shape-probe graph and local selection plane must remain unchanged at smaller arenas.
+        RadBuildCtx probe=build; probe.max_tok=256; probe.shape_probe=1;
+        RadBuilder small; small.kv_block=2; ds41_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small,mk.meta(),&probe),RAD_OK);
+        CHECK_EQ(ops_differing(b,small,256),0);
+        CHECK_EQ(small.bufs[m.sel_part-1].d.shape[0],64);
+    }
+    for(int n:coverage) CHECK_EQ(n,1);
+}
