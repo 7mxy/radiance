@@ -757,6 +757,95 @@ void hcf_ar_normdec_kernel(
     if (CH::on) r2d_chain_done();
 }
 
+/* Four-rank decode MoE gather + exact all-reduce + hc_write + this connection's normdec in one
+ * launch. Grid `rows` blocks of 1024 threads (rows = 1..8): block b builds the 1-row slot table
+ * in LDS, gathers row b, exchanges via shared host mailbox (or peer slots), reduces + writes h,
+ * and runs hcf_normdec_kernel_body for row b. */
+template <class CH>
+__global__ __launch_bounds__(1024)
+void hcf_ar_gather_normdec_kernel(
+    int4* __restrict__ y4, R2dArWidePeers<int4, 3> peers, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
+    const uint16_t* __restrict__ inj_prev, long iprow,
+    uint16_t* __restrict__ h, long hrow,
+    const float* __restrict__ gain, float wadd,
+    const uint16_t* __restrict__ injw,
+    float* __restrict__ sc, uint16_t* __restrict__ Nf,
+    uint16_t* __restrict__ inj_out, long irow_out,
+    int n, float eps, int slot_stride16, int rank,
+    int drain, int acq, int pub, R2dArGather G, long long* gate, unsigned int* gate_ctr) {
+    if (CH::on) r2d_chain_wait();
+    constexpr int NPEERS = 3;
+    const int b = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+    __shared__ unsigned int s_seq, s_slot;
+    __shared__ int   s_i[R2D_ARG_SLOTS];
+    __shared__ float s_w[R2D_ARG_SLOTS];
+    __shared__ float s_g[1];
+    const long long gate_word = r2d_ar_link_word(gate, (unsigned int)tid);
+    r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+    const unsigned int s = s_seq;
+    const int parity = (int)s_slot;
+    const int K = G.top_k;
+    for (int x = tid; x < K; x += nt) s_i[x] = -1;
+    __syncthreads();
+    const int lo = b * K, hi = lo + K;
+    for (int i = tid; i < G.T; i += nt) {
+        const int f = G.sorted[i];
+        if (f >= lo && f < hi) s_i[f - lo] = i;
+    }
+    for (int x = tid; x < K; x += nt)
+        s_w[x] = bf2f(G.ew[(long)b * G.ew_ld + x]);
+    if (G.sh && tid == 0) {
+        const float v0 = bf2f(G.sg[(long)b * G.sg_ld]);
+        s_g[0] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+    }
+    __syncthreads();
+
+    const int wpr = n >> 3;
+    const int start = b * wpr, end = start + wpr;
+    int4* ps[NPEERS];
+#pragma unroll
+    for (int step = 0; step < NPEERS; ++step) {
+        const int target = rank ^ (step + 1);
+        const int p = target < rank ? target : target - 1;
+        ps[step] = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+    }
+    const bool shared_mb = (peers.scratch[0] == my_base);
+    int4* dst_mb = peers.scratch[0] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+    for (int k = start + tid; k < end; k += nt) {
+        const int i0 = (k - start) * 8;
+        const int4 out = r2d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, b, 0, i0);
+        y4[k] = out;
+        if (shared_mb) {
+            dst_mb[k] = out;
+        } else {
+#pragma unroll
+            for (int p = 0; p < NPEERS; ++p) ps[p][k] = out;
+        }
+    }
+
+    r2d_ar_handshake<4>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+    r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+
+    const int4* src[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+        src[r] = (r == rank) ? (const int4*)y4
+                             : (my_base + ((size_t)parity * 4 + r) * (size_t)slot_stride16);
+    for (int k = start + tid; k < end; k += nt) {
+        const int4 v = hcf_ar_vsum4(src, k);
+        y4[k] = v;
+        const int i0 = (k - start) * 8;
+        r2d_ar_hc_write_word(inj_prev, h, b, i0, n, 4, iprow, hrow,
+                             reinterpret_cast<const unsigned short*>(&v));
+    }
+    __threadfence_block();
+    __syncthreads();
+    hcf_normdec_kernel_body<4, false, false>(h, hrow, gain, wadd, injw, sc, Nf, inj_out, irow_out,
+                                             n, eps);
+    if (CH::on) r2d_chain_done();
+}
+
 __global__ void hc_write_inplace_kernel(
     uint16_t* __restrict__ h, long hrow, const uint16_t* __restrict__ y, long yrow,
     const uint16_t* __restrict__ injp, long iprow, long n, int hc, long rows) {
@@ -3277,7 +3366,8 @@ extern "C" void r2d_hc_read_pin_prefill(int form) { g_hc_prefill_form = form; }
  * takes it), else the launches' result. */
 
 static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps, float wadd,
-                      const uint16_t* injpp = nullptr, long iprow = 0, void* ar_inst = nullptr) {
+                      const uint16_t* injpp = nullptr, long iprow = 0, void* ar_inst = nullptr,
+                      const R2dArGather* g_in = nullptr) {
     const RadTensor* h    = r2d_opt(a, HCR_H);
     const RadTensor* w    = r2d_opt(a, HCR_W);
     const RadTensor* down = r2d_opt(a, HCR_DOWN);
@@ -3602,12 +3692,20 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                 r2d_ar_aql_next_fence(st, chain ? kR2dArFenceAcqSys : kR2dArFenceBothSys);
                 {
                     R2dChainScope cs(chain);
-                    hcf_ar_normdec_kernel<CH><<<dim3((unsigned)rows), 1024, 0, st>>>(
-                        (int4*)xp, peers, (const int4*)(uintptr_t)my_sc,
-                        (unsigned int*)(uintptr_t)my_fl, (unsigned int*)(uintptr_t)my_sq,
-                        injpp, iprow, (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow,
-                        (int)n, eps, (int)slot16, ari.rank, cfgv.drain, cfgv.acq, 1, gate,
-                        (unsigned int*)(uintptr_t)gctr);
+                    if (g_in)
+                        hcf_ar_gather_normdec_kernel<CH><<<dim3((unsigned)rows), 1024, 0, st>>>(
+                            (int4*)xp, peers, (const int4*)(uintptr_t)my_sc,
+                            (unsigned int*)(uintptr_t)my_fl, (unsigned int*)(uintptr_t)my_sq,
+                            injpp, iprow, (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow,
+                            (int)n, eps, (int)slot16, ari.rank, cfgv.drain, cfgv.acq, 1, *g_in,
+                            gate, (unsigned int*)(uintptr_t)gctr);
+                    else
+                        hcf_ar_normdec_kernel<CH><<<dim3((unsigned)rows), 1024, 0, st>>>(
+                            (int4*)xp, peers, (const int4*)(uintptr_t)my_sc,
+                            (unsigned int*)(uintptr_t)my_fl, (unsigned int*)(uintptr_t)my_sq,
+                            injpp, iprow, (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow,
+                            (int)n, eps, (int)slot16, ari.rank, cfgv.drain, cfgv.acq, 1, gate,
+                            (unsigned int*)(uintptr_t)gctr);
                 }
             } else if (injpp)
                 hcf_normdec_kernel<4, CH, true><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
@@ -4258,7 +4356,7 @@ static int hcb_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
 }
 
 static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t,
-                        void* ar_inst = nullptr) {
+                        void* ar_inst = nullptr, const R2dArGather* g_in = nullptr) {
     (void)g_hc_prefill_form;
     const RadTensor* h    = r2d_opt(a, HCR_H);
     const RadTensor* w    = r2d_opt(a, HCR_W);
@@ -4323,7 +4421,7 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t,
         if (xrow != n || xr < rows || ((uintptr_t)r2d_p(x) & 15)) return R2D_NO(RAD_E_STRIDE);
     }
     if (f8) {
-        const int frc = hcf_launch(a, s, p, eps, wadd, injpp, iprow, ar_inst);
+        const int frc = hcf_launch(a, s, p, eps, wadd, injpp, iprow, ar_inst, g_in);
         if (frc != 1) return frc;
     } else {
         const int brc = hcb_launch(a, s, p, eps, wadd, injpp, iprow);
@@ -4464,6 +4562,52 @@ extern "C" int r2d_rad_hc_wread_ar(const RadArgs* a, RadStream s) {
     long long gv = 0;
     const bool has_gate = !use_host && rad_args_geti(a, "link_gate", &gv) && gv;
     const int drc = hc_read_impl(a, s, injp, ar);
+    return drc == RAD_OK && has_gate ? RAD_LINK_ENDED : drc;
+}
+
+extern "C" int r2d_rad_hc_gwread_ar(const RadArgs* a, RadStream s) {
+    const RadTensor* injp = r2d_opt(a, HCR_INJP);
+    const RadTensor* ye   = r2d_opt(a, HCR_INJP + 1);
+    const RadTensor* ew   = r2d_opt(a, HCR_INJP + 2);
+    const RadTensor* srt  = r2d_opt(a, HCR_INJP + 3);
+    const RadTensor* sh   = r2d_opt(a, HCR_INJP + 4);
+    const RadTensor* sg   = r2d_opt(a, HCR_INJP + 5);
+    if (!injp || !ye || !ew || !srt || !a->instance) return R2D_NO(RAD_E_INVAL);
+    if ((sh != nullptr) != (sg != nullptr)) return R2D_NO(RAD_E_INVAL);
+    void* ar = static_cast<HcWCacheInst*>(a->instance)->ar_inst;
+    if (!ar) return R2D_NO(RAD_E_STATE);
+    R2dArHcWideInfo ari{};
+    if (r2d_ar_hc_wide_info(ar, &ari) != RAD_OK) return R2D_NO(RAD_E_STATE);
+    if (a->n_t <= 0) return R2D_NO(RAD_E_SHAPE);
+    const long long rows = a->t[0].shape[0];
+    const long long n = r2d_geti_or(a, "n", 0);
+    const long long top_k = r2d_geti_or(a, "top_k", 0);
+    if (top_k < 1 || top_k > R2D_ARG_SLOTS || rows < 1 || rows > 8) return R2D_NO(RAD_E_SHAPE);
+    const long long ye_ld = r2d_row_pitch(ye);
+    const long long ew_ld = r2d_row_pitch(ew);
+    const long long sh_ld = sh ? r2d_row_pitch(sh) : 0;
+    const long long sg_ld = sg ? r2d_row_pitch(sg) : 0;
+    if (ye_ld < 0 || (ye_ld % 8) || ew_ld < top_k || (sh && sh_ld < n) || (sg && sg_ld < 1))
+        return R2D_NO(RAD_E_STRIDE);
+    if (ye->dtype != RAD_BF16 || ew->dtype != RAD_BF16 || srt->dtype != RAD_I32 ||
+        (sh && sh->dtype != RAD_BF16) || (sg && sg->dtype != RAD_BF16))
+        return R2D_NO(RAD_E_DTYPE);
+    const char* act = r2d_gets(a, "act");
+    const bool sig = !act || !*act || !std::strcmp(act, "sigmoid");
+    R2dArGather G;
+    std::memset(&G, 0, sizeof G);
+    G.ye = (const unsigned short*)r2d_p(ye);
+    G.ew = (const unsigned short*)r2d_p(ew);
+    G.sorted = (const int*)r2d_p(srt);
+    G.sh = sh ? (const unsigned short*)r2d_p(sh) : nullptr;
+    G.sg = sg ? (const unsigned short*)r2d_p(sg) : nullptr;
+    G.ye_ld = ye_ld; G.ew_ld = ew_ld; G.sh_ld = sh_ld; G.sg_ld = sg_ld;
+    G.top_k = (int)top_k; G.T = (int)(rows * top_k); G.sig = sig ? 1 : 0;
+    const bool use_host = !ari.host && ari.my_scratch_host != 0 &&
+                          (long long)(rows * n * 2) <= ari.host_slot_bytes;
+    long long gv = 0;
+    const bool has_gate = !use_host && rad_args_geti(a, "link_gate", &gv) && gv;
+    const int drc = hc_read_impl(a, s, injp, ar, &G);
     return drc == RAD_OK && has_gate ? RAD_LINK_ENDED : drc;
 }
 

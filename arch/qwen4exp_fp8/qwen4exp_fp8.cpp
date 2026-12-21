@@ -1615,8 +1615,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         m.hccfg, hw, mixs));
         /* The previous layer's feed-forward write folded into this read (hc_write_read) at decode
          * heights. RADIANCE_HC_WRITE_READ=0 keeps the pair. */
-        if (l > 0 && hc_wread_on())
+        if (l > 0 && hc_wread_on()) {
             RAD_ARCH_TRY(lay.hc_mix.declare_wread(b, m.b_inj2, std::max(kHcWreadRows, m.piece_rows)));
+            if (m.layers[(size_t)(l - 1)].hc_ffn.op_ar_gather_write)
+                RAD_ARCH_TRY(lay.hc_mix.declare_gwread_ar(b, m.b_inj2, std::max(kHcWreadRows, m.piece_rows),
+                                                          m.layers[(size_t)(l - 1)].hc_ffn.gsrc));
+        }
 
         /* `Src::norm = nullptr` is the blocks' "input already normed and quantised" mode, and
          * `add_out = false` stops them adding into the stream; the connection's write half does
@@ -3462,10 +3466,11 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
     auto wflush = [&] { if (pend) { pend->write(c, T, 0, T); pend = nullptr; } };
     auto wdefer = [&](const HyperConn& hcn) {
         wflush();
-        if (wfuse && (!hcn.takes_ar(T) || (wfuse_ar && !hcn.takes_gather(T)))) pend = &hcn;
+        if (wfuse && (!hcn.takes_ar(T) || wfuse_ar)) pend = &hcn;
         else hcn.write(c, T, 0, T);
     };
     auto rd = [&](const HyperConn& hcn) {
+        if (pend && hcn.gwread_ar_takes(*pend, T, batch->ckpt_cut)) { hcn.gwread_ar(c, T, pend->gsrc); pend = nullptr; return; }
         if (pend && hcn.wread_ar_takes(*pend, T, batch->ckpt_cut)) { hcn.wread_ar(c, T); pend = nullptr; return; }
         if (pend && hcn.wread_takes(*pend, T, batch->ckpt_cut)) { hcn.wread(c, T); pend = nullptr; return; }
         wflush();

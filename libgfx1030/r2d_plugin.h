@@ -585,6 +585,7 @@ int     r2d_rad_hc_wread_init  (const RadParam*, int, int, int, void**);
 void    r2d_rad_hc_wread_fini  (void*);
 int     r2d_rad_hc_write_read  (const RadArgs*, RadStream);
 int     r2d_rad_hc_wread_ar    (const RadArgs*, RadStream);
+int     r2d_rad_hc_gwread_ar   (const RadArgs*, RadStream);
 int64_t r2d_rad_hc_read_scratch(const RadArgs*);
 int     r2d_rad_hc_write       (const RadArgs*, RadStream);
 
@@ -976,6 +977,7 @@ int r2d_shape_moe_mxfp4(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_mtp_enter      (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_read        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_write_read  (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_hc_gather_write_read(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_write       (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_project     (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_binary         (const RadParam*, int, int operand, RadOpdDesc*);

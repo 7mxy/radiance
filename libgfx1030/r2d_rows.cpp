@@ -1213,6 +1213,13 @@ static const RadConstraint cHcWreadArE4m3[] = {
     C_IN("dtype", "bf16"), C_IN("mix", "e4m3"), C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
 };
+static const RadConstraint cHcGwreadArE4m3[] = {
+    C_GE("M", 1), C_DIV("n", 512), C_LE("n", 7552), C_EQ("hc", 4),
+    C_DIV("lowrank", 64), C_LE("lowrank", 512), C_LE("group", 128), C_LE("inject", 1),
+    C_IN("dtype", "bf16"), C_IN("mix", "e4m3"), C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_GE("top_k", 1), C_LE("top_k", 64),
+    C_P2P,
+};
 static const RadConstraint cHcPlain[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
@@ -4996,6 +5003,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_layout_hc_e4m3, r2d_rad_relayout_hc_e4m3,
   r2d_shape_hc_write_read, r2d_rad_unrelayout_hc_e4m3 },
 
+{ "hc_gather_write_read_ar_e4m3", "hc_gather_write_read_ar", "norm",
+  "the four-rank exact decode gather+write fused in front of hc_read_e4m3's normdec in one launch",
+  "M 1..8; n a multiple of 512 and at most 7552; hc 4; lowrank a multiple of 64 up to 512; "
+  "group 0 or 128; top_k 1..64; exact wire at four ranks, all peer-accessible",
+  "as hc_read_e4m3, plus MoE gather, exact four-rank all-reduce of x, and bf16 inj_prev",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cHcGwreadArE4m3), NOTUNE,
+  r2d_rad_hc_wread_init, r2d_rad_hc_wread_fini, r2d_rad_hc_gwread_ar, r2d_rad_hc_read_scratch,
+  r2d_rad_layout_hc_e4m3, r2d_rad_relayout_hc_e4m3,
+  r2d_shape_hc_gather_write_read, r2d_rad_unrelayout_hc_e4m3 },
+
 { "gdn_gated_rmsnorm_h128_bf16", "gdn_gated_rmsnorm", "gdn",
   "gated rms norm over a row: out = rms(x) . w . act(z), for the prefill path only",
   "128 channels per row, one wave per row; silu or sigmoid gate",
@@ -7323,7 +7341,7 @@ extern "C" int rad_kernel_chain(int i) {
          * routed trellis GEMM at decode heights (their other forms stay plain), the computed
          * trellis's GEMV and 16-token tile, plain and gated, and the 128-group gated and gate
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
-        "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
+        "hc_read_e4m3", "hc_write_read_e4m3", "hc_write_read_ar_e4m3", "hc_gather_write_read_ar_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
         "gemm_iqr_nt_m64", "gemm_iqr_multi_m4", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
@@ -7473,6 +7491,7 @@ extern "C" int rad_kernel_collective(int i) {
         r2d_rad_ar_rmsnorm_quant_i8_4rank,
         r2d_rad_ar_mhc_post_collapse_rmsnorm, r2d_rad_ar_mhc_post_4rank,
         r2d_rad_hc_wread_ar,
+        r2d_rad_hc_gwread_ar,
     };
     for (RadLaunchFn f : kReleasing)
         if (k->launch == f) return 2;

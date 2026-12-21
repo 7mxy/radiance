@@ -474,6 +474,39 @@ extern "C" int r2d_shape_hc_write_read(const RadParam* p, int n_p, int operand, 
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_hc_gather_write_read(const RadParam* p, int n_p, int operand,
+                                              RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t lr = pi(p, n_p, "lowrank");
+    const int64_t inject = pi(p, n_p, "inject", 1);
+    const int64_t group  = pi(p, n_p, "group", 0);
+    const int64_t rotate = pi(p, n_p, "rotate", 0);
+    const int64_t k      = pi(p, n_p, "top_k");
+    if (M <= 0 || n <= 0 || k <= 0 || hc <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const int64_t HN = hc * n;
+    const RadOpdDesc l[] = {
+        opd(D, M, HN),                                        /* h */
+        opd((uint32_t)RAD_F32, HN),                           /* gain */
+        opd(D, lr, HN),                                       /* mix_down */
+        opd(D, HN, lr),                                       /* mix_up */
+        inject ? opd(D, hc, HN) : opd_none(),                 /* inject_w */
+        opd(D, M, n),                                         /* x */
+        inject ? opd(D, M, hc) : opd_none(),                  /* inj */
+        group > 0 ? opd((uint32_t)RAD_F8E4M3, M, n) : opd_none(),
+        group > 0 ? opd((uint32_t)RAD_F32, M, n / (group > 0 ? group : 1)) : opd_none(),
+        group > 0 && rotate ? opd((uint32_t)RAD_F8E4M3, M, n) : opd_none(),
+        group > 0 && rotate ? opd((uint32_t)RAD_F32, M, n / group) : opd_none(),
+        opd(D, M, hc),                                        /* inj_prev */
+        opd(D, M * k, n),                                     /* ye */
+        opd(D, M, k),                                         /* ew */
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE), /* sorted */
+        opd(D, M, n),                                         /* sh */
+        opd(D, M),                                            /* sg */
+    };
+    R2D_PICK(l);
+}
+
 /* add and mul share an operand list. Only the elementwise form is described, the one every caller
  * issues; the broadcast form (`b` of exactly n elements against M rows) is a second geometry. */
 extern "C" int r2d_shape_binary(const RadParam* p, int n_p, int operand,
