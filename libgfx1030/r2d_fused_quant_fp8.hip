@@ -1182,7 +1182,7 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     const int e = gated_quant_fp8_launch(r2d_addr(gu), y ? r2d_addr(y) : 0, r2d_addr(q),
                                          r2d_addr(sc), (int)M, (int)K, mode, (int)gp, (int)yp,
                                          (int)qp, (int)sp, stream, rot, q->dtype == RAD_I8, wide,
-                                         r2d_geti_or(a, "chain", 0) != 0 && M <= 64);   /* decode heights */
+                                         r2d_geti_or(a, "chain", 0) != 0 && M <= (wide ? 64 : 64 * 16));   /* decode heights */
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
@@ -1255,7 +1255,7 @@ static int rad_gate_quant(const RadArgs* a, RadStream stream, bool rot) {
                                       r2d_addr(q), r2d_addr(sc), (int)M, (int)K, mode,
                                       (int)gp, (int)xp, (int)yp, (int)qp, (int)sp, stream,
                                       q->dtype == RAD_I8, rot, wide,
-                                      r2d_geti_or(a, "chain", 0) != 0 && M <= 64);   /* decode heights */
+                                      r2d_geti_or(a, "chain", 0) != 0 && M <= 64 * 32);   /* decode heights */
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
