@@ -978,7 +978,10 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
     };
     Slot r[D];
 #pragma unroll
-    for (int d = 0; d < D; ++d) load(r[d], d < ng ? d : ng - 1);
+    for (int d = 0; d < D; ++d) {
+        if constexpr (MR <= 4) load(r[d], d < ng ? d : ng - 1);
+        else if (d < ng) load(r[d], d);
+    }
 
     float acc[MR];
     int part[MR];
@@ -1021,8 +1024,8 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                     }
                 }
             }
-            /* Unconditional (the tail reloads the last group), so the waitcnt pass can count. */
-            load(r[d], g + D < ng ? g + D : ng - 1);
+            if constexpr (MR <= 4) load(r[d], g + D < ng ? g + D : ng - 1);
+            else if (g + D < ng) load(r[d], g + D);
         }
     }
 
@@ -1068,7 +1071,7 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
                       __hip_bfloat16* C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
                       int SK, hipStream_t stream, bool chain) {
     if (SK < 1 || SK > 16 || (K / SB) % SK) return -1;
-    const int MR = M <= 4 ? M : (M <= 6 ? 6 : 8);
+    const int MR = M <= 8 ? M : 8;
     const int want = I8V_BLOCK_WAVES;
     const int tpb = (want + SK - 1) / SK, waves = tpb * SK;
     if (waves > 16) return -1;
@@ -1076,13 +1079,14 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
     const int yblocks = (M + 7) / 8;
     const size_t smem = SK > 1 ? (size_t)waves * 16 * MR * 4 : 0;
     const int rotf = 1;
-#define I8VG(MR_, CH_) hipLaunchKernelGGL((r2d_gemm_i8v_kernel<MR_, I8V_D, SB, CH_>), dim3(nblocks, yblocks), \
+#define I8VG(MR_, D_, CH_) hipLaunchKernelGGL((r2d_gemm_i8v_kernel<MR_, D_, SB, CH_>), dim3(nblocks, yblocks), \
                                           dim3(waves * 32), smem, stream, A, As, W, Ws, C, M, K, N,   \
                                           a_ld, sa_ld, c_ld, SK, tpb, rotf)
-#define I8VM(CH_) do { switch (MR) { case 1: I8VG(1, CH_); break; case 2: I8VG(2, CH_); break;  \
-                                     case 3: I8VG(3, CH_); break; case 4: I8VG(4, CH_); break;  \
-                                     case 6: I8VG(6, CH_); break;                                 \
-                                     default: I8VG(8, CH_); break; } } while (0)
+#define I8VM(CH_) do { switch (MR) { case 1: I8VG(1, I8V_D, CH_); break; case 2: I8VG(2, I8V_D, CH_); break;  \
+                                     case 3: I8VG(3, I8V_D, CH_); break; case 4: I8VG(4, I8V_D, CH_); break;  \
+                                     case 5: I8VG(5, I8V_D, CH_); break; case 6: I8VG(6, I8V_D, CH_); break;  \
+                                     case 7: I8VG(7, I8V_D, CH_); break;                                      \
+                                     default: I8VG(8, I8V_D, CH_); break; } } while (0)
     if (chain) I8VM(r4dchain); else I8VM(R2dUnchained);
 #undef I8VM
 #undef I8VG
