@@ -1254,7 +1254,7 @@ static int gdn_conv_recurrent_impl(const RadArgs* a, RadStream s, bool had) {
     const long long mql = cst->shape[2] - (R2D_GDN_CONV_W - 2);
     if (mql < 1) return R2D_NO(RAD_E_SHAPE);
     if (mql > 16) return R2D_NO(RAD_E_UNSUPPORTED);
-    const int cv_mode = (mql > RU_CVT) ? 2 : 1;
+    const int cv_mode = (mql > RU_CVT && T > RU_CVT) ? 2 : 1;
 
     /* The recurrent half's checks, as in r2d_rad_gdn_recurrent_update. */
     const int anc = ru_state_form(a);

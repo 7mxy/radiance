@@ -4005,7 +4005,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8)
 #define HCF_UP_DEC(RT, LR, CH) HCF_UP_DEC_EX(RT, LR, CH, 0, 0)
         if (dec1) {
-            if (lr == 320 && rows <= 8 && (HN % 64) == 0) {
+            if (lr == 320 && rows <= 16 && (HN % 64) == 0) {
                 auto launch_d3f = [&](auto ch_tag) {
                     using CH = decltype(ch_tag);
 #define HCF_D3F(MR_) do {                                                                          \
@@ -4027,7 +4027,15 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                         case 5: HCF_D3F(5); break;
                         case 6: HCF_D3F(6); break;
                         case 7: HCF_D3F(7); break;
-                        default: HCF_D3F(8); break;
+                        case 8: HCF_D3F(8); break;
+                        case 9: HCF_D3F(9); break;
+                        case 10: HCF_D3F(10); break;
+                        case 11: HCF_D3F(11); break;
+                        case 12: HCF_D3F(12); break;
+                        case 13: HCF_D3F(13); break;
+                        case 14: HCF_D3F(14); break;
+                        case 15: HCF_D3F(15); break;
+                        default: HCF_D3F(16); break;
                     }
 #undef HCF_D3F
                 };
