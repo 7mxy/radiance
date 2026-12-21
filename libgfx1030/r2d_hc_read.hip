@@ -692,6 +692,156 @@ __device__ __forceinline__ int4 hcf_ar_vsum4(const int4* const* src, int k) {
     return o;
 }
 
+__device__ __forceinline__ int4 hcf_ar_vsum4_vals(const int4& v0, const int4& v1,
+                                                  const int4& v2, const int4& v3) {
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+    const int4 vs[4] = { v0, v1, v2, v3 };
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const __hip_bfloat16* pv = reinterpret_cast<const __hip_bfloat16*>(&vs[r]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] += r2d_ar_to_f(pv[j]);
+    }
+    int4 o;
+    __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&o);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) r2d_ar_from_f(acc[j], po[j]);
+    return o;
+}
+
+/* Preload normdec inputs (overlapped with peer PCIe flight after r2d_ar_publish). */
+template <int HC>
+__device__ __forceinline__ void hcf_normdec_preload(
+    const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain,
+    const uint16_t* __restrict__ injw, int n, int m, int tid,
+    uint4 (&hv)[2], float4 (&g0)[2], float4 (&g1)[2], uint4 (&iv)[2][HC]) {
+    const int c = tid >> 8, v = tid & 255;
+    const int HN = HC * n, nch = n / 8;
+    const uint16_t* hr = h + (long)m * hrow + (long)c * n;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = v + 256 * j;
+        if (i < nch) {
+            const long k0 = (long)c * n + i * 8;
+            hv[j] = *(const uint4*)(hr + i * 8);
+            g0[j] = *(const float4*)(gain + k0);
+            g1[j] = *(const float4*)(gain + k0 + 4);
+            if (injw)
+#pragma unroll
+                for (int cc = 0; cc < HC; ++cc) iv[j][cc] = *(const uint4*)(injw + (long)cc * HN + k0);
+        }
+    }
+}
+
+/* Fuse hc_write (using exact r2d_ar_hc_write_word f2bf round-half-away!) from LDS s_y into the
+ * preloaded hv[], write h once, and complete hcf_normdec_kernel_body<4, false, false>. */
+template <int HC>
+__device__ __forceinline__ void hcf_normdec_finish_from_sy(
+    uint16_t* __restrict__ h, long hrow, float wadd,
+    const uint16_t* __restrict__ injw, float* __restrict__ sc, uint16_t* __restrict__ Nf,
+    uint16_t* __restrict__ inj_out, long irow_out,
+    const uint16_t* __restrict__ inj_prev, long iprow,
+    const int4* s_y, int n, float eps, int m, int tid,
+    uint4 (&hv)[2], const float4 (&g0)[2], const float4 (&g1)[2], const uint4 (&iv)[2][HC]) {
+    constexpr int HN_CH = 2;
+    __shared__ float red[HC][8];
+    __shared__ float ired[HC][HC][8];
+    const int c = tid >> 8, v = tid & 255;
+    const int lane = tid & 31, wv = v >> 5;
+    const int HN = HC * n, nch = n / 8;
+    uint16_t* hr = h + (long)m * hrow + (long)c * n;
+    const float g_injp = bf2f(inj_prev[(long)m * iprow + c]);
+#pragma unroll
+    for (int j = 0; j < HN_CH; ++j) {
+        const int i = v + 256 * j;
+        if (i < nch) {
+            const int4 yv = s_y[i];
+            auto upd = [&](uint32_t hw, uint32_t yw) -> uint32_t {
+                const uint16_t h0 = f2bf(bf2f((uint16_t)hw) + g_injp * bf2f((uint16_t)yw));
+                const uint16_t h1 = f2bf(bf2f((uint16_t)(hw >> 16)) + g_injp * bf2f((uint16_t)(yw >> 16)));
+                return (uint32_t)h0 | ((uint32_t)h1 << 16);
+            };
+            hv[j] = make_uint4(upd(hv[j].x, (uint32_t)yv.x), upd(hv[j].y, (uint32_t)yv.y),
+                               upd(hv[j].z, (uint32_t)yv.z), upd(hv[j].w, (uint32_t)yv.w));
+            *(uint4*)(hr + i * 8) = hv[j];
+        }
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < HN_CH; ++j) {
+        if (v + 256 * j >= nch) break;
+        const uint32_t d[4] = { hv[j].x, hv[j].y, hv[j].z, hv[j].w };
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float a = bf16_to_f32((uint16_t)d[e]), b = bf16_to_f32((uint16_t)(d[e] >> 16));
+            ss += a * a;
+            ss += b * b;
+        }
+    }
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask);
+    if (lane == 0) red[c][wv] = ss;
+    __syncthreads();
+    float t = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) t += red[c][i];
+    const float sm = 1.0f / sqrtf(t / (float)n + eps);
+    if (v == 0) sc[m * kHcfMaxHc + c] = sm;
+    float ip[HC];
+#pragma unroll
+    for (int cc = 0; cc < HC; ++cc) ip[cc] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < HN_CH; ++j) {
+        const int i = v + 256 * j;
+        if (i >= nch) break;
+        const long k0 = (long)c * n + i * 8;
+        const uint32_t hw[4] = { hv[j].x, hv[j].y, hv[j].z, hv[j].w };
+        const float gg[8] = { g0[j].x + wadd, g0[j].y + wadd, g0[j].z + wadd, g0[j].w + wadd,
+                              g1[j].x + wadd, g1[j].y + wadd, g1[j].z + wadd, g1[j].w + wadd };
+        float nv[8];
+        uint32_t ad[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint16_t nb0 = f32_to_bf16(bf16_to_f32((uint16_t)(hw[e] & 0xffffu)) * sm * gg[2 * e]);
+            const uint16_t nb1 = f32_to_bf16(bf16_to_f32((uint16_t)(hw[e] >> 16)) * sm * gg[2 * e + 1]);
+            nv[2 * e]     = bf16_to_f32(nb0);
+            nv[2 * e + 1] = bf16_to_f32(nb1);
+            ad[e] = hcf_pk16(nv[2 * e], nv[2 * e + 1]);
+        }
+        *(uint4*)(Nf + (long)m * HN + k0) = make_uint4(ad[0], ad[1], ad[2], ad[3]);
+        if (injw)
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                const uint32_t iw[4] = { iv[j][cc].x, iv[j][cc].y, iv[j][cc].z, iv[j][cc].w };
+                float u = ip[cc];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    u += nv[2 * e] * bf16_to_f32((uint16_t)iw[e]);
+                    u += nv[2 * e + 1] * bf16_to_f32((uint16_t)(iw[e] >> 16));
+                }
+                ip[cc] = u;
+            }
+    }
+    if (!inj_out) return;
+#pragma unroll
+    for (int cc = 0; cc < HC; ++cc) {
+        float u = ip[cc];
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) u += __shfl_xor(u, mask);
+        if (lane == 0) ired[cc][c][wv] = u;
+    }
+    __syncthreads();
+    if (tid < HC) {
+        float u = 0.0f;
+        for (int cs = 0; cs < HC; ++cs)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) u += ired[tid][cs][i];
+        inj_out[(long)m * irow_out + tid] = f32_to_bf16(2.0f * hcf_sigmoid(u * (1.0f / (float)HC)));
+    }
+}
+
 template <class CH>
 __global__ __launch_bounds__(1024)
 void hcf_ar_normdec_kernel(
@@ -709,6 +859,7 @@ void hcf_ar_normdec_kernel(
     constexpr int NPEERS = 3;
     const int b = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
     __shared__ unsigned int s_seq, s_slot;
+    __shared__ int4 s_y[512];
     const long long gate_word = r2d_ar_link_word(gate, (unsigned int)tid);
     r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
     const unsigned int s = s_seq;
@@ -724,36 +875,80 @@ void hcf_ar_normdec_kernel(
         ps[step] = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
     }
     const bool shared_mb = (peers.scratch[0] == my_base);
-    if (shared_mb) {
-        int4* dst = peers.scratch[0] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
-        for (int k = start + tid; k < end; k += nt) dst[k] = y4[k];
-    } else {
-        for (int k = start + tid; k < end; k += nt) {
-            const int4 v = y4[k];
+    if (wpr <= 512) {
+        int4 my_val{};
+        if (tid < wpr) {
+            const int k = start + tid;
+            my_val = y4[k];
+            if (shared_mb) {
+                int4* dst = peers.scratch[0] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+                dst[k] = my_val;
+            } else {
 #pragma unroll
-            for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+                for (int p = 0; p < NPEERS; ++p) ps[p][k] = my_val;
+            }
         }
-    }
+        r2d_ar_publish<4>(peers, b, rank, 2u * s, drain, pub);
 
-    r2d_ar_handshake<4>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
-    r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+        uint4 hv[2];
+        float4 g0[2], g1[2];
+        uint4 iv[2][4];
+        hcf_normdec_preload<4>(h, hrow, gain, injw, n, b, tid, hv, g0, g1, iv);
 
-    const int4* src[4];
+        r2d_ar_await<4>(peers, my_flags, b, 2u * s, acq);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+
+        if (tid < wpr) {
+            const int k = start + tid;
+            const int pr0 = (0 < rank) ? 0 : 1;
+            const int pr1 = (1 < rank) ? 1 : 2;
+            const int pr2 = (2 < rank) ? 2 : 3;
+            const int4 p0 = my_base[((size_t)parity * 4 + pr0) * (size_t)slot_stride16 + k];
+            const int4 p1 = my_base[((size_t)parity * 4 + pr1) * (size_t)slot_stride16 + k];
+            const int4 p2 = my_base[((size_t)parity * 4 + pr2) * (size_t)slot_stride16 + k];
+            const int4 v0 = (rank == 0) ? my_val : p0;
+            const int4 v1 = (rank == 1) ? my_val : ((rank < 1) ? p0 : p1);
+            const int4 v2 = (rank == 2) ? my_val : ((rank < 2) ? p1 : p2);
+            const int4 v3 = (rank == 3) ? my_val : p2;
+            const int4 v = hcf_ar_vsum4_vals(v0, v1, v2, v3);
+            y4[k] = v;
+            s_y[tid] = v;
+        }
+        __syncthreads();
+        hcf_normdec_finish_from_sy<4>(h, hrow, wadd, injw, sc, Nf, inj_out, irow_out,
+                                      inj_prev, iprow, s_y, n, eps, b, tid, hv, g0, g1, iv);
+    } else {
+        if (shared_mb) {
+            int4* dst = peers.scratch[0] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
+            for (int k = start + tid; k < end; k += nt) dst[k] = y4[k];
+        } else {
+            for (int k = start + tid; k < end; k += nt) {
+                const int4 v = y4[k];
 #pragma unroll
-    for (int r = 0; r < 4; ++r)
-        src[r] = (r == rank) ? (const int4*)y4
-                             : (my_base + ((size_t)parity * 4 + r) * (size_t)slot_stride16);
-    for (int k = start + tid; k < end; k += nt) {
-        const int4 v = hcf_ar_vsum4(src, k);
-        y4[k] = v;
-        const int row = k / wpr, i0 = (k - row * wpr) * 8;
-        r2d_ar_hc_write_word(inj_prev, h, row, i0, n, 4, iprow, hrow,
-                             reinterpret_cast<const unsigned short*>(&v));
+                for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+            }
+        }
+
+        r2d_ar_handshake<4>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+
+        const int4* src[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            src[r] = (r == rank) ? (const int4*)y4
+                                 : (my_base + ((size_t)parity * 4 + r) * (size_t)slot_stride16);
+        for (int k = start + tid; k < end; k += nt) {
+            const int4 v = hcf_ar_vsum4(src, k);
+            y4[k] = v;
+            const int row = k / wpr, i0 = (k - row * wpr) * 8;
+            r2d_ar_hc_write_word(inj_prev, h, row, i0, n, 4, iprow, hrow,
+                                 reinterpret_cast<const unsigned short*>(&v));
+        }
+        __threadfence_block();
+        __syncthreads();
+        hcf_normdec_kernel_body<4, false, false>(h, hrow, gain, wadd, injw, sc, Nf, inj_out, irow_out,
+                                                 n, eps);
     }
-    __threadfence_block();
-    __syncthreads();
-    hcf_normdec_kernel_body<4, false, false>(h, hrow, gain, wadd, injw, sc, Nf, inj_out, irow_out,
-                                             n, eps);
     if (CH::on) r2d_chain_done();
 }
 
@@ -781,6 +976,7 @@ void hcf_ar_gather_normdec_kernel(
     __shared__ int   s_i[R2D_ARG_SLOTS];
     __shared__ float s_w[R2D_ARG_SLOTS];
     __shared__ float s_g[1];
+    __shared__ int4  s_y[512];
     const long long gate_word = r2d_ar_link_word(gate, (unsigned int)tid);
     r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
     const unsigned int s = s_seq;
@@ -812,37 +1008,81 @@ void hcf_ar_gather_normdec_kernel(
     }
     const bool shared_mb = (peers.scratch[0] == my_base);
     int4* dst_mb = peers.scratch[0] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
-    for (int k = start + tid; k < end; k += nt) {
-        const int i0 = (k - start) * 8;
-        const int4 out = r2d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, b, 0, i0);
-        y4[k] = out;
-        if (shared_mb) {
-            dst_mb[k] = out;
-        } else {
+    if (wpr <= 512) {
+        int4 my_val{};
+        if (tid < wpr) {
+            const int k = start + tid;
+            const int i0 = tid * 8;
+            my_val = r2d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, b, 0, i0);
+            if (shared_mb) {
+                dst_mb[k] = my_val;
+            } else {
 #pragma unroll
-            for (int p = 0; p < NPEERS; ++p) ps[p][k] = out;
+                for (int p = 0; p < NPEERS; ++p) ps[p][k] = my_val;
+            }
         }
-    }
+        r2d_ar_publish<4>(peers, b, rank, 2u * s, drain, pub);
 
-    r2d_ar_handshake<4>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
-    r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+        uint4 hv[2];
+        float4 g0[2], g1[2];
+        uint4 iv[2][4];
+        hcf_normdec_preload<4>(h, hrow, gain, injw, n, b, tid, hv, g0, g1, iv);
 
-    const int4* src[4];
+        r2d_ar_await<4>(peers, my_flags, b, 2u * s, acq);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+
+        if (tid < wpr) {
+            const int k = start + tid;
+            const int pr0 = (0 < rank) ? 0 : 1;
+            const int pr1 = (1 < rank) ? 1 : 2;
+            const int pr2 = (2 < rank) ? 2 : 3;
+            const int4 p0 = my_base[((size_t)parity * 4 + pr0) * (size_t)slot_stride16 + k];
+            const int4 p1 = my_base[((size_t)parity * 4 + pr1) * (size_t)slot_stride16 + k];
+            const int4 p2 = my_base[((size_t)parity * 4 + pr2) * (size_t)slot_stride16 + k];
+            const int4 v0 = (rank == 0) ? my_val : p0;
+            const int4 v1 = (rank == 1) ? my_val : ((rank < 1) ? p0 : p1);
+            const int4 v2 = (rank == 2) ? my_val : ((rank < 2) ? p1 : p2);
+            const int4 v3 = (rank == 3) ? my_val : p2;
+            const int4 v = hcf_ar_vsum4_vals(v0, v1, v2, v3);
+            y4[k] = v;
+            s_y[tid] = v;
+        }
+        __syncthreads();
+        hcf_normdec_finish_from_sy<4>(h, hrow, wadd, injw, sc, Nf, inj_out, irow_out,
+                                      inj_prev, iprow, s_y, n, eps, b, tid, hv, g0, g1, iv);
+    } else {
+        for (int k = start + tid; k < end; k += nt) {
+            const int i0 = (k - start) * 8;
+            const int4 out = r2d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, b, 0, i0);
+            y4[k] = out;
+            if (shared_mb) {
+                dst_mb[k] = out;
+            } else {
 #pragma unroll
-    for (int r = 0; r < 4; ++r)
-        src[r] = (r == rank) ? (const int4*)y4
-                             : (my_base + ((size_t)parity * 4 + r) * (size_t)slot_stride16);
-    for (int k = start + tid; k < end; k += nt) {
-        const int4 v = hcf_ar_vsum4(src, k);
-        y4[k] = v;
-        const int i0 = (k - start) * 8;
-        r2d_ar_hc_write_word(inj_prev, h, b, i0, n, 4, iprow, hrow,
-                             reinterpret_cast<const unsigned short*>(&v));
+                for (int p = 0; p < NPEERS; ++p) ps[p][k] = out;
+            }
+        }
+
+        r2d_ar_handshake<4>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)gridDim.x, (unsigned int)tid);
+
+        const int4* src[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            src[r] = (r == rank) ? (const int4*)y4
+                                 : (my_base + ((size_t)parity * 4 + r) * (size_t)slot_stride16);
+        for (int k = start + tid; k < end; k += nt) {
+            const int4 v = hcf_ar_vsum4(src, k);
+            y4[k] = v;
+            const int i0 = (k - start) * 8;
+            r2d_ar_hc_write_word(inj_prev, h, b, i0, n, 4, iprow, hrow,
+                                 reinterpret_cast<const unsigned short*>(&v));
+        }
+        __threadfence_block();
+        __syncthreads();
+        hcf_normdec_kernel_body<4, false, false>(h, hrow, gain, wadd, injw, sc, Nf, inj_out, irow_out,
+                                                 n, eps);
     }
-    __threadfence_block();
-    __syncthreads();
-    hcf_normdec_kernel_body<4, false, false>(h, hrow, gain, wadd, injw, sc, Nf, inj_out, irow_out,
-                                             n, eps);
     if (CH::on) r2d_chain_done();
 }
 
