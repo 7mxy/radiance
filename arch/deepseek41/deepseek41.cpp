@@ -436,6 +436,7 @@ struct Model {
      * a block of the candidate layer's width, i32 words a row (0: the model has no candidates). */
     int64_t irows = 0, iparts = 0, kwords = 0;
     bool index_shardq = false;
+    bool index_shardq_trace = false;
     /* The attention world (geometry()): attention ranks [0, aw), this rank's index `ar` in it and
      * its `gr` output groups; `zero` for an attention-zero rank. */
     int aw = 1, ar = 0;
@@ -1044,11 +1045,7 @@ static int64_t index_shardq_part(int64_t run, int rank) {
 }
 static bool index_shardq_requested() {
     if (const char* s = std::getenv("RADIANCE_DS41_INDEX_SHARDQ")) return !std::strcmp(s, "1");
-#ifdef RAD_DS41_INDEX_SHARDQ_EXPERIMENT
-    return true;
-#else
     return false;
-#endif
 }
 static void index_runs(Model& m) {
     const auto& g = m.g;
@@ -2694,6 +2691,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         (index_shardq_requested() && g.world == kIndexShardRanks && m.aw == g.world &&
          c.ih == 32 && c.idim == 128 && c.itopk == 512 && m.irows == kIndexShardRun &&
          rad_op_declared(b, "all_gather"));
+    if (real) m.index_shardq_trace = real->index_shardq_trace;
+    else if (m.index_shardq) {
+        if (const char* s = std::getenv("RADIANCE_DS41_INDEX_SHARDQ_TRACE"))
+            m.index_shardq_trace = !std::strcmp(s, "1");
+    }
     if (m.index_shardq && !real)
         rad_note(b, "index ShardQ enabled: rank %d, 64/256 rows, exact index gather; candidate-source layer replicated",
                  g.rank);
@@ -3612,7 +3614,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         RAD_ISSUE_N(x, m.contract, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
         RAD_ISSUE_N(x, m.fnorm, T, brows(m.xcol, T), RAD_W(m.final_gain), brows(m.final_hidden, T));
     }
-    if (shardq_runs > 0)
+    if (m.index_shardq_trace && shardq_runs > 0)
         fprintf(stderr, "index ShardQ rank=%d step=%d rows=%lld runs=%lld selected_rows=%lld\n",
                 g.rank, batch->step, (long long)T, (long long)shardq_runs,
                 (long long)(shardq_runs * kIndexShardRows));
