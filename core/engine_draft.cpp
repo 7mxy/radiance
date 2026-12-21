@@ -731,7 +731,9 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
         for (int i = 0; i < n; ++i) {
-            const bool lawless = (couple_draw_stage_[(size_t)i].mode & 0xFFu) != 1u;
+            /* Rock D6A: greedy rows record status==2 top-1 confidence (untouched idx[0]) so they
+             * adapt their depth instead of hitting lawless=3; status==0/invalid still falls back. */
+            const bool lawless = false;
             draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], lawless);
             if (!lawless) any_law = true;
             depth_of_[(size_t)i] = 0;
