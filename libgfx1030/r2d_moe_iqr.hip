@@ -1930,7 +1930,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         /* A tile of r rows holds at most r runs, so T slots serve every tile: slot x is run
          * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
         g.gx = (uint32_t)T;
-        g.dot_only = !a_sorted && T <= top_k;
+        g.dot_only = (T <= 16u * top_k);
         /* The band's one launch has a chained form; the run map's two launches stay plain. */
         g.chain = r2d_geti_or(a, "chain", 0) != 0;
     } else {
