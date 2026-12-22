@@ -42,7 +42,10 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace deepseek41 {
@@ -317,6 +320,7 @@ struct Layer {
     rad_op i_q = 0, i_rope = 0, i_qq = 0, i_w = 0, i_score = 0, i_cand = 0, i_topk = 0;
     /* index_score over run p of a step's rows (row_part p); i_runs[0] is i_score. */
     std::vector<rad_op> i_runs;
+    rad_op i_decode_score = 0, i_decode_topk = 0, i_decode_gather = 0;
     rad_op attn = 0, o_rope = 0, o_q = 0, o_a_cp = 0, o_b = 0, post_a = 0, attn_fill = 0, ar_attn = 0;
     std::vector<rad_op> o_a;
     /* The fused chains (fused()), each 0 where its chain above is declared instead: kv_n + kv_rope
@@ -431,6 +435,9 @@ struct Model {
      * plane (index_runs()), at most `iparts` runs a step; `kwords` is index_candidates' keep, a bit
      * a block of the candidate layer's width, i32 words a row (0: the model has no candidates). */
     int64_t irows = 0, iparts = 0, kwords = 0;
+    bool index_decode_shardq = false;
+    bool index_decode_shardq_trace = false;
+    rad_op index_decode_fill = 0;
     /* The attention world (geometry()): attention ranks [0, aw), this rank's index `ar` in it and
      * its `gr` output groups; `zero` for an attention-zero rank. */
     int aw = 1, ar = 0;
@@ -447,6 +454,7 @@ struct Model {
     rad_buf kvs = 0, stage = 0, page = 0, bpos = 0, nc = 0, pooled = 0, lat = 0, latn = 0,
             ik = 0, ikn = 0;
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
+    rad_buf decode_sel_part = 0;
     rad_buf ctok = 0, emb = 0, embd = 0, ekv = 0, ekv_part = 0;
     rad_buf final_hidden = 0, logit_input = 0, logits = 0;
     ActQ act{};
@@ -1023,6 +1031,36 @@ static int64_t keep_words(int64_t width, int64_t block) {
  * rows is one run, the unsplit op. */
 static constexpr int64_t kScorePlane = 256ll << 20;
 static constexpr int64_t kScoreRunMin = 256;
+/* Long decode and target verification have a small, independent row for each
+ * token. Give each rank an equal-width contiguous slice, then gather only the
+ * ordered I32 selections. Padded rows have no valid query; never read their
+ * position or candidate mask, and initialize their selection explicitly. */
+static constexpr int64_t kIndexDecodeShardRanks = 4;
+static constexpr int64_t kIndexDecodeShardMaxRows = 48;
+static constexpr int64_t kIndexDecodeShardLocalRows = kIndexDecodeShardMaxRows / kIndexDecodeShardRanks;
+static int64_t index_decode_shardq_rows(int64_t rows) {
+    return (rows + kIndexDecodeShardRanks - 1) / kIndexDecodeShardRanks;
+}
+static bool index_decode_shardq_eligible(int64_t T, int64_t live, int64_t S, int phase,
+                                        int64_t plane_rows, int64_t absolute_ctx) {
+    /* A single-sequence score of eight or more rows can use a tiled kernel;
+     * preserve the original form in that band. Multi-sequence decode uses
+     * the per-row form. */
+    return phase == RAD_PHASE_DECODE && T >= 2 && T <= kIndexDecodeShardMaxRows &&
+           T <= plane_rows && (S > 1 || T < 8) && live >= 65536 && absolute_ctx <= 262144;
+}
+static bool index_decode_shardq_requested() {
+    if (const char* s = std::getenv("RADIANCE_DS41_INDEX_DECODE_SHARDQ")) return !std::strcmp(s, "1");
+    return false;
+}
+static bool index_decode_shardq_first_trace(int rank, int64_t T, int64_t S, int64_t ctx, int n_spec) {
+    // Diagnostic only: one first issue per rank, token/sequence shape and long-context band.
+    static std::mutex lock;
+    static std::set<std::tuple<int, int64_t, int64_t, int64_t, int>> seen;
+    std::lock_guard<std::mutex> guard(lock);
+    if (seen.size() >= 256) return false;
+    return seen.emplace(rank, T, S, ctx / 131072, n_spec).second;
+}
 static void index_runs(Model& m) {
     const auto& g = m.g;
     const auto& c = m.c;
@@ -1262,7 +1300,11 @@ static int buffers(RadBuilder* b, Model& m) {
     m.iw = bf("index_w", { T, c.ih });
     m.score = decl_b(b, nm.f("index_score"), RAD_F32, { m.irows, m.cmax });
     if (m.kwords > 0) m.keep = decl_b(b, nm.f("index_keep"), RAD_I32, { T, m.kwords });
-    m.sel = decl_b(b, nm.f("index_sel"), RAD_I32, { T, c.itopk });
+    const int64_t sel_rows = m.index_decode_shardq ? index_decode_shardq_rows(T) * kIndexDecodeShardRanks : T;
+    m.sel = decl_b(b, nm.f("index_sel"), RAD_I32, { sel_rows, c.itopk });
+    if (m.index_decode_shardq)
+        // Preserve the scratch capacity used in the qualified historical graph.
+        m.decode_sel_part = decl_b(b, nm.f("index_decode_sel_part"), RAD_I32, { 64, c.itopk });
     m.cs_a = decl_b(b, nm.f("rope_window"), RAD_F32, { g.max_ctx, c.rope }, RAD_BUF_PERSIST);
     m.cs_b = decl_b(b, nm.f("rope_compressed"), RAD_F32, { g.max_ctx, c.rope }, RAD_BUF_PERSIST);
     if (!c.ple.empty()) {
@@ -1822,6 +1864,24 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                : std::initializer_list<rad_buf>{ m.score },
                           { m.sel });
             if (!L.i_topk) return RAD_E_INVAL;
+            if (m.index_decode_shardq && l != c.cand) {
+                std::vector<RadParam> ps = { RAD_RANGE("M", 1, kIndexDecodeShardLocalRows),
+                    RAD_INT("heads", c.ih), RAD_INT("dim", c.idim), RAD_INT("ratio", r),
+                    RAD_INT("width", width), RAD_F64("wscale", 1.0 / std::sqrt((double)c.idim * (double)c.ih)),
+                    RAD_STR("dtype", "bf16"), RAD_INT("row_part", g.rank) };
+                if (ikf) ps.push_back(RAD_STR("key_format", ikf));
+                L.i_decode_score = op(b, "index_score", ps, {}, { m.iq, m.iw }, { m.score });
+                tp[0] = RAD_RANGE("M", 1, kIndexDecodeShardLocalRows);
+                L.i_decode_topk = op(b, "index_topk", tp, {},
+                                     uses ? std::initializer_list<rad_buf>{ m.score, m.keep }
+                                          : std::initializer_list<rad_buf>{ m.score },
+                                     { m.decode_sel_part });
+                L.i_decode_gather = op(b, "all_gather",
+                    { RAD_INT("world_size", g.world),
+                      RAD_RANGE("numel", c.itopk, kIndexDecodeShardLocalRows * c.itopk),
+                      RAD_STR("dtype", "f32") }, {}, { m.decode_sel_part }, { m.sel });
+                if (!L.i_decode_score || !L.i_decode_topk || !L.i_decode_gather) return RAD_E_INVAL;
+            }
         }
 
         /* ---- the sparse attention and the output projection */
@@ -2636,6 +2696,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.irows = real->irows;
         m.iparts = real->iparts;
     }
+    m.index_decode_shardq = real ? real->index_decode_shardq :
+        (index_decode_shardq_requested() && g.world == kIndexDecodeShardRanks && m.aw == g.world &&
+         c.ih == 32 && c.idim == 128 && c.itopk == 512 && g.max_tok >= kIndexDecodeShardRanks &&
+         rad_op_declared(b, "all_gather") && rad_op_declared(b, "fill"));
+    if (real) m.index_decode_shardq_trace = real->index_decode_shardq_trace;
+    else if (m.index_decode_shardq) {
+        if (const char* s = std::getenv("RADIANCE_DS41_INDEX_DECODE_SHARDQ_TRACE"))
+            m.index_decode_shardq_trace = !std::strcmp(s, "1");
+        rad_note(b, "decode index ShardQ enabled: rank %d, equal padded query rows, exact I32 gather, absolute context <=262144; candidate-source layer replicated",
+                 g.rank);
+    }
     DS_TRY(ep_order_build(b, m, ctx->expert_split));
     if (c.n_layer > 0) {
         const int32_t* ord0 = (!m.ep_order.empty() && !m.ep_order[0].empty())
@@ -2653,6 +2724,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         DS_TRY(MoeQ::probe(b, nm, 0, s0, &m.moe_cfg0));
     }
     DS_TRY(buffers(b, m));
+    if (m.index_decode_shardq) {
+        m.index_decode_fill = op(b, "fill",
+            { RAD_RANGE("M", 1, kIndexDecodeShardLocalRows), RAD_INT("n", c.itopk),
+              RAD_STR("dtype", "i32"), RAD_F64("value", -1.0) }, {}, {}, { m.decode_sel_part });
+        if (!m.index_decode_fill) return RAD_E_INVAL;
+    }
     /* The drafter's source rows, one hc-mean row a target layer, written by the trunk step. */
     if (m.dsp.on && !m.zero &&
         !(m.dsp.src = decl_b(b, nm.f("dspark_src"), RAD_BF16, { g.max_tok, (int64_t)m.dsp.taps.size() * c.n_embd })))
@@ -3105,6 +3182,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
     const auto& c = m.c;
     const auto& g = m.g;
     const int64_t T = batch->n_tok, S = batch->n_seq, D = c.n_embd;
+    int64_t decode_shardq_runs = 0, decode_shardq_rows = 0, decode_shardq_pad = 0;
     const int64_t HD = g.n_head * c.head_dim, hd = c.head_dim;
     const RadOperand pos = praw(batch->positions, RAD_I32, T);
     const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, S + 1);
@@ -3388,10 +3466,33 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 if (!L.i_score) return;
                 const int src = c.src_of[(size_t)l];
                 const auto* ib = kv_batch(batch, m.index[r]);
-                const int64_t live = std::min<int64_t>(
-                    g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len + batch->max_q_len) / r + 1);
+                const int64_t absolute_ctx = (int64_t)batch->max_ctx_len + batch->max_q_len;
+                const int64_t live = std::min<int64_t>(g.max_ctx / r + 1, absolute_ctx / r + 1);
                 const int64_t kw = keep_words(live, c.cand_block);
                 const bool uses = c.cand >= 0 && c.cand < l;
+                if (L.i_decode_score && index_decode_shardq_eligible(T, live, S, batch->phase, m.irows, absolute_ctx)) {
+                    const int64_t local_rows = index_decode_shardq_rows(T);
+                    const int64_t local0 = g.rank * local_rows;
+                    const int64_t valid = std::max<int64_t>(0, std::min(local_rows, T - local0));
+                    RAD_ISSUE_N(x, L.i_decode_score, local_rows, brows(m.iq, T), brows(m.iw, T),
+                                kv_cache(m.index[r], src),
+                                praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), pos, cu,
+                                bcol(m.score, 0, live, local_rows));
+                    if (valid < local_rows)
+                        RAD_ISSUE_N(x, m.index_decode_fill, local_rows, brows(m.decode_sel_part, local_rows));
+                    if (valid > 0) {
+                        const RadOperand local_pos = praw(batch->positions + local0, RAD_I32, valid);
+                        RAD_ISSUE_N(x, L.i_decode_topk, valid, bcol(m.score, 0, live, valid),
+                                    uses ? bcol_at(m.keep, local0, m.kwords, 0, kw, valid) : RAD_NONE,
+                                    local_pos, brows(m.decode_sel_part, valid));
+                    }
+                    RAD_ISSUE_N(x, L.i_decode_gather, local_rows * c.itopk, brows(m.decode_sel_part, local_rows),
+                                brows(m.sel, local_rows * kIndexDecodeShardRanks));
+                    ++decode_shardq_runs;
+                    decode_shardq_rows += valid;
+                    decode_shardq_pad += local_rows - valid;
+                    return;
+                }
                 /* Run by run (index_runs()): score R rows into the plane, then select from them
                  * before the next run overwrites it. Rows are independent, so each row's score,
                  * candidates and selection are the whole step's. */
@@ -3534,6 +3635,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
         RAD_ISSUE_N(x, m.contract, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
         RAD_ISSUE_N(x, m.fnorm, T, brows(m.xcol, T), RAD_W(m.final_gain), brows(m.final_hidden, T));
     }
+    if (m.index_decode_shardq_trace && decode_shardq_runs > 0 &&
+        index_decode_shardq_first_trace(g.rank, T, S, batch->max_ctx_len, batch->n_spec))
+        fprintf(stderr, "decode index ShardQ first issue rank=%d step=%d rows=%lld sequences=%lld ctx=%lld n_spec=%d runs=%lld selected_rows=%lld padding=%lld\n",
+                g.rank, batch->step, (long long)T, (long long)S, (long long)batch->max_ctx_len, batch->n_spec,
+                (long long)decode_shardq_runs, (long long)decode_shardq_rows, (long long)decode_shardq_pad);
     if (batch->n_out > 0) {
         RAD_ISSUE_N(x, m.gather, batch->n_out, brows(m.final_hidden, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out), brows(m.logit_input, batch->n_out));
