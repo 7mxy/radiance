@@ -977,7 +977,7 @@ int r2d_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain, int ncls) 
     if (use_2lpr) {
         const size_t smem_row2 = (size_t)max_k * sizeof(_Float16) + (size_t)(max_k / 128u) * sizeof(float);
         int rc = RAD_OK;
-        if (R.T <= 12u * R.top_k) {
+        if (R.T <= 5u * R.top_k || (R.N <= 1024u && R.T <= 12u * R.top_k)) {
             if (R.N <= 1024u) {
                 const dim3 g4((unsigned)((R.N + 63u) / 64u), (unsigned)R.T), b4(4u * kWave);
                 rc = chain ? R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<1u, 4u, r4dchain>), g4, b4, smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv)
