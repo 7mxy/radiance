@@ -1250,7 +1250,7 @@ void iqr_pf_splitk_reduce_gated_kernel(Ctx c, const float* __restrict__ partial,
 /* libr4d's measurement: the GEMV wins at one token on every width and at two on 2- and 3-bit
  * codes; from there the tile. */
 template <class F>
-constexpr uint32_t gemv_max() { return 8u; }
+constexpr uint32_t gemv_max() { return 4u; }
 
 template <class F>
 int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = nullptr,
