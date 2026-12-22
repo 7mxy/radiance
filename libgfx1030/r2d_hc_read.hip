@@ -1102,7 +1102,7 @@ __global__ void hc_write_inplace_kernel(
     h[m * hrow + (long)c * n + k] = f32_to_bf16(hv + g * yv);
 }
 
-template <int MR, int SPS>
+template <int MR, int SPS, bool EXACT_MR = false>
 __device__ __forceinline__ void hcf_down_dec1_kernel_body(
     const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
     float* __restrict__ P, long pslice, int pw, int rows, int HN) {
@@ -1143,13 +1143,13 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
 #pragma unroll
             for (int dm = 0; dm < MB && m0 + dm < MR; ++dm) {
                 const int m = m0 + dm;
-                const int rm = (MR == 1 || m < rows) ? m : 0;
+                const int rm = (EXACT_MR || MR == 1 || m < rows) ? m : 0;
                 av[dm] = *(const uint2*)(Nf + (long)rm * HN + k);
             }
 #pragma unroll
             for (int dm = 0; dm < MB && m0 + dm < MR; ++dm) {
                 const int m = m0 + dm;
-                if (MR == 1 || m < rows) {
+                if (EXACT_MR || MR == 1 || m < rows) {
                     const uint2 a = av[dm];
                     acc0[m] = fmaf(cs0[i], r2d_hcf::fdot2(a.x, b00, r2d_hcf::fdot2_zero(a.y, b01)), acc0[m]);
                     acc1[m] = fmaf(cs1[i], r2d_hcf::fdot2(a.x, b10, r2d_hcf::fdot2_zero(a.y, b11)), acc1[m]);
@@ -1159,7 +1159,7 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
     }
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
-        if (MR == 1 || m < rows) {
+        if (EXACT_MR || MR == 1 || m < rows) {
             float v0 = acc0[m], v1 = acc1[m];
 #pragma unroll
             for (int mask = 16; mask; mask >>= 1) {
@@ -1176,13 +1176,13 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
 }
 
 /* hcf_down_dec1_kernel's chained form (r2d_chain.h): the body above, bracketed so every block waits once and adds once. */
-template <int MR, int SPS, class CH = R2dUnchained>
+template <int MR, int SPS, class CH = R2dUnchained, bool EXACT_MR = false>
 __global__ __launch_bounds__(256)
 void hcf_down_dec1_kernel(
     const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
     float* __restrict__ P, long pslice, int pw, int rows, int HN) {
     if (CH::on) r2d_chain_wait();
-    hcf_down_dec1_kernel_body<MR, SPS>(Nf, down, dld, P, pslice, pw, rows, HN);
+    hcf_down_dec1_kernel_body<MR, SPS, EXACT_MR>(Nf, down, dld, P, pslice, pw, rows, HN);
     if (CH::on) r2d_chain_done();
 }
 
@@ -4168,21 +4168,23 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                 hcf_normdec_kernel<4, CH, false><<<dim3((unsigned)rows), 4 * 256, 0, st>>>(
                     (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow, (int)n, eps);
             if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
-#define HCF_DN1(MR_, SPS_) \
-            hcf_down_dec1_kernel<MR_, SPS_, CH><<<dim3((unsigned)(lr / 16), (unsigned)S), 256, 0, st>>>( \
+#define HCF_DN1(MR_, SPS_, EX_) \
+            hcf_down_dec1_kernel<MR_, SPS_, CH, EX_><<<dim3((unsigned)(lr / 16), (unsigned)S), 256, 0, st>>>( \
                 Nf, dp, dld, P, pslice, pw, (int)rows, (int)HN)
-#define HCF_DN1_MR(MR_) do { if (sps == 5) HCF_DN1(MR_, 5); else HCF_DN1(MR_, 4); } while (0)
-            if (rows == 1)       HCF_DN1_MR(1);
-            else if (rows == 2)  HCF_DN1_MR(2);
-            else if (rows == 3)  HCF_DN1_MR(3);
-            else if (rows == 4)  HCF_DN1_MR(4);
-            else if (rows == 5)  HCF_DN1_MR(5);
-            else if (rows == 6)  HCF_DN1_MR(6);
-            else if (rows == 7)  HCF_DN1_MR(7);
-            else if (rows == 8)  HCF_DN1_MR(8);
-            else if (rows <= 10) HCF_DN1_MR(10);
-            else if (rows <= 12) HCF_DN1_MR(12);
-            else                 HCF_DN1_MR(16);
+#define HCF_DN1_MR(MR_, EX_) do { if (sps == 5) HCF_DN1(MR_, 5, EX_); else HCF_DN1(MR_, 4, EX_); } while (0)
+            if (rows == 1)       HCF_DN1_MR(1, true);
+            else if (rows == 2)  HCF_DN1_MR(2, true);
+            else if (rows == 3)  HCF_DN1_MR(3, true);
+            else if (rows == 4)  HCF_DN1_MR(4, true);
+            else if (rows == 5)  HCF_DN1_MR(5, true);
+            else if (rows == 6)  HCF_DN1_MR(6, true);
+            else if (rows == 7)  HCF_DN1_MR(7, true);
+            else if (rows == 8)  HCF_DN1_MR(8, true);
+            else if (rows == 9)  HCF_DN1_MR(9, true);
+            else if (rows == 10) HCF_DN1_MR(10, true);
+            else if (rows == 11) HCF_DN1_MR(11, true);
+            else if (rows == 12) HCF_DN1_MR(12, true);
+            else                 HCF_DN1_MR(16, false);
 #undef HCF_DN1_MR
 #undef HCF_DN1
         };
