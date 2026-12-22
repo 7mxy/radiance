@@ -255,6 +255,13 @@ __device__ __forceinline__ bool moe_gemv_prologue(
     return true;
 }
 
+__device__ __forceinline__ uint32_t w4_nt_u32(r2d_gptr_t<uint8_t> p) {
+    return __builtin_nontemporal_load((r2d_gptr_t<uint32_t>)p);
+}
+__device__ __forceinline__ uint16_t w4_nt_u16(r2d_gptr_t<uint8_t> p) {
+    return __builtin_nontemporal_load((r2d_gptr_t<uint16_t>)p);
+}
+
 __device__ __forceinline__ void w4nl_gemv_row1_exec(
     const Route& R, const Cls& c, uint32_t y, uint32_t n0, uint32_t ex, uint32_t wn0,
     int32_t sr0, const Lv& lv) {
@@ -276,19 +283,19 @@ __device__ __forceinline__ void w4nl_gemv_row1_exec(
         r2d_gptr_t<uint8_t> wk = wb + (size_t)kb * 64u;
         if (w_ld == 128u) {
 #pragma unroll
-            for (uint32_t q = 0; q < 16; ++q) d[q] = *(r2d_gptr_t<uint32_t>)(wk + voff + q * 128u);
+            for (uint32_t q = 0; q < 16; ++q) d[q] = w4_nt_u32(wk + voff + q * 128u);
         } else if (w_ld == 64u) {
 #pragma unroll
-            for (uint32_t q = 0; q < 16; ++q) d[q] = *(r2d_gptr_t<uint32_t>)(wk + voff + q * 64u);
+            for (uint32_t q = 0; q < 16; ++q) d[q] = w4_nt_u32(wk + voff + q * 64u);
         } else {
 #pragma unroll
-            for (uint32_t q = 0; q < 16; ++q) d[q] = *(r2d_gptr_t<uint32_t>)(wk + (uint32_t)(voff + q * w_ld));
+            for (uint32_t q = 0; q < 16; ++q) d[q] = w4_nt_u32(wk + (uint32_t)(voff + q * w_ld));
         }
     };
     const bool s_al2 = (((uintptr_t)sb & 1u) == 0u);
     auto scale_raw = [&](uint32_t kb) -> uint16_t {
         r2d_gptr_t<uint8_t> sp = sb + col * s_ld + 2u * kb;
-        if (s_al2) return *(r2d_gptr_t<uint16_t>)sp;
+        if (s_al2) return w4_nt_u16(sp);
         return (uint16_t)sp[0] | ((uint16_t)sp[1] << 8);
     };
     float acc = 0.f;
@@ -377,17 +384,17 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
             r2d_gptr_t<uint8_t> wk = wb + (size_t)kb * 64u;
             if (w_ld == 128u) {
 #pragma unroll
-                for (uint32_t q = 0; q < 16; ++q) d[q] = *(r2d_gptr_t<uint32_t>)(wk + voff + q * 128u);
+                for (uint32_t q = 0; q < 16; ++q) d[q] = w4_nt_u32(wk + voff + q * 128u);
             } else {
 #pragma unroll
-                for (uint32_t q = 0; q < 16; ++q) d[q] = *(r2d_gptr_t<uint32_t>)(wk + (uint32_t)(voff + q * w_ld));
+                for (uint32_t q = 0; q < 16; ++q) d[q] = w4_nt_u32(wk + (uint32_t)(voff + q * w_ld));
             }
         };
         const bool s_al2 = (((uintptr_t)sb & 1u) == 0u);
         /* the scales' E4M3 times kW4G64Scale * kMoeF16Fix (2^-13 * 2^16), as the WMMA form folds */
         auto scale_raw = [&](uint32_t kb) -> uint16_t {
             r2d_gptr_t<uint8_t> sp = sb + col * s_ld + 2u * kb;
-            if (s_al2) return *(r2d_gptr_t<uint16_t>)sp;
+            if (s_al2) return w4_nt_u16(sp);
             return (uint16_t)sp[0] | ((uint16_t)sp[1] << 8);
         };
         float acc[ROWS];
