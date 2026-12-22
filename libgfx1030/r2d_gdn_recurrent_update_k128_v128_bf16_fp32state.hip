@@ -526,13 +526,20 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
       const float vv = (float)f[4 * RU_K + row];
       const float eg = __expf((float)f[4 * RU_K + RU_V + 2 * grp]);
       const float bt = (float)f[4 * RU_K + RU_V + 2 * grp + 1];
-      float dot = 0.0f;
+      float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
 #pragma unroll
-      for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
+      for (int j = 0; j < RU_HK; j += 4) {
+        h[j + 0] *= eg; h[j + 1] *= eg; h[j + 2] *= eg; h[j + 3] *= eg;
+        dot0 = fmaf(h[j + 0], kk[j + 0], dot0);
+        dot1 = fmaf(h[j + 1], kk[j + 1], dot1);
+        dot2 = fmaf(h[j + 2], kk[j + 2], dot2);
+        dot3 = fmaf(h[j + 3], kk[j + 3], dot3);
+      }
+      float dot = (dot0 + dot1) + (dot2 + dot3);
       dot += r2d_xor_lane<1>(dot);          // DPP, no LDS round trip
       const float u = (vv - dot) * bt;
 #pragma unroll
-      for (int j = 0; j < RU_HK; ++j) h[j] += u * kk[j];
+      for (int j = 0; j < RU_HK; ++j) h[j] = fmaf(u, kk[j], h[j]);
     }
     // Publish the advanced anchor, then barrier: every replay read above must complete before the
     // token loop overwrites the factor block with this step's factors.
@@ -622,9 +629,6 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
       sk += r2d_xor_lane<1>(sk);
       ks = __frsqrt_rn(sk + 1e-6f);
     }
-#pragma unroll
-    for (int j = 0; j < RU_HK; ++j) kk[j] *= ks;
-
     float g, bt, eg;
     if constexpr (CV) {
       g  = sg[t];
@@ -638,9 +642,16 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
       eg = __expf(g);
     }
 
-    float dot = 0.0f;
+    float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
 #pragma unroll
-    for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
+    for (int j = 0; j < RU_HK; j += 4) {
+      h[j + 0] *= eg; h[j + 1] *= eg; h[j + 2] *= eg; h[j + 3] *= eg;
+      dot0 = fmaf(h[j + 0], kk[j + 0], dot0);
+      dot1 = fmaf(h[j + 1], kk[j + 1], dot1);
+      dot2 = fmaf(h[j + 2], kk[j + 2], dot2);
+      dot3 = fmaf(h[j + 3], kk[j + 3], dot3);
+    }
+    float dot = ((dot0 + dot1) + (dot2 + dot3)) * ks;
     dot += r2d_xor_lane<1>(dot);
 
     const float vraw = bf16_to_f32(CV ? cvv[t * RU_V + row] : v[((size_t)tok * H + hv) * RU_V + row]);
@@ -657,7 +668,7 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
         for (int j = 0; j < RU_HK; j += 8) {
           float kn[8];
 #pragma unroll
-          for (int e = 0; e < 8; ++e) kn[e] = kk[j + e];
+          for (int e = 0; e < 8; ++e) kn[e] = kk[j + e] * ks;
           ru_store8<0, SDT>(f + grp * RU_K + k0 + j, kn);
           if (__builtin_expect(dup_f, 0)) {
             ru_store8<0, SDT>(f0 + grp * RU_K + k0 + j, kn);
@@ -678,21 +689,28 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
       }
     }
 
+    const float u_ks = u * ks;
 #pragma unroll
-    for (int j = 0; j < RU_HK; ++j) h[j] += u * kk[j];
+    for (int j = 0; j < RU_HK; ++j) h[j] = fmaf(u_ks, kk[j], h[j]);
 
     float on = 0.0f;
     if (use_stg || CV) {
       const float qs = use_stg ? sscl[t * 2] : cvsc[t * 2];
+      float on0 = 0.0f, on1 = 0.0f, on2 = 0.0f, on3 = 0.0f;
 #pragma unroll
       for (int j = 0; j < RU_HK; j += 8) {
         const uint4 wq = *(const uint4*)(qp + j);
         const unsigned short* sq = (const unsigned short*)&wq;
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-          on += h[j + e] * (bf16_to_f32(sq[e]) * qs);
-        }
+        on0 = fmaf(h[j + 0], bf16_to_f32(sq[0]), on0);
+        on1 = fmaf(h[j + 1], bf16_to_f32(sq[1]), on1);
+        on2 = fmaf(h[j + 2], bf16_to_f32(sq[2]), on2);
+        on3 = fmaf(h[j + 3], bf16_to_f32(sq[3]), on3);
+        on0 = fmaf(h[j + 4], bf16_to_f32(sq[4]), on0);
+        on1 = fmaf(h[j + 5], bf16_to_f32(sq[5]), on1);
+        on2 = fmaf(h[j + 6], bf16_to_f32(sq[6]), on2);
+        on3 = fmaf(h[j + 7], bf16_to_f32(sq[7]), on3);
       }
+      on = ((on0 + on1) + (on2 + on3)) * qs;
     } else {
       float qq[RU_HK];
 #pragma unroll
@@ -704,11 +722,18 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
       }
       float sq = 0.0f;
 #pragma unroll
-      for (int j = 0; j < RU_HK; ++j) sq += qq[j] * qq[j];
+      for (int j = 0; j < RU_HK; ++j) sq = fmaf(qq[j], qq[j], sq);
       sq += r2d_xor_lane<1>(sq);
       const float qs = __frsqrt_rn(sq + 1e-6f) * scale;
+      float on0 = 0.0f, on1 = 0.0f, on2 = 0.0f, on3 = 0.0f;
 #pragma unroll
-      for (int j = 0; j < RU_HK; ++j) { qq[j] *= qs; on += h[j] * qq[j]; }
+      for (int j = 0; j < RU_HK; j += 4) {
+        on0 = fmaf(h[j + 0], qq[j + 0], on0);
+        on1 = fmaf(h[j + 1], qq[j + 1], on1);
+        on2 = fmaf(h[j + 2], qq[j + 2], on2);
+        on3 = fmaf(h[j + 3], qq[j + 3], on3);
+      }
+      on = ((on0 + on1) + (on2 + on3)) * qs;
     }
     on += r2d_xor_lane<1>(on);
 
