@@ -948,11 +948,11 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C,
         int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK, int TPB, int ROT) {
-    const int m_off = (int)blockIdx.y * 8;
+    const int m_off = (int)blockIdx.y * MR;
     A += (size_t)m_off * a_ld;
     Ascale += (size_t)m_off * sa_ld;
     C += (size_t)m_off * c_ld;
-    const int M_loc = (M - m_off) < 8 ? (M - m_off) : 8;
+    const int M_loc = (M - m_off) < MR ? (M - m_off) : MR;
     R2D_DYN_LDS(float, red);                                        // [waves][16][MR] split partials
     const int lane = threadIdx.x & (WAVE - 1), wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
     const int c = lane & 15, p = lane >> 4;
@@ -984,45 +984,77 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
     }
 
     float acc[MR];
-    int part[MR];
+    [[maybe_unused]] int part[UG == 1 ? 1 : MR];
 #pragma unroll
-    for (int m = 0; m < MR; ++m) { acc[m] = 0.f; part[m] = 0; }
+    for (int m = 0; m < MR; ++m) acc[m] = 0.f;
+    if constexpr (UG > 1) {
+#pragma unroll
+        for (int m = 0; m < MR; ++m) part[m] = 0;
+    }
     for (int g0 = 0; g0 < ng; g0 += D) {
 #pragma unroll
         for (int d = 0; d < D; ++d) {
             const int g = g0 + d;
             if (g < ng) {
                 const int k0 = kbase + gmap(g) * 128;
-#pragma unroll
-                for (int m = 0; m < MR; ++m) {
-                    const uint8_t* xr = A + (size_t)(m < M_loc ? m : M_loc - 1) * a_ld + k0 + p * 32;
-#pragma unroll
-                    for (int c2 = 0; c2 < 2; ++c2) {
-                        const uint4 a0 = *(const uint4*)(xr + c2 * 64);
-                        const uint4 a1 = *(const uint4*)(xr + c2 * 64 + 16);
-                        const uint4 lo = r[d].w[2 * c2], hi = r[d].w[2 * c2 + 1];
-                        int t = part[m];
-                        t = i8v_dot4((int)lo.x, (int)a0.x, t);
-                        t = i8v_dot4((int)lo.y, (int)a0.y, t);
-                        t = i8v_dot4((int)hi.x, (int)a0.z, t);
-                        t = i8v_dot4((int)hi.y, (int)a0.w, t);
-                        t = i8v_dot4((int)lo.z, (int)a1.x, t);
-                        t = i8v_dot4((int)lo.w, (int)a1.y, t);
-                        t = i8v_dot4((int)hi.z, (int)a1.z, t);
-                        t = i8v_dot4((int)hi.w, (int)a1.w, t);
-                        part[m] = t;
-                    }
-                }
-                if (UG == 1 || ((kbase / 128 + gmap(g)) % UG) == UG - 1) {
+                if constexpr (UG == 1) {
                     const int gabs = k0 / SB;
+                    using i8v_cf32 = __attribute__((address_space(4))) const float*;
 #pragma unroll
                     for (int m = 0; m < MR; ++m) {
-                        const int sum = part[m] + __shfl_xor(part[m], 16, 32);
-                        using i8v_cf32 = __attribute__((address_space(4))) const float*;
+                        const uint8_t* xr = A + (size_t)(m < M_loc ? m : M_loc - 1) * a_ld + k0 + p * 32;
+                        int t = 0;
+#pragma unroll
+                        for (int c2 = 0; c2 < 2; ++c2) {
+                            const uint4 a0 = *(const uint4*)(xr + c2 * 64);
+                            const uint4 a1 = *(const uint4*)(xr + c2 * 64 + 16);
+                            const uint4 lo = r[d].w[2 * c2], hi = r[d].w[2 * c2 + 1];
+                            t = i8v_dot4((int)lo.x, (int)a0.x, t);
+                            t = i8v_dot4((int)lo.y, (int)a0.y, t);
+                            t = i8v_dot4((int)hi.x, (int)a0.z, t);
+                            t = i8v_dot4((int)hi.y, (int)a0.w, t);
+                            t = i8v_dot4((int)lo.z, (int)a1.x, t);
+                            t = i8v_dot4((int)lo.w, (int)a1.y, t);
+                            t = i8v_dot4((int)hi.z, (int)a1.z, t);
+                            t = i8v_dot4((int)hi.w, (int)a1.w, t);
+                        }
+                        const int sum = t + __shfl_xor(t, 16, 32);
                         const float as = ((i8v_cf32)(uintptr_t)(
                             Ascale + (size_t)(m < M_loc ? m : M_loc - 1) * sa_ld + gabs))[0];
                         acc[m] = fmaf((float)sum, as * r[d].wsc, acc[m]);
-                        part[m] = 0;
+                    }
+                } else {
+#pragma unroll
+                    for (int m = 0; m < MR; ++m) {
+                        const uint8_t* xr = A + (size_t)(m < M_loc ? m : M_loc - 1) * a_ld + k0 + p * 32;
+#pragma unroll
+                        for (int c2 = 0; c2 < 2; ++c2) {
+                            const uint4 a0 = *(const uint4*)(xr + c2 * 64);
+                            const uint4 a1 = *(const uint4*)(xr + c2 * 64 + 16);
+                            const uint4 lo = r[d].w[2 * c2], hi = r[d].w[2 * c2 + 1];
+                            int t = part[m];
+                            t = i8v_dot4((int)lo.x, (int)a0.x, t);
+                            t = i8v_dot4((int)lo.y, (int)a0.y, t);
+                            t = i8v_dot4((int)hi.x, (int)a0.z, t);
+                            t = i8v_dot4((int)hi.y, (int)a0.w, t);
+                            t = i8v_dot4((int)lo.z, (int)a1.x, t);
+                            t = i8v_dot4((int)lo.w, (int)a1.y, t);
+                            t = i8v_dot4((int)hi.z, (int)a1.z, t);
+                            t = i8v_dot4((int)hi.w, (int)a1.w, t);
+                            part[m] = t;
+                        }
+                    }
+                    if (((kbase / 128 + gmap(g)) % UG) == UG - 1) {
+                        const int gabs = k0 / SB;
+#pragma unroll
+                        for (int m = 0; m < MR; ++m) {
+                            const int sum = part[m] + __shfl_xor(part[m], 16, 32);
+                            using i8v_cf32 = __attribute__((address_space(4))) const float*;
+                            const float as = ((i8v_cf32)(uintptr_t)(
+                                Ascale + (size_t)(m < M_loc ? m : M_loc - 1) * sa_ld + gabs))[0];
+                            acc[m] = fmaf((float)sum, as * r[d].wsc, acc[m]);
+                            part[m] = 0;
+                        }
                     }
                 }
             }
@@ -1073,22 +1105,26 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
                       __hip_bfloat16* C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
                       int SK, hipStream_t stream, bool chain) {
     if (SK < 1 || SK > 16 || (K / SB) % SK) return -1;
-    const int MR = M <= 8 ? M : 8;
+    const int MR = M;
     const int want = I8V_BLOCK_WAVES;
     const int tpb = (want + SK - 1) / SK, waves = tpb * SK;
     if (waves > 16) return -1;
     const int nblocks = (N / 16 + tpb - 1) / tpb;
-    const int yblocks = (M + 7) / 8;
+    const int yblocks = 1;
     const size_t smem = SK > 1 ? (size_t)waves * 16 * MR * 4 : 0;
     const int rotf = 1;
 #define I8VG(MR_, D_, CH_) hipLaunchKernelGGL((r2d_gemm_i8v_kernel<MR_, D_, SB, CH_>), dim3(nblocks, yblocks), \
                                           dim3(waves * 32), smem, stream, A, As, W, Ws, C, M, K, N,   \
                                           a_ld, sa_ld, c_ld, SK, tpb, rotf)
-#define I8VM(CH_) do { switch (MR) { case 1: I8VG(1, I8V_D, CH_); break; case 2: I8VG(2, I8V_D, CH_); break;  \
-                                     case 3: I8VG(3, I8V_D, CH_); break; case 4: I8VG(4, I8V_D, CH_); break;  \
-                                     case 5: I8VG(5, I8V_D, CH_); break; case 6: I8VG(6, I8V_D, CH_); break;  \
-                                     case 7: I8VG(7, I8V_D, CH_); break;                                      \
-                                     default: I8VG(8, I8V_D, CH_); break; } } while (0)
+#define I8VM(CH_) do { switch (MR) { case 1:  I8VG(1,  I8V_D, CH_); break; case 2:  I8VG(2,  I8V_D, CH_); break;  \
+                                     case 3:  I8VG(3,  I8V_D, CH_); break; case 4:  I8VG(4,  I8V_D, CH_); break;  \
+                                     case 5:  I8VG(5,  I8V_D, CH_); break; case 6:  I8VG(6,  I8V_D, CH_); break;  \
+                                     case 7:  I8VG(7,  I8V_D, CH_); break; case 8:  I8VG(8,  I8V_D, CH_); break;  \
+                                     case 9:  I8VG(9,  I8V_D, CH_); break; case 10: I8VG(10, I8V_D, CH_); break;  \
+                                     case 11: I8VG(11, I8V_D, CH_); break; case 12: I8VG(12, I8V_D, CH_); break;  \
+                                     case 13: I8VG(13, I8V_D, CH_); break; case 14: I8VG(14, I8V_D, CH_); break;  \
+                                     case 15: I8VG(15, I8V_D, CH_); break;                                        \
+                                     default: I8VG(16, I8V_D, CH_); break; } } while (0)
     if (chain) I8VM(r4dchain); else I8VM(R2dUnchained);
 #undef I8VM
 #undef I8VG
@@ -1210,7 +1246,7 @@ static int i8_nt_m16(long a, long ascale, long wq, long ws, long c,
     if (M > R2D_GEMM_FP8_MAX_M) return -2;
     const int use_a_ld = a_ld > 0 ? a_ld : K;
     const int use_sa_ld = sa_ld > 0 ? sa_ld : K / sb;
-    if (((M > 16) || (M > 8 && N >= 8192)) &&
+    if ((M > 16) &&
         sk_want == 0 && (sb == 128 || sb == 256) && K >= sb && (K % sb) == 0 &&
         (N % 16) == 0 && (use_a_ld % 16) == 0 && ((uintptr_t)a % 16) == 0) {
         auto A = (const uint8_t*)a; auto As = (const float*)ascale;
