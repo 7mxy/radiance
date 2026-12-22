@@ -35,6 +35,8 @@ typedef int      v4i    __attribute__((ext_vector_type(4)));
 typedef unsigned uint2v __attribute__((ext_vector_type(2)));
 
 typedef __attribute__((address_space(1))) const uint2v* r2d_ga2;
+typedef unsigned r2d_u4v __attribute__((ext_vector_type(4)));
+typedef __attribute__((address_space(4))) const r2d_u4v* r2d_c4;
 
 /* The activation fragment, as r2d_gemm_w8a8_nt_m64 reads it. */
 __device__ __forceinline__ v4i frag_step(unsigned d0, unsigned d1, int lane) {
@@ -260,6 +262,16 @@ void r2d_gemm_w2a8_gemv_kernel(
       __syncthreads();
     }
 
+    uint4 a_smem[MT == 1 ? 8 : 1];
+    if constexpr (MT == 1) {
+      const r2d_c4 ap = (r2d_c4)(uintptr_t)(A + (size_t)kb * R2D_GEMM_W2A8_GROUP);
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const r2d_u4v v = ap[u];
+        a_smem[u] = make_uint4(v[0], v[1], v[2], v[3]);
+      }
+    }
+
     uint4 nxt_wlo{}, nxt_whi{};
     unsigned nxt_d = 0;
     if (live && kb + 1 < kpb) {
@@ -284,7 +296,9 @@ void r2d_gemm_w2a8_gemv_kernel(
           if (m < M) {
             const uint4 av = USE_LDS
                 ? s_A[m][u]
-                : *(const uint4*)(A + (size_t)m * K + kb * R2D_GEMM_W2A8_GROUP + u * 16);
+                : (MT == 1
+                    ? a_smem[u]
+                    : *(const uint4*)(A + (size_t)m * K + kb * R2D_GEMM_W2A8_GROUP + u * 16));
             g_acc[m] = __builtin_amdgcn_sdot4((int)av.x, bfrag[0], g_acc[m], false);
             g_acc[m] = __builtin_amdgcn_sdot4((int)av.z, bfrag[1], g_acc[m], false);
             g_acc[m] = __builtin_amdgcn_sdot4((int)av.y, bfrag[2], g_acc[m], false);

@@ -398,8 +398,10 @@ void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
 
 #pragma unroll
         for (int r = 0; r < RMAX; ++r) {
-            acc[r] += __shfl_xor(acc[r], 16, 32);
-            if (half == 0) red[wave][r][col] = acc[r];
+            if (r < rlim) {
+                acc[r] += __shfl_xor(acc[r], 16, 32);
+                if (half == 0) red[wave][r][col] = acc[r];
+            }
         }
         __syncthreads();
         if (wave == 0 && half == 0) {
