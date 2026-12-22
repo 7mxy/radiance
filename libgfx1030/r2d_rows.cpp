@@ -469,7 +469,7 @@ static const RadConstraint cAttnDecodeH256G6Bs4Fp8[] = {
 };
 static const RadConstraint cAttnDecodeH256G6Bs4I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 12), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnDecodeH256G6Bs4Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
@@ -484,7 +484,7 @@ static const RadConstraint cAttnDecodeGqH256G6Bs4Fp8[] = {
 };
 static const RadConstraint cAttnDecodeGqH256G6Bs4I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 12), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnDecodeGqH256G6Bs4Bf16[] = {
