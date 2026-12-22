@@ -250,6 +250,10 @@ __device__ __forceinline__ void ru_sync() {
   asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
 
+__device__ __forceinline__ void ru_lds_sync() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
 template <int ABF16, int NORM, int VS, int NT, int ANC, int STG = 0, int SDT = 0,
           int CV = 0>
 __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsigned short* __restrict__ q,
@@ -278,7 +282,8 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
   constexpr int THR = NR * 2;
   static_assert(!(NORM && VS > 1), "the fused row norm needs the whole 128-wide row");
   constexpr int RB = THR / 32;
-  __shared__ float wsum[THR / 32];
+  __shared__ float wsum[2][THR / 32];
+  __shared__ float wsum_q[(NORM == 1 || NORM == 2) ? 2 : 1][THR / 32];
   __shared__ __attribute__((aligned(8))) unsigned short srot[NORM == 3 ? RB * RU_V : 1];
   __shared__ float spart[STG ? RU_TMAX * 4 : 1];   // per (token, half): sum q^2, sum k^2
   __shared__ float sscl [STG ? RU_TMAX * 2 : 1];   // per token: the two closed scales
@@ -301,6 +306,7 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
   const int hk = hv / (H / Hg);
   /* Read early so their latency overlaps the prologue's loads. */
   const float a_log_h = A_log[hv], dtb = dt_bias[hv];
+  const float alog = __expf(a_log_h);
 
   // ---- CV: issue and compute the convolution into LDS BEFORE loading `h[RU_HK]`, so conv arrays
   // (cwa/cwb/cha/chb/cxa/cxb/czg) never overlap `h[64]` + `kk[64]` and spill VGPRs.
@@ -313,6 +319,7 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
   __shared__ unsigned short cvh[CV ? (CS - 1 + CVT) * THR : 1];
   constexpr int ZPT = (CVT * RU_V + THR - 1) / THR;  // gate values a thread stages
   __shared__ float sab[CV ? 2 * CVT : 1];
+  __shared__ float sg[CV ? CVT : 1], sbt[CV ? CVT : 1], seg[CV ? CVT : 1];
   __shared__ unsigned short szg[CV ? CVT * RU_V : 1];
   __shared__ float cvss[CV ? CVT * 4 : 1];   // per (token, q|k, half): the half's sum of squares
   __shared__ float cvsc[CV ? CVT * 2 : 1];   // per token: q's scale, k's scale
@@ -416,13 +423,21 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
         }
         cvss[tid] = ss;
       }
-      ru_sync();
+      ru_lds_sync();
       if (tid < 2 * T) {
         const int ut = tid >> 1, wk = tid & 1;
         const float ssum = cvss[ut * 4 + wk * 2] + cvss[ut * 4 + wk * 2 + 1];
         cvsc[tid] = wk ? __frsqrt_rn(ssum + 1e-6f) : __frsqrt_rn(ssum + 1e-6f) * scale;
       }
-      ru_sync();
+      if (tid < T) {
+        const float ra = sab[tid];
+        const float rb = sab[T + tid];
+        const float gv = -alog * ru_softplus(ra + dtb, sp_thr);
+        sg[tid]  = gv;
+        sbt[tid] = 1.0f / (1.0f + __expf(-rb));
+        seg[tid] = __expf(gv);
+      }
+      ru_lds_sync();
     }
   }
 
@@ -544,7 +559,7 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
   }
   if (empty) return;
 
-  const float alog = __expf(a_log_h);
+  const float nw_r = NORM ? nw[row] : 0.0f;
 
   if (use_stg) {
     // One lane per (token, half) computes the same sums each v row computes on the STG=0 path.
@@ -610,11 +625,18 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
 #pragma unroll
     for (int j = 0; j < RU_HK; ++j) kk[j] *= ks;
 
-    const float ra  = CV ? sab[t]     : ru_ab<ABF16>(av, (size_t)tok * ab_stride + hv);
-    const float rb  = CV ? sab[T + t] : ru_ab<ABF16>(bv, (size_t)tok * ab_stride + hv);
-    const float g   = -alog * ru_softplus(ra + dtb, sp_thr);
-    const float bt  = 1.0f / (1.0f + __expf(-rb));
-    const float eg  = __expf(g);
+    float g, bt, eg;
+    if constexpr (CV) {
+      g  = sg[t];
+      bt = sbt[t];
+      eg = seg[t];
+    } else {
+      const float ra = ru_ab<ABF16>(av, (size_t)tok * ab_stride + hv);
+      const float rb = ru_ab<ABF16>(bv, (size_t)tok * ab_stride + hv);
+      g  = -alog * ru_softplus(ra + dtb, sp_thr);
+      bt = 1.0f / (1.0f + __expf(-rb));
+      eg = __expf(g);
+    }
 
     float dot = 0.0f;
 #pragma unroll
@@ -637,14 +659,14 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
 #pragma unroll
           for (int e = 0; e < 8; ++e) kn[e] = kk[j + e];
           ru_store8<0, SDT>(f + grp * RU_K + k0 + j, kn);
-          if (dup_f) {
+          if (__builtin_expect(dup_f, 0)) {
             ru_store8<0, SDT>(f0 + grp * RU_K + k0 + j, kn);
             ru_store8<0, SDT>(f2 + grp * RU_K + k0 + j, kn);
           }
         }
         if (half == 0) {
           ru_store_gb<SDT>(f + 4 * RU_K + RU_V + 2 * grp, g, bt);
-          if (dup_f) {
+          if (__builtin_expect(dup_f, 0)) {
             ru_store_gb<SDT>(f0 + 4 * RU_K + RU_V + 2 * grp, g, bt);
             ru_store_gb<SDT>(f2 + 4 * RU_K + RU_V + 2 * grp, g, bt);
           }
@@ -652,36 +674,42 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
       }
       if (half == 0) {
         f[4 * RU_K + row] = (ST)vraw;
-        if (dup_f) { f0[4 * RU_K + row] = (ST)vraw; f2[4 * RU_K + row] = (ST)vraw; }
+        if (__builtin_expect(dup_f, 0)) { f0[4 * RU_K + row] = (ST)vraw; f2[4 * RU_K + row] = (ST)vraw; }
       }
     }
 
 #pragma unroll
     for (int j = 0; j < RU_HK; ++j) h[j] += u * kk[j];
 
-    float qq[RU_HK];
+    float on = 0.0f;
+    if (use_stg || CV) {
+      const float qs = use_stg ? sscl[t * 2] : cvsc[t * 2];
 #pragma unroll
-    for (int j = 0; j < RU_HK; j += 8) {
-      const uint4 wq = *(const uint4*)(qp + j);
-      const unsigned short* sq = (const unsigned short*)&wq;
+      for (int j = 0; j < RU_HK; j += 8) {
+        const uint4 wq = *(const uint4*)(qp + j);
+        const unsigned short* sq = (const unsigned short*)&wq;
 #pragma unroll
-      for (int e = 0; e < 8; ++e) qq[j + e] = bf16_to_f32(sq[e]);
-    }
-    float qs;
-    if (use_stg) {
-      qs = sscl[t * 2];
-    } else if (CV) {
-      qs = cvsc[t * 2];
+        for (int e = 0; e < 8; ++e) {
+          on += h[j + e] * (bf16_to_f32(sq[e]) * qs);
+        }
+      }
     } else {
+      float qq[RU_HK];
+#pragma unroll
+      for (int j = 0; j < RU_HK; j += 8) {
+        const uint4 wq = *(const uint4*)(qp + j);
+        const unsigned short* sq = (const unsigned short*)&wq;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) qq[j + e] = bf16_to_f32(sq[e]);
+      }
       float sq = 0.0f;
 #pragma unroll
       for (int j = 0; j < RU_HK; ++j) sq += qq[j] * qq[j];
       sq += r2d_xor_lane<1>(sq);
-      qs = __frsqrt_rn(sq + 1e-6f) * scale;
-    }
-    float on = 0.0f;
+      const float qs = __frsqrt_rn(sq + 1e-6f) * scale;
 #pragma unroll
-    for (int j = 0; j < RU_HK; ++j) { qq[j] *= qs; on += h[j] * qq[j]; }
+      for (int j = 0; j < RU_HK; ++j) { qq[j] *= qs; on += h[j] * qq[j]; }
+    }
     on += r2d_xor_lane<1>(on);
 
     if (NORM) {
@@ -690,16 +718,16 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
       // compile-time masks: 16 uses v_permlanex16, the rest DPP row_xmask
       sq += r2d_xor_lane<16>(sq); sq += r2d_xor_lane<8>(sq); sq += r2d_xor_lane<4>(sq);
       sq += r2d_xor_lane<2>(sq);  sq += r2d_xor_lane<1>(sq);
-      if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = sq;
-      ru_sync();
+      const int ws = t & 1;
+      if ((threadIdx.x & 31) == 0) wsum[ws][threadIdx.x >> 5] = sq;
+      ru_lds_sync();
       float tot = 0.0f;
 #pragma unroll
-      for (int i = 0; i < THR / 32; ++i) tot += wsum[i];
+      for (int i = 0; i < THR / 32; ++i) tot += wsum[ws][i];
       const float sc = __frsqrt_rn(tot * (1.0f / RU_V) + neps);
       const unsigned short zr = CV ? szg[t * RU_V + row]
                                    : zg[(size_t)tok * zg_pitch + (size_t)hv * RU_V + row];
-      on *= sc * nw[row] * ru_act(bf16_to_f32(zr), nact);
-      ru_sync();                 // wsum is reused by the next token
+      on *= sc * nw_r * ru_act(bf16_to_f32(zr), nact);
     }
 
     const unsigned short ob = f32_to_bf16(on);
@@ -717,7 +745,7 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
         const int tb = t % RB;
         if (half == 0) srot[tb * RU_V + row] = ob;
         if (tb == RB - 1 || t == T - 1) {
-          ru_sync();
+          ru_lds_sync();
           const int rw = tid >> 5, rl = tid & 31;
           if (rw <= tb) {
             const int rtok = tok - tb + rw;
@@ -734,7 +762,7 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
             *(uint32_t*)(oq + (size_t)rtok * oq_pitch + (size_t)hv * RU_V + 4 * rl) =
                 q8_pack4<true>(rv[0], rv[1], rv[2], rv[3], 1.0f / qs);
           }
-          ru_sync();             // srot is reused by the next block of tokens
+          if (t < T - 1) ru_lds_sync();             // srot is reused by the next block of tokens
         }
       }
     } else if constexpr (NORM == 1 || NORM == 2) {
@@ -744,11 +772,12 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
         mv = fmaxf(mv, r2d_xor_lane<16>(mv)); mv = fmaxf(mv, r2d_xor_lane<8>(mv));
         mv = fmaxf(mv, r2d_xor_lane<4>(mv));  mv = fmaxf(mv, r2d_xor_lane<2>(mv));
         mv = fmaxf(mv, r2d_xor_lane<1>(mv));
-        if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = mv;
-        ru_sync();
+        const int ws = t & 1;
+        if ((threadIdx.x & 31) == 0) wsum_q[ws][threadIdx.x >> 5] = mv;
+        ru_lds_sync();
         float amax = 0.0f;
 #pragma unroll
-        for (int i = 0; i < THR / 32; ++i) amax = fmaxf(amax, wsum[i]);
+        for (int i = 0; i < THR / 32; ++i) amax = fmaxf(amax, wsum_q[ws][i]);
         const float qs = amax > 0.0f ? amax * (1.0f / q8_top<NORM == 2>()) : 1.0f;
         if (tid == 0) os[(size_t)tok * os_ld + hv] = qs;
         if (half == 0) {
@@ -761,7 +790,6 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
           }
           oq[(size_t)tok * oq_pitch + (size_t)hv * RU_V + row] = code;
         }
-        ru_sync();               // wsum is reused by the next token
       }
     }
 
@@ -788,7 +816,7 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
           __hip_atomic_store(cv.ctr + (size_t)n * Hg + hk, 0u, __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_AGENT);
       }
-      ru_sync();
+      ru_lds_sync();
       if (!cvlast) return;
     }
     unsigned short rh[CS], rx[CVT];
