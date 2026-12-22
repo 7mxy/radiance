@@ -3559,14 +3559,14 @@ __device__ __forceinline__ float hcf_qperm(float v) {
 }
 
 template <int MR, class CH = R2dUnchained>
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(128)
 void hcf_up_dec1_kernel(
     const uint16_t* __restrict__ Dd, const uint8_t* __restrict__ up, long uld,
     uint16_t* __restrict__ out_sg, int HN) {
     if constexpr (CH::on) r2d_chain_wait();
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int row_in_wave = lane >> 2, sublane = lane & 3;
-    const int R = blockIdx.x * 64 + wave * 8 + row_in_wave;
+    const int R = blockIdx.x * 32 + wave * 8 + row_in_wave;
     const uint8_t* wrow = up + (long)R * uld;
     const float my_sc = __builtin_nontemporal_load((const float*)(wrow + 320) + sublane) * 256.0f;
     const float ws0 = hcf_qperm<0x00>(my_sc);
@@ -3576,7 +3576,7 @@ void hcf_up_dec1_kernel(
 
     __shared__ __align__(16) uint16_t sDd[MR * 320];
     constexpr int kDdVecs = (MR * 320) / 8;
-    for (int idx = tid; idx < kDdVecs; idx += 256)
+    for (int idx = tid; idx < kDdVecs; idx += 128)
         ((uint4*)sDd)[idx] = ((const uint4*)Dd)[idx];
     __syncthreads();
 
@@ -4268,7 +4268,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
     if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
     hcf_dsum_dec1_kernel<MR_, CH><<<dim3((unsigned)rows), 128, 0, st>>>(P, pslice, pw, S, Dd);     \
     if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
-    hcf_up_dec1_kernel<MR_, CH><<<dim3((unsigned)(HN / 64)), 256, 0, st>>>(                        \
+    hcf_up_dec1_kernel<MR_, CH><<<dim3((unsigned)(HN / 32)), 128, 0, st>>>(                        \
         Dd, upp, uld, Nf, (int)HN);                                                                \
     if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
     hcf_mix_quant_dec1_kernel<CH><<<dim3((unsigned)(n / 128), (unsigned)rows), 32, 0, st>>>(       \
