@@ -1923,7 +1923,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     const uint32_t cshift = ncls == 4 ? 2u : 1u;
     const bool skip_tail = r2d_geti_or(a, "skip_tail", 0) != 0;
     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
-             (skip_tail ? 16u : 0u) | (uint32_t)parts << 8;
+             (skip_tail ? 16u : 0u) | (band ? 32u : 0u) | (uint32_t)parts << 8;
 
     if (band) {
         g.map = nullptr;
