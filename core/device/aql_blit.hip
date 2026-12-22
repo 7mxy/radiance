@@ -106,6 +106,18 @@ __global__ __launch_bounds__(kThreads) void aql_copy1(const unsigned char* __res
         dst[i] = src[i];
 }
 
+/* aql_copy1 as a chained form (chain_kernel.h): removes barriers around small unaligned card-side
+ * copies (such as MTP's 2x aql_copy1) when launches chain. */
+__global__ __launch_bounds__(kThreads) void r4dchain_copy1(const unsigned char* __restrict__ src,
+                                                           unsigned char* __restrict__ dst,
+                                                           uint64_t n) {
+    rad_chain_wait_vec();
+    const uint64_t stride = (uint64_t)gridDim.x * kThreads;
+    for (uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x; i < n; i += stride)
+        dst[i] = src[i];
+    rad_chain_done();
+}
+
 __global__ __launch_bounds__(kThreads) void aql_copy2d16(const u32x4* __restrict__ src,
                                                          u32x4* __restrict__ dst, uint64_t spitch16,
                                                          uint64_t dpitch16, uint64_t w16,
@@ -319,8 +331,13 @@ extern "C" int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, voi
         /* Unaligned: byte copies have one byte per thread in flight, so across the link they
          * use 16 workgroups instead of the aligned path's one. */
         const uint64_t cap = link ? kLinkByteBlocks : kMaxBlocks;
-        hipLaunchKernelGGL(aql_copy1, dim3(blocks_for(bytes, 4 * kThreads, cap)), dim3(kThreads),
-                           0, s, (const unsigned char*)src, (unsigned char*)dst, bytes);
+        if (!link && rad_dev_chain_enabled())
+            hipLaunchKernelGGL(r4dchain_copy1, dim3(blocks_for(bytes, 4 * kThreads, cap)),
+                               dim3(kThreads), 0, s, (const unsigned char*)src, (unsigned char*)dst,
+                               bytes);
+        else
+            hipLaunchKernelGGL(aql_copy1, dim3(blocks_for(bytes, 4 * kThreads, cap)), dim3(kThreads),
+                               0, s, (const unsigned char*)src, (unsigned char*)dst, bytes);
     }
     return launched();
 }
