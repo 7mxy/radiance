@@ -315,6 +315,7 @@ struct Layer {
     rad_op k_gemm = 0, k_norm = 0, k_rope = 0, k_q = 0, k_st = 0;
     rad_op l_rope = 0, l_q = 0, l_st = 0, c_tail = 0;
     rad_op i_q = 0, i_rope = 0, i_qq = 0, i_w = 0, i_score = 0, i_cand = 0, i_topk = 0;
+    rad_op i_pos_score = 0, i_pos_pairs = 0, i_pos_gather = 0, i_pos_merge = 0;
     /* index_score over run p of a step's rows (row_part p); i_runs[0] is i_score. */
     std::vector<rad_op> i_runs;
     rad_op attn = 0, o_rope = 0, o_q = 0, o_a_cp = 0, o_b = 0, post_a = 0, attn_fill = 0, ar_attn = 0;
@@ -431,6 +432,7 @@ struct Model {
      * plane (index_runs()), at most `iparts` runs a step; `kwords` is index_candidates' keep, a bit
      * a block of the candidate layer's width, i32 words a row (0: the model has no candidates). */
     int64_t irows = 0, iparts = 0, kwords = 0;
+    bool index_pos = false;
     /* The attention world (geometry()): attention ranks [0, aw), this rank's index `ar` in it and
      * its `gr` output groups; `zero` for an attention-zero rank. */
     int aw = 1, ar = 0;
@@ -447,6 +449,7 @@ struct Model {
     rad_buf kvs = 0, stage = 0, page = 0, bpos = 0, nc = 0, pooled = 0, lat = 0, latn = 0,
             ik = 0, ikn = 0;
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
+    rad_buf pos_pairs = 0, pos_allpairs = 0;
     rad_buf ctok = 0, emb = 0, embd = 0, ekv = 0, ekv_part = 0;
     rad_buf final_hidden = 0, logit_input = 0, logits = 0;
     ActQ act{};
@@ -1023,6 +1026,14 @@ static int64_t keep_words(int64_t width, int64_t block) {
  * rows is one run, the unsplit op. */
 static constexpr int64_t kScorePlane = 256ll << 20;
 static constexpr int64_t kScoreRunMin = 256;
+static int64_t index_pos_width(int64_t live) {
+    return 4 * ((live + 15) / 16);
+}
+static bool index_pos_requested() {
+    const char* chain = std::getenv("RADIANCE_DS41_CHAIN");
+    const char* s = std::getenv("RADIANCE_DS41_INDEX_POS_SHARD");
+    return s && !std::strcmp(s, "1") && (!chain || std::strcmp(chain, "1"));
+}
 static void index_runs(Model& m) {
     const auto& g = m.g;
     const auto& c = m.c;
@@ -1263,6 +1274,10 @@ static int buffers(RadBuilder* b, Model& m) {
     m.score = decl_b(b, nm.f("index_score"), RAD_F32, { m.irows, m.cmax });
     if (m.kwords > 0) m.keep = decl_b(b, nm.f("index_keep"), RAD_I32, { T, m.kwords });
     m.sel = decl_b(b, nm.f("index_sel"), RAD_I32, { T, c.itopk });
+    if (m.index_pos) {
+        m.pos_pairs = decl_b(b, nm.f("index_pos_pairs"), RAD_I32, { 1, 1024 });
+        m.pos_allpairs = decl_b(b, nm.f("index_pos_allpairs"), RAD_I32, { 1, 4096 });
+    }
     m.cs_a = decl_b(b, nm.f("rope_window"), RAD_F32, { g.max_ctx, c.rope }, RAD_BUF_PERSIST);
     m.cs_b = decl_b(b, nm.f("rope_compressed"), RAD_F32, { g.max_ctx, c.rope }, RAD_BUF_PERSIST);
     if (!c.ple.empty()) {
@@ -1822,6 +1837,30 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                : std::initializer_list<rad_buf>{ m.score },
                           { m.sel });
             if (!L.i_topk) return RAD_E_INVAL;
+            if (m.index_pos && l != c.cand && (r == 1 || r == 2) &&
+                ikf && !std::strcmp(ikf, "e4m3_ue8m0_32")) {
+                const int64_t local = index_pos_width(width);
+                L.i_pos_score = fused(b, "index_score_pos",
+                    { RAD_INT("M", 1), RAD_INT("heads", c.ih), RAD_INT("dim", c.idim),
+                      RAD_INT("ratio", r), RAD_INT("width", local),
+                      RAD_F64("wscale", 1.0 / std::sqrt((double)c.idim * (double)c.ih)),
+                      RAD_STR("dtype", "bf16"), RAD_STR("key_format", ikf) },
+                    {}, { m.iq, m.iw }, { m.score });
+                if (L.i_pos_score) {
+                    std::vector<RadParam> pp = { RAD_INT("M", 1), RAD_INT("width", local),
+                                                 RAD_INT("topk", c.itopk), RAD_INT("ratio", r) };
+                    if (uses) pp.push_back(RAD_INT("block", c.cand_block));
+                    L.i_pos_pairs = fused(b, "index_pos_pairs", pp, {},
+                        uses ? std::initializer_list<rad_buf>{ m.score, m.keep }
+                             : std::initializer_list<rad_buf>{ m.score }, { m.pos_pairs });
+                    L.i_pos_merge = fused(b, "index_pos_merge",
+                        { RAD_INT("M", 1), RAD_INT("topk", c.itopk) }, {}, { m.pos_allpairs }, { m.sel });
+                    if (L.i_pos_pairs && L.i_pos_merge)
+                        L.i_pos_gather = fused(b, "all_gather",
+                            { RAD_INT("world_size", g.world), RAD_INT("numel", 1024), RAD_STR("dtype", "f32") },
+                            {}, { m.pos_pairs }, { m.pos_allpairs });
+                }
+            }
         }
 
         /* ---- the sparse attention and the output projection */
@@ -2636,6 +2675,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.irows = real->irows;
         m.iparts = real->iparts;
     }
+    m.index_pos = real ? real->index_pos :
+        (index_pos_requested() && g.world == 4 && m.aw == g.world && g.wire_exact &&
+         g.max_spec == 0 && g.max_ctx >= 200000 && c.ih == 32 && c.idim == 128 && c.itopk == 512 &&
+         c.cand >= 0 && c.cand_block == 8 && m.idx_kvf == RAD_KVF_E4M3_UE8M0_32 &&
+         rad_op_declared(b, "index_score_pos") && rad_op_declared(b, "index_pos_pairs") &&
+         rad_op_declared(b, "index_pos_merge") && rad_op_declared(b, "all_gather"));
+    if (m.index_pos && !real)
+        rad_note(b, "index position shard opt-in: rank %d, TP4 P2P only; M1 no-spec >=200K, candidate source replicated",
+                 g.rank);
     DS_TRY(ep_order_build(b, m, ctx->expert_split));
     if (c.n_layer > 0) {
         const int32_t* ord0 = (!m.ep_order.empty() && !m.ep_order[0].empty())
@@ -3396,6 +3444,20 @@ static void step(RadCtx* x, const RadBatch* batch) {
                  * before the next run overwrites it. Rows are independent, so each row's score,
                  * candidates and selection are the whole step's. */
                 const int64_t n = (T + m.irows - 1) / m.irows, R = (T + n - 1) / n;
+                if (L.i_pos_gather && T == 1 && S == 1 && batch->phase == RAD_PHASE_DECODE &&
+                    batch->n_spec == 0 && batch->max_ctx_len >= 200000) {
+                    const int64_t local = index_pos_width(live);
+                    RAD_ISSUE_N(x, L.i_pos_score, 1, brows(m.iq, 1), brows(m.iw, 1),
+                                kv_cache(m.index[r], src),
+                                praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), pos, cu,
+                                bcol(m.score, 0, local, 1));
+                    RAD_ISSUE_N(x, L.i_pos_pairs, 1, bcol(m.score, 0, local, 1),
+                                uses ? bcol_at(m.keep, 0, m.kwords, 0, kw, 1) : RAD_NONE,
+                                pos, brows(m.pos_pairs, 1));
+                    RAD_ISSUE_N(x, L.i_pos_gather, 1024, brows(m.pos_pairs, 1), brows(m.pos_allpairs, 1));
+                    RAD_ISSUE_N(x, L.i_pos_merge, 1, brows(m.pos_allpairs, 1), brow_slice(m.sel, 0, 1, c.itopk));
+                    return;
+                }
                 for (int64_t p = 0; p * R < T; ++p) {
                     const int64_t r0 = p * R, rows = std::min(R, T - r0);
                     const RadOperand prow = praw(batch->positions + r0, RAD_I32, rows);
