@@ -1156,7 +1156,7 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
             }
         }
     };
-    if constexpr (EXACT_MR && MR >= 8) {
+    if constexpr (EXACT_MR && MR >= 6) {
 #pragma unroll 1
         for (int i = 0; i < SPS; ++i) step_i(i);
     } else {
