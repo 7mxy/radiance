@@ -672,6 +672,17 @@ void moe_iqr_kernel(R2D_MOEIQR_PARAMS) {
     if (CH::on) r2d_chain_done();
 }
 
+template <class F, uint32_t KW, uint32_t RTB, class CH>
+__global__ __launch_bounds__(KW * RTB * kWave)
+__attribute__((amdgpu_waves_per_eu(4, 4)))
+void moe_iqr_dot_kernel(R2D_MOEIQR_PARAMS) {
+    if (CH::on) r2d_chain_wait();
+    moe_iqr_body<F, KW, RTB, false, 1u, 1u, true>(X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy,
+                                                  n_expert, inv_k, x_ld, xs_ld, y_ld, mode, run_tiles,
+                                                  inv_ft);
+    if (CH::on) r2d_chain_done();
+}
+
 /* Three-bucket run map for prefill (nrows <= 16, 17..32, 33..64 + tail) packed into
  * (4 + 2 * cap) uint32_t scratch buffer:
  *   map[0] = cnt_s, map[1] = cnt_m, map[2] = cnt_l, map[3] = 0
@@ -1774,8 +1785,18 @@ int launch_form(const Launch& g, RadStream stream) {
     do { if (g.chain) R2D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, r4dchain);                        \
          else         R2D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, R2dUnchained); } while (0)
 #define R2D_MOEIQR_GOD(kw_, rtb_, map_, nt_, tpw_)                                               \
-    do { if (g.chain) R2D_MOEIQR_ED(kw_, rtb_, map_, nt_, tpw_, r4dchain, true);                 \
-         else         R2D_MOEIQR_ED(kw_, rtb_, map_, nt_, tpw_, R2dUnchained, true); } while (0)
+    do { if (g.chain)                                                                            \
+             rc = R2D_EMIT(stream, (moe_iqr_dot_kernel<F, kw_, rtb_, r4dchain>),                 \
+                           make_grid(g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0,    \
+                           g.x, g.xs, g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,      \
+                           (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert,         \
+                           g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft);     \
+         else                                                                                    \
+             rc = R2D_EMIT(stream, (moe_iqr_dot_kernel<F, kw_, rtb_, R2dUnchained>),             \
+                           make_grid(g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0,    \
+                           g.x, g.xs, g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,      \
+                           (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert,         \
+                           g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft); } while (0)
     /* The run map's grid (prefill): a wave a weight tile down all of its K, four tiles a block,
      * kMapTiles token tiles a decode. The decode grid: a wave a tile and a block four, except that
      * a wide K (eight 128-K blocks and up) under kOneWaveMinRows routed rows is shared between
