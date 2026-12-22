@@ -988,8 +988,20 @@ extern "C" int r2d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
                 (long)(uintptr_t)s, nb, early, (long)dpitch, (long)spitch));
         return early ? RAD_LINK_ENDED : RAD_OK;
     }
-    const bool use_host_mb = in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              (long long)c.numel * in->esize <= in->host_slot_bytes;
+    int nb = c.nblocks;
+    int nt = c.nthreads;
+    if (use_host_mb && r2d_pgeti_or(a->p, a->n_p, "nblocks", 0) <= 0) {
+        const long words16 = (long)c.numel * in->esize / 16;
+        if (words16 <= 512) {
+            nb = 1;
+            nt = (words16 <= 64) ? 256 : 512;
+        } else if (nb > 4) {
+            nb = 4;
+        }
+    }
+    const long early_mb = (in->host || use_host_mb) ? 0L : gate;
     R2D_TRY("ar_gather_4rank",
         r2d_ar_gather_4rank(use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
                             use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
@@ -1002,10 +1014,10 @@ extern "C" int r2d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
                             use_host_mb ? in->my_seq_host : in->my_seq,
                             use_host_mb ? in->host_slot16 : in->slot16,
                             c.inp, c.out, c.numel, in->dtype, in->rank, (long)row,
-                            (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
-                            early, early ? in->gate_ctr : 0L, (long)dpitch, (long)spitch,
+                            (long)(uintptr_t)s, nb, nt, c.drain, c.acq, c.pub,
+                            early_mb, early_mb ? in->gate_ctr : 0L, (long)dpitch, (long)spitch,
                             chain));
-    return early ? RAD_LINK_ENDED : RAD_OK;
+    return early_mb ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
@@ -1309,9 +1321,16 @@ extern "C" int r2d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
     const bool use_host = in->shared_host_mb && in->my_scratch_host != 0 &&
                           msg_bytes <= in->host_slot_bytes;
     int nb = c.nblocks;
+    int nt = c.nthreads;
     if (use_host && in->shared_host_mb &&
-        r2d_pgeti_or(a->p, a->n_p, "nblocks", 0) <= 0 && nb > 4)
-        nb = 4;
+        r2d_pgeti_or(a->p, a->n_p, "nblocks", 0) <= 0) {
+        if (words16 <= 512) {
+            nb = 2;
+            nt = 256;
+        } else if (nb > 4) {
+            nb = 4;
+        }
+    }
     const long gate = link_gate(a), early = (in->host || use_host) ? 0L : gate;
     R2D_TRY("ar_oneshot_4rank_exact",
         r2d_ar_oneshot_4rank_exact(
@@ -1326,7 +1345,7 @@ extern "C" int r2d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
             use_host ? in->my_seq_host : in->my_seq,
             use_host ? in->host_slot16 : in->slot16,
             c.inp, c.out, c.numel, in->dtype, in->rank,
-            (long)(uintptr_t)s, nb, c.nthreads, c.drain, c.acq,
+            (long)(uintptr_t)s, nb, nt, c.drain, c.acq,
             c.pub, early, early ? in->gate_ctr : 0L,
             r2d_geti_or(a, "chain", 0)));
     return early ? RAD_LINK_ENDED : RAD_OK;
@@ -2117,6 +2136,11 @@ extern "C" int r2d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     const bool use_host = !in->host && in->my_scratch_host != 0 &&
                           (long)(g.M * g.n * 2) <= in->host_slot_bytes;
+    int nt = cfgv.nthreads;
+    if (use_host && cfgv.nblocks <= 0 && words16 <= 512) {
+        nblocks = 1;
+        nt = 512;
+    }
     const long gate = link_gate(a), early = (in->host || use_host) ? 0L : gate;
     R2dChainScope cs(r2d_geti_or(a, "chain", 0) != 0 && g.M <= 64);
 
@@ -2136,7 +2160,7 @@ extern "C" int r2d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
             (long)g.irow, (long)g.hrow, r2d_addr(g.ye), r2d_addr(g.ew), r2d_addr(g.so),
             g.sh ? r2d_addr(g.sh) : 0L, g.sh ? r2d_addr(g.sg) : 0L, (long)g.ye_ld,
             (long)g.ew_ld, (long)g.sh_ld, (long)g.sg_ld, (long)g.top_k, (long)g.sig,
-            (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq,
+            (long)in->rank, (long)(uintptr_t)s, nblocks, nt, cfgv.drain, cfgv.acq,
             cfgv.pub, g.has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
             early ? in->gate_ctr : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
@@ -2260,6 +2284,11 @@ extern "C" int r2d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
      * handshake are local VRAM traffic, so the kernel ends the hold once the pushes land. */
     const bool use_host = !in->host && in->my_scratch_host != 0 &&
                           (long)(w.M * w.n * 2) <= in->host_slot_bytes;
+    int nt = cfgv.nthreads;
+    if (use_host && cfgv.nblocks <= 0 && words16 <= 512) {
+        nblocks = 1;
+        nt = 512;
+    }
     const long gate = link_gate(a), early = (in->host || use_host) ? 0L : gate;
     R2dChainScope cs(r2d_geti_or(a, "chain", 0) != 0 && w.M <= 64);
 
@@ -2277,7 +2306,7 @@ extern "C" int r2d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
             use_host ? in->host_slot16 : in->slot16,
                               r2d_addr(w.y), r2d_addr(w.inj), r2d_addr(w.h),
                               (long)w.M, (long)w.n, (long)w.hc, (long)w.irow, (long)w.hrow,
-                              (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
+                              (long)in->rank, (long)(uintptr_t)s, nblocks, nt,
                               cfgv.drain, cfgv.acq, cfgv.pub, early,
                               early ? in->gate_ctr : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;

@@ -101,15 +101,45 @@ __device__ __forceinline__ void r2d_ar_gather_wide_body(
 
   // Every peer lays its scratch out identically, with one slot per source rank. Our words go into
   // the slot numbered by our rank in every peer's scratch.
+  const bool shared_mb = (peers.scratch[0] == my_base);
+  const size_t my_slot_off = ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+  if constexpr (WS == 4) {
+    if (end - start <= nt) {
+      const int k = start + tid;
+      int4 my_val{};
+      if (k < end) {
+        my_val = in4[r2d_g_src_ws(k, row16, n16, sp16)];
+        if (shared_mb) {
+          peers.scratch[0][my_slot_off + k] = my_val;
+        } else {
+          peers.scratch[0][my_slot_off + k] = my_val;
+          peers.scratch[1][my_slot_off + k] = my_val;
+          peers.scratch[2][my_slot_off + k] = my_val;
+        }
+      }
+      r2d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+      r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+      if (k < end) {
+        const int r0 = peers.rank[0], r1 = peers.rank[1], r2 = peers.rank[2];
+        const int4 p0 = my_base[((size_t)parity * 4 + r0) * (size_t)slot_stride16 + k];
+        const int4 p1 = my_base[((size_t)parity * 4 + r1) * (size_t)slot_stride16 + k];
+        const int4 p2 = my_base[((size_t)parity * 4 + r2) * (size_t)slot_stride16 + k];
+        out4[r2d_g_dst_ws(k, row16, n16, rank, dp16)] = my_val;
+        out4[r2d_g_dst_ws(k, row16, n16, r0, dp16)] = p0;
+        out4[r2d_g_dst_ws(k, row16, n16, r1, dp16)] = p1;
+        out4[r2d_g_dst_ws(k, row16, n16, r2, dp16)] = p2;
+      }
+      return;
+    }
+  }
   int4* ps[NPEERS];
 #pragma unroll
   for (int p = 0; p < NPEERS; ++p)
-    ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+    ps[p] = peers.scratch[p] + my_slot_off;
 
   // Push, 4x unrolled; loaded words are reused across peers so the input is read once. This rank's
   // own slice is placed after the handshake with all the others, from one src[] table.
   {
-    const bool shared_mb = (peers.scratch[0] == my_base);
     int k = start + tid;
     if (shared_mb) {
       int4* const dst = ps[0];
