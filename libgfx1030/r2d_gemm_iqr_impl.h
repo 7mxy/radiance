@@ -450,8 +450,10 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
      * scale a (row, 128) folds each converted sum with its row's scale. */
     constexpr bool BIAS = F::SC == kRowF32;
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
-    __shared__ __attribute__((aligned(16))) uint8_t s_tr[KW * kTrBytes];
-    __shared__ float s_red[KW][NT][8u * kWave];
+    __shared__ union {
+        __attribute__((aligned(16))) uint8_t tr[KW * kTrBytes];
+        __attribute__((aligned(16))) float   red[KW][NT][8u * kWave];
+    } s_u;
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
     Ctx c = c0;
@@ -460,7 +462,7 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         D::stage(s_tab, c, tid, KW * kWave);
         __syncthreads();
     }
-    uint8_t* const tr = s_tr + wave * kTrBytes;
+    uint8_t* const tr = s_u.tr + wave * kTrBytes;
     const uint32_t rt = blockIdx.x, row0 = rt * 16u;
     const uint32_t m0 = blockIdx.y * 16u * NT;
     const uint32_t mg = M - m0 < 16u * NT ? M - m0 : 16u * NT;
@@ -586,12 +588,13 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         }
         cur = nxt;
     }
+    __syncthreads();
 #pragma unroll
     for (uint32_t j = 0; j < NT; ++j) {
 #pragma unroll
         for (uint32_t q = 0; q < 4u; ++q) {
-            s_red[wave][j][q * kWave + lane] = __builtin_fmaf(-kRbBiasF, corr[j][q], out[j][0][q]);
-            s_red[wave][j][(4u + q) * kWave + lane] =
+            s_u.red[wave][j][q * kWave + lane] = __builtin_fmaf(-kRbBiasF, corr[j][q], out[j][0][q]);
+            s_u.red[wave][j][(4u + q) * kWave + lane] =
                 __builtin_fmaf(-kRbBiasF, corr[j][q], out[j][1][q]);
         }
     }
@@ -609,8 +612,8 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
                 float a0 = 0.0f, a1 = 0.0f;
 #pragma unroll
                 for (uint32_t w = 0; w < KW; ++w) {
-                    a0 += s_red[w][j][q * kWave + lane];
-                    a1 += s_red[w][j][(4u + q) * kWave + lane];
+                    a0 += s_u.red[w][j][q * kWave + lane];
+                    a1 += s_u.red[w][j][(4u + q) * kWave + lane];
                 }
                 yr[lr] = f32_to_bf16(a0 * rs0);
                 yr[lr + 8u] = f32_to_bf16(a1 * rs1);
