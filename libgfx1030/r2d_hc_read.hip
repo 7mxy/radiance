@@ -3635,16 +3635,18 @@ void hcf_up_dec1_kernel(
 }
 
 template <class CH = R2dUnchained>
-__global__ __launch_bounds__(32)
+__global__ __launch_bounds__(128)
 void hcf_mix_quant_dec1_kernel(
     const uint16_t* __restrict__ sg, const uint16_t* __restrict__ h, long hrow,
     const float* __restrict__ gain, float wadd, const float* __restrict__ sc,
     uint16_t* __restrict__ x, long xrow,
     uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
     uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
-    int n, int HN, int i8) {
+    int n, int HN, int i8, int rows) {
     if constexpr (CH::on) r2d_chain_wait();
-    const int g = blockIdx.x, m = blockIdx.y, lane = threadIdx.x;
+    const int g = blockIdx.x, lane = threadIdx.x & 31;
+    const int m = (int)blockIdx.y * 4 + (int)(threadIdx.x >> 5);
+    if (m < rows) {
     const int i0 = lane * 4;
     const long gc = (long)g * 128 + i0;
     float ax[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -3727,6 +3729,7 @@ void hcf_mix_quant_dec1_kernel(
                       : r2d_fp8::f32_to_e4m3(fminf(fmaxf(r[e] * rinv, -448.0f), 448.0f)))
                   << (8 * e);
         *(uint32_t*)(rq + (long)m * rqrow + gc) = rw;
+    }
     }
     if constexpr (CH::on) r2d_chain_done();
 }
@@ -4275,9 +4278,9 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
     hcf_up_dec1_kernel<MR_, CH><<<dim3((unsigned)(HN / 32)), 128, 0, st>>>(                        \
         Dd, upp, uld, Nf, (int)HN);                                                                \
     if (ar_inst) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                      \
-    hcf_mix_quant_dec1_kernel<CH><<<dim3((unsigned)(n / 128), (unsigned)rows), 32, 0, st>>>(       \
+    hcf_mix_quant_dec1_kernel<CH><<<dim3((unsigned)(n / 128), (unsigned)((rows + 3) / 4)), 128, 0, st>>>( \
         Nf, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, rsrow,       \
-        (int)n, (int)HN, i8);                                                                      \
+        (int)n, (int)HN, i8, (int)rows);                                                           \
 } while (0)
                     switch ((int)rows) {
                         case 1: HCF_D3F(1); break;
