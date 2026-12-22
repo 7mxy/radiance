@@ -1130,8 +1130,7 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
 #pragma unroll
     for (int m = 0; m < MR; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
 
-#pragma unroll
-    for (int i = 0; i < SPS; ++i) {
+    auto step_i = [&](int i) {
         const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
         uint32_t b00, b01, b10, b11;
         r2d_hcf::e4m3x4(cw0[i], b00, b01);
@@ -1156,6 +1155,13 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
                 }
             }
         }
+    };
+    if constexpr (EXACT_MR && MR >= 8) {
+#pragma unroll 1
+        for (int i = 0; i < SPS; ++i) step_i(i);
+    } else {
+#pragma unroll
+        for (int i = 0; i < SPS; ++i) step_i(i);
     }
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
