@@ -419,6 +419,129 @@ void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
     if (CH::on) r2d_chain_done();
 }
 
+/* Single-pass bit-exact fused fc_h*nh + fc_e*ne GEMV for decode (hc == 4, n == 2560, sps == 5):
+ * Zero LDS, zero barriers (25 KiB ne/nh fits L1/MALL across all waves).
+ * 1 wave per output column i, 4 waves/block (640 blocks at n=2560 across 72 CUs).
+ * Lane mapping mirrors mtf_gemv_fdot2_kernel's exact 4-slice x 8-wave x 2-half reduction order
+ * (lanes 0..15 handle slice s, lanes 16..31 handle slice s+1; 128 B cache-line coalesced uint2
+ * loads per half-wave), so output is BIT-IDENTICAL to the 3-kernel path (0/10240 ULP diff). */
+template <int HC, int WPB, class CH = R2dUnchained>
+__global__ __launch_bounds__(WPB * 32)
+void mtf_gemv_fused_fdot2_kernel(const uint16_t* __restrict__ ne,
+                                 const uint16_t* __restrict__ nh,
+                                 const uint8_t* __restrict__ fce,
+                                 const uint8_t* __restrict__ fch, long ld,
+                                 uint16_t* __restrict__ x, long xrow,
+                                 int n) {
+    if (CH::on) r2d_chain_wait();
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int r = blockIdx.y;
+    const int out_i = (int)blockIdx.x * WPB + wave;
+    const uint8_t* we_row = fce + (long)out_i * ld;
+    const uint8_t* wh_row = fch + (long)out_i * ld;
+    const float* we_sc = (const float*)(we_row + n);
+    const float* wh_sc = (const float*)(wh_row + n);
+    const int half = lane & 1, wv = (lane >> 1) & 7, sp = lane >> 4;
+    const int lane_k = wv * 16 + half * 8;
+    const int n2 = n >> 1;
+    const uint16_t* ne_r = ne + (long)r * n;
+    const uint16_t* nh_r = nh + (long)r * HC * n;
+
+    auto red8 = [&](float a, int base_lane) -> float {
+        float v = __shfl(a, base_lane, 32);
+#pragma unroll
+        for (int ww = 1; ww < 8; ++ww) v += __shfl(a, base_lane + 2 * ww, 32);
+        return v;
+    };
+
+    /* Pass 1: fc_e * ne, slices (0,1) then (2,3) — 1-ahead prefetch for low VGPR + high MLP */
+    float ve = 0.0f;
+#pragma unroll 1
+    for (int s0 = 0; s0 < 4; s0 += 2) {
+        const int sub0 = (s0 + sp) * 5;
+        float acc = 0.0f;
+        uint2 cur_w = *(const uint2*)(we_row + (long)sub0 * 128 + lane_k);
+        float cur_s = we_sc[sub0] * 256.0f;
+#pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            uint2 nxt_w{};
+            float nxt_s = 0.0f;
+            if (i + 1 < 5) {
+                nxt_w = *(const uint2*)(we_row + (long)(sub0 + i + 1) * 128 + lane_k);
+                nxt_s = we_sc[sub0 + i + 1] * 256.0f;
+            }
+            const uint4 av = *(const uint4*)(ne_r + (long)(sub0 + i) * 128 + lane_k);
+            uint32_t bd[4];
+            r2d_hcf::e4m3x4(cur_w.x, bd[0], bd[1]);
+            r2d_hcf::e4m3x4(cur_w.y, bd[2], bd[3]);
+            const uint32_t aw[4] = { av.x, av.y, av.z, av.w };
+            float t = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) t = r2d_hcf::fdot2(aw[e], bd[e], t);
+            acc = fmaf(cur_s, t, acc);
+            cur_w = nxt_w;
+            cur_s = nxt_s;
+        }
+        acc += __shfl_xor(acc, 1, 32);
+        const float vs0 = red8(acc, 0);
+        const float vs1 = red8(acc, 16);
+        ve = (s0 == 0) ? (vs0 + vs1) : ((ve + vs0) + vs1);
+    }
+
+    /* Pass 2: fc_h * nh[0..HC-1], slices (0,1) then (2,3) — 1-ahead prefetch */
+    float vh[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) vh[c] = 0.0f;
+#pragma unroll 1
+    for (int s0 = 0; s0 < 4; s0 += 2) {
+        const int sub0 = (s0 + sp) * 5;
+        float acc[HC];
+#pragma unroll
+        for (int c = 0; c < HC; ++c) acc[c] = 0.0f;
+        uint2 cur_w = *(const uint2*)(wh_row + (long)sub0 * 128 + lane_k);
+        float cur_s = wh_sc[sub0] * 256.0f;
+#pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            uint2 nxt_w{};
+            float nxt_s = 0.0f;
+            if (i + 1 < 5) {
+                nxt_w = *(const uint2*)(wh_row + (long)(sub0 + i + 1) * 128 + lane_k);
+                nxt_s = wh_sc[sub0 + i + 1] * 256.0f;
+            }
+            const long k0 = (long)(sub0 + i) * 128 + lane_k;
+            uint32_t bd[4];
+            r2d_hcf::e4m3x4(cur_w.x, bd[0], bd[1]);
+            r2d_hcf::e4m3x4(cur_w.y, bd[2], bd[3]);
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const uint4 av = *(const uint4*)(nh_r + (long)c * n + k0);
+                const uint32_t aw[4] = { av.x, av.y, av.z, av.w };
+                float t = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) t = r2d_hcf::fdot2(aw[e], bd[e], t);
+                acc[c] = fmaf(cur_s, t, acc[c]);
+            }
+            cur_w = nxt_w;
+            cur_s = nxt_s;
+        }
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            acc[c] += __shfl_xor(acc[c], 1, 32);
+            const float vs0 = red8(acc[c], 0);
+            const float vs1 = red8(acc[c], 16);
+            vh[c] = (s0 == 0) ? (vs0 + vs1) : ((vh[c] + vs0) + vs1);
+        }
+    }
+
+    (void)n2;
+    if (lane == 0) {
+#pragma unroll
+        for (int c = 0; c < HC; ++c)
+            x[(long)r * xrow + (long)c * n + out_i] = f32_to_bf16(vh[c] + ve);
+    }
+    if (CH::on) r2d_chain_done();
+}
+
 /* mtf_gemv_kernel's chained form (r2d_chain.h): the body above, bracketed so every block waits once and adds once. */
 template <int RT, class CH = R2dUnchained>
 __global__ __launch_bounds__(256)
@@ -1222,9 +1345,16 @@ extern "C" int r2d_rad_mtp_enter(const RadArgs* a, RadStream s) {
                     (const float*)r2d_p(wh), (const float*)r2d_p(we), ssbuf, nh, ne,
                     n, (int)hc, ngroup == 1 ? 1 : 0, hrow, erow, eps, wadd);
             }
+            const long ld = r2d_hc8::row_bytes(n, r2d_hc8::kDownGroup);
+            if (fused_norm && hc == 4 && rows <= 2 && n == 2560 && (ld & 15) == 0 &&
+                (xrow % 4) == 0 && ((uintptr_t)r2d_p(x) & 7u) == 0) {
+                mtf_gemv_fused_fdot2_kernel<4, 4, CH><<<dim3((unsigned)(n / 4), (unsigned)rows), 128, 0, st>>>(
+                    ne, nh, (const uint8_t*)r2d_p(fce), (const uint8_t*)r2d_p(fch),
+                    ld, (uint16_t*)r2d_p(x), xrow, (int)n);
+                return;
+            }
             float* P = (float*)(scr + p.off_p);
             const long pslice = (long)std::min<long long>(p.rows * hc, kMtfRows) * n;
-            const long ld = r2d_hc8::row_bytes(n, r2d_hc8::kDownGroup);
             const dim3 grid((unsigned)(n / 16), (unsigned)kMtfS, 2u);
             const int sps = (int)(n / 128 / kMtfS);
 #define MTF_LAUNCH(RMAX, F16, SPSF) \
