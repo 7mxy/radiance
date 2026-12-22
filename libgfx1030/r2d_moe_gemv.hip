@@ -219,9 +219,7 @@ __device__ __forceinline__ bool moe_gemv_prologue(
 #pragma unroll
     for (uint32_t r = 0; r < ROWS; ++r) {
         if (r < cnt) {
-            const int32_t f = (ROWS == 1u || cnt == 1u)
-                ? __builtin_amdgcn_readfirstlane(R.sorted[y + r])
-                : R.sorted[y + r];
+            const int32_t f = __builtin_amdgcn_readfirstlane(R.sorted[y + r]);
             srow[r] = (f < 0) ? -1 : (R.a_sorted ? (int32_t)(y + r) : (int32_t)((uint32_t)f / R.top_k));
         } else {
             srow[r] = -1;
@@ -298,7 +296,8 @@ __device__ __forceinline__ void w4nl_gemv_row1_exec(
     fetch(0, cur);
     uint16_t sp_cur = scale_raw(0);
     int32_t av_cur = *(const int32_t*)(R.A + (size_t)sr0 * R.a_ld + 4u * lane);
-    float as_cur = R.As[(size_t)sr0 * R.as_ld];
+    using w4_cf32 = __attribute__((address_space(4))) const float*;
+    float as_cur = ((w4_cf32)(uintptr_t)(R.As + (size_t)sr0 * R.as_ld))[0];
     for (uint32_t kb = 0; kb < nkb; ++kb) {
         uint32_t nxt[16];
         uint16_t sp_nxt = 0u;
@@ -308,7 +307,7 @@ __device__ __forceinline__ void w4nl_gemv_row1_exec(
             fetch(kb + 1u, nxt);
             sp_nxt = scale_raw(kb + 1u);
             av_nxt = *(const int32_t*)(R.A + (size_t)sr0 * R.a_ld + (kb + 1u) * 128u + 4u * lane);
-            as_nxt = R.As[(size_t)sr0 * R.as_ld + ((kb + 1u) >> R.agsh)];
+            as_nxt = ((w4_cf32)(uintptr_t)(R.As + (size_t)sr0 * R.as_ld + ((kb + 1u) >> R.agsh)))[0];
         }
         const float ws0 = r2d_fp8::e4m3(sp_cur & 0xFFu) * 8.0f;
         const float ws1 = r2d_fp8::e4m3(sp_cur >> 8) * 8.0f;
@@ -351,8 +350,12 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
         if (!moe_gemv_prologue<1u, kWaves>(R, c0, c1, c2, c3, nullptr, nullptr, y, n0, ex, cnt, c, wn0, nsc, srow)) return;
         w4nl_gemv_row1_exec(R, c, y, n0, ex, wn0, srow[0], lv);
     } else {
-        __shared__ __attribute__((aligned(16))) int8_t sa[ROWS * kMaxK];
-        __shared__ float ss[ROWS * (kMaxK / 128)];
+        extern __shared__ __attribute__((aligned(16))) unsigned char smem_raw[];
+        const uint32_t mk01 = c0.k > c1.k ? c0.k : c1.k;
+        const uint32_t mk23 = c2.k > c3.k ? c2.k : c3.k;
+        const uint32_t max_k = mk01 > mk23 ? mk01 : mk23;
+        int8_t* sa = (int8_t*)smem_raw;
+        float* ss = (float*)(smem_raw + (size_t)ROWS * max_k);
         if (!moe_gemv_prologue<ROWS, kWaves>(R, c0, c1, c2, c3, sa, ss, y, n0, ex, cnt, c, wn0, nsc, srow)) return;
         if (cnt == 1u) {
             w4nl_gemv_row1_exec(R, c, y, n0, ex, wn0, srow[0], lv);
@@ -711,14 +714,18 @@ int r2d_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain, int ncls) 
     const int s = moe_gemv_setup(a, ncls, false, &R, cl);
     if (s != RAD_OK) return s;
     const dim3 grid((unsigned)((R.N + 16 * kWaves - 1) / (16 * kWaves)), (unsigned)R.T), block(kWaves * kWave);
+    const uint32_t mk01 = cl[0].k > cl[1].k ? cl[0].k : cl[1].k;
+    const uint32_t mk23 = cl[2].k > cl[3].k ? cl[2].k : cl[3].k;
+    const uint32_t max_k = mk01 > mk23 ? mk01 : mk23;
+    const size_t smem_row = (size_t)max_k + (size_t)(max_k / 128u) * sizeof(float);
     const int rc = (R.T <= R.top_k)
         ? (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_kernel<1u, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv)
                  : R2D_EMIT(stream, (moe_w4nl_gemv_kernel<1u, R2dUnchained>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv))
         : (R.T <= 8u * R.top_k)
-        ? (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_kernel<2u, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv)
-                 : R2D_EMIT(stream, (moe_w4nl_gemv_kernel<2u, R2dUnchained>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv))
-        : (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_kernel<kRows, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv)
-                 : R2D_EMIT(stream, (moe_w4nl_gemv_kernel<kRows, R2dUnchained>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv));
+        ? (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_kernel<2u, r4dchain>), grid, block, 2u * smem_row, R, cl[0], cl[1], cl[2], cl[3], lv)
+                 : R2D_EMIT(stream, (moe_w4nl_gemv_kernel<2u, R2dUnchained>), grid, block, 2u * smem_row, R, cl[0], cl[1], cl[2], cl[3], lv))
+        : (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_kernel<kRows, r4dchain>), grid, block, kRows * smem_row, R, cl[0], cl[1], cl[2], cl[3], lv)
+                 : R2D_EMIT(stream, (moe_w4nl_gemv_kernel<kRows, R2dUnchained>), grid, block, kRows * smem_row, R, cl[0], cl[1], cl[2], cl[3], lv));
     if (rc != RAD_OK) return rc;
     return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
 }
