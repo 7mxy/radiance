@@ -1765,6 +1765,7 @@ struct Launch {
     bool chain;   /* the chained form (r4d_chain.h) */
     bool pf_i8;
     bool dot_only;
+    bool low_t;
 };
 
 template <class F>
@@ -1797,6 +1798,9 @@ int launch_form(const Launch& g, RadStream stream) {
                            g.x, g.xs, g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,      \
                            (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert,         \
                            g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft); } while (0)
+#define R2D_MOEIQR_GO6D(kw_, rtb_, map_, nt_, tpw_)                                              \
+    do { if (g.chain) R2D_MOEIQR_ED(kw_, rtb_, map_, nt_, tpw_, r4dchain, true);                 \
+         else         R2D_MOEIQR_ED(kw_, rtb_, map_, nt_, tpw_, R2dUnchained, true); } while (0)
     /* The run map's grid (prefill): a wave a weight tile down all of its K, four tiles a block,
      * kMapTiles token tiles a decode. The decode grid: a wave a tile and a block four, except that
      * a wide K (eight 128-K blocks and up) under kOneWaveMinRows routed rows is shared between
@@ -1820,12 +1824,14 @@ int launch_form(const Launch& g, RadStream stream) {
                           0, g.x, g.xs, g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y,
                           (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k,
                           g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft, g.gx);
-    } else if (g.map)              R2D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
-    else if (g.dot_only && wide_k) R2D_MOEIQR_GOD(4u, 1u, false, 1u, 1u);
-    else if (g.dot_only && !two)   R2D_MOEIQR_GOD(1u, 4u, false, 1u, 1u);
-    else if (wide_k)               R2D_MOEIQR_GO(4u, 1u, false, 1u, 1u);
-    else if (!two)                 R2D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
-    else                           R2D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
+    } else if (g.map)                       R2D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
+    else if (g.dot_only && wide_k)          R2D_MOEIQR_GOD(4u, 1u, false, 1u, 1u);
+    else if (g.dot_only && !two && g.low_t) R2D_MOEIQR_GOD(1u, 4u, false, 1u, 1u);
+    else if (g.dot_only && !two)            R2D_MOEIQR_GO6D(1u, 4u, false, 1u, 1u);
+    else if (wide_k)                        R2D_MOEIQR_GO(4u, 1u, false, 1u, 1u);
+    else if (!two)                          R2D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
+    else                                    R2D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
+#undef R2D_MOEIQR_GO6D
 #undef R2D_MOEIQR_GOD
 #undef R2D_MOEIQR_GO
 #undef R2D_MOEIQR_E
@@ -1955,11 +1961,13 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
          * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
         g.gx = (uint32_t)T;
         g.dot_only = (T <= 16u * top_k);
+        g.low_t = (T <= 8u * (uint64_t)top_k);
         /* The band's one launch has a chained form; the run map's two launches stay plain. */
         g.chain = r2d_geti_or(a, "chain", 0) != 0;
     } else {
         g.chain = false;
         g.dot_only = false;
+        g.low_t = false;
         const long long cap = r2d_moe_blockmap_cap(T, n_expert, kRows * kMapTiles);
         const bool use_pf_i8 = !g.chain && ((g.N / (g.mode >> 8)) % 128u == 0u);
         const long long need_bytes = r2d_moe_blockmap_bytes(cap) + (use_pf_i8 ? 16 : 0);
