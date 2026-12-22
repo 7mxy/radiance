@@ -1825,6 +1825,7 @@ int launch_form(const Launch& g, RadStream stream) {
                           (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k,
                           g.x_ld, g.xs_ld, g.y_ld, g.mode, g.run_tiles, g.inv_ft, g.gx);
     } else if (g.map)                       R2D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
+    else if (g.dot_only && g.nkb >= 8u && (g.N % 32u) == 0u) R2D_MOEIQR_GO6D(2u, 2u, false, 1u, 1u);
     else if (g.dot_only && wide_k)          R2D_MOEIQR_GOD(4u, 1u, false, 1u, 1u);
     else if (g.dot_only && !two && g.low_t) R2D_MOEIQR_GOD(1u, 4u, false, 1u, 1u);
     else if (g.dot_only && !two)            R2D_MOEIQR_GO6D(1u, 4u, false, 1u, 1u);
