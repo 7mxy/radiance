@@ -966,19 +966,30 @@ int r2d_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain, int ncls) 
     const uint32_t mk01 = cl[0].k > cl[1].k ? cl[0].k : cl[1].k;
     const uint32_t mk23 = cl[2].k > cl[3].k ? cl[2].k : cl[3].k;
     const uint32_t max_k = mk01 > mk23 ? mk01 : mk23;
-    bool use_2lpr = (max_k <= 512u);
+    /* 2-lanes-per-row uint4 NT + LDS f16 staging (S2B/S2C): covers 100% of trunk & MTP down
+     * (max_k <= 512) and MTP gate_up (T <= 12*top_k, K=2560 -> 5.2 KiB LDS).
+     * ROWS=1 for single-stream decode (T <= 12*top_k: V=44, 1.9K insns vs 4.7K for ROWS=4, no
+     * cnt-balancing tail stalls), keeping ROWS=4 for c=2..8 concurrency; WAVES=4 when N<=1024 so
+     * MTP gate_up (N=512, T=10) launches 80 blocks across 72 CUs. */
+    bool use_2lpr = (R.T <= 12u * R.top_k && max_k <= 4096u) || (max_k <= 512u);
     for (int q = 0; q < ncls && use_2lpr; ++q)
         use_2lpr = ((cl[q].w_ld & 15u) == 0u) && ((cl[q].w_s0 & 15u) == 0u);
     if (use_2lpr) {
         const size_t smem_row2 = (size_t)max_k * sizeof(_Float16) + (size_t)(max_k / 128u) * sizeof(float);
-        const int rc = (R.T <= R.top_k)
-            ? (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<1u, kWaves, r4dchain>), grid, block, smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv)
-                     : R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<1u, kWaves, R2dUnchained>), grid, block, smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv))
-            : (R.T <= 8u * R.top_k)
-            ? (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<2u, kWaves, r4dchain>), grid, block, 2u * smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv)
-                     : R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<2u, kWaves, R2dUnchained>), grid, block, 2u * smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv))
-            : (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<kRows, kWaves, r4dchain>), grid, block, kRows * smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv)
-                     : R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<kRows, kWaves, R2dUnchained>), grid, block, kRows * smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv));
+        int rc = RAD_OK;
+        if (R.T <= 12u * R.top_k) {
+            if (R.N <= 1024u) {
+                const dim3 g4((unsigned)((R.N + 63u) / 64u), (unsigned)R.T), b4(4u * kWave);
+                rc = chain ? R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<1u, 4u, r4dchain>), g4, b4, smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv)
+                           : R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<1u, 4u, R2dUnchained>), g4, b4, smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv);
+            } else {
+                rc = chain ? R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<1u, kWaves, r4dchain>), grid, block, smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv)
+                           : R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<1u, kWaves, R2dUnchained>), grid, block, smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv);
+            }
+        } else {
+            rc = chain ? R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<kRows, kWaves, r4dchain>), grid, block, kRows * smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv)
+                       : R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<kRows, kWaves, R2dUnchained>), grid, block, kRows * smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv);
+        }
         if (rc != RAD_OK) return rc;
         return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
     }
