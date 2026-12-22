@@ -3578,51 +3578,104 @@ void hcf_up_dec1_kernel(
     constexpr int kDdVecs = (MR * 320) / 8;
     for (int idx = tid; idx < kDdVecs; idx += 128)
         ((uint4*)sDd)[idx] = ((const uint4*)Dd)[idx];
+    /* Overlap first W_up GDDR6 fetch with sDd LDS staging barrier (MR <= 8 stays <= 40 VGPR). */
+    r2d_u32x4 cur_v{};
+    if constexpr (MR <= 8)
+        cur_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + sublane * 16));
     __syncthreads();
 
     float acc[MR];
 #pragma unroll
     for (int m = 0; m < MR; ++m) acc[m] = 0.0f;
-#pragma unroll 1
-    for (int t = 0; t < 5; ++t) {
-        const int u0 = t * 4;
-        const int u = u0 + sublane;
-        const r2d_u32x4 v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + u * 16));
-        const uint4 cv = make_uint4(v[0], v[1], v[2], v[3]);
-        const float w0 = (u0 + 0 < 5) ? ws0 : (u0 + 0 < 10) ? ws1 : (u0 + 0 < 15) ? ws2 : ws3;
-        const float w1 = (u0 + 1 < 5) ? ws0 : (u0 + 1 < 10) ? ws1 : (u0 + 1 < 15) ? ws2 : ws3;
-        const float w2 = (u0 + 2 < 5) ? ws0 : (u0 + 2 < 10) ? ws1 : (u0 + 2 < 15) ? ws2 : ws3;
-        const float w3 = (u0 + 3 < 5) ? ws0 : (u0 + 3 < 10) ? ws1 : (u0 + 3 < 15) ? ws2 : ws3;
-        uint32_t bd[8];
-        hcf_codes16(cv, bd);
-        const int k = u * 16;
+    if constexpr (MR <= 8) {
+        auto do_t = [&](int t, const float w0, const float w1, const float w2, const float w3) {
+            const int u0 = t * 4;
+            const int u = u0 + sublane;
+            r2d_u32x4 nxt_v{};
+            if (t < 4)
+                nxt_v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + (u + 4) * 16));
+            const uint4 cv = make_uint4(cur_v[0], cur_v[1], cur_v[2], cur_v[3]);
+            uint32_t bd[8];
+            hcf_codes16(cv, bd);
+            const int k = u * 16;
 #pragma unroll
-        for (int m = 0; m < MR; ++m) {
-            const uint4 d0 = *(const uint4*)(sDd + (long)m * 320 + k);
-            const uint4 d1 = *(const uint4*)(sDd + (long)m * 320 + k + 8);
-            const float dt = r2d_hcf::fdot2(
-                d0.x, bd[0],
-                r2d_hcf::fdot2(
-                    d0.y, bd[1],
+            for (int m = 0; m < MR; ++m) {
+                const uint4 d0 = *(const uint4*)(sDd + (long)m * 320 + k);
+                const uint4 d1 = *(const uint4*)(sDd + (long)m * 320 + k + 8);
+                const float dt = r2d_hcf::fdot2(
+                    d0.x, bd[0],
                     r2d_hcf::fdot2(
-                        d0.z, bd[2],
+                        d0.y, bd[1],
                         r2d_hcf::fdot2(
-                            d0.w, bd[3],
+                            d0.z, bd[2],
                             r2d_hcf::fdot2(
-                                d1.x, bd[4],
+                                d0.w, bd[3],
                                 r2d_hcf::fdot2(
-                                    d1.y, bd[5],
-                                    r2d_hcf::fdot2(d1.z, bd[6],
-                                                   r2d_hcf::fdot2_zero(d1.w, bd[7]))))))));
-            const float p0 = dt;
-            const float p1 = hcf_qperm<0x55>(dt);
-            const float p2 = hcf_qperm<0xAA>(dt);
-            const float p3 = hcf_qperm<0xFF>(dt);
-            if (sublane == 0) {
-                acc[m] = fmaf(w0, p0, acc[m]);
-                acc[m] = fmaf(w1, p1, acc[m]);
-                acc[m] = fmaf(w2, p2, acc[m]);
-                acc[m] = fmaf(w3, p3, acc[m]);
+                                    d1.x, bd[4],
+                                    r2d_hcf::fdot2(
+                                        d1.y, bd[5],
+                                        r2d_hcf::fdot2(d1.z, bd[6],
+                                                       r2d_hcf::fdot2_zero(d1.w, bd[7]))))))));
+                const float p0 = dt;
+                const float p1 = hcf_qperm<0x55>(dt);
+                const float p2 = hcf_qperm<0xAA>(dt);
+                const float p3 = hcf_qperm<0xFF>(dt);
+                if (sublane == 0) {
+                    acc[m] = fmaf(w0, p0, acc[m]);
+                    acc[m] = fmaf(w1, p1, acc[m]);
+                    acc[m] = fmaf(w2, p2, acc[m]);
+                    acc[m] = fmaf(w3, p3, acc[m]);
+                }
+            }
+            cur_v = nxt_v;
+        };
+        do_t(0, ws0, ws0, ws0, ws0);
+        do_t(1, ws0, ws1, ws1, ws1);
+        do_t(2, ws1, ws1, ws2, ws2);
+        do_t(3, ws2, ws2, ws2, ws3);
+        do_t(4, ws3, ws3, ws3, ws3);
+    } else {
+#pragma unroll 1
+        for (int t = 0; t < 5; ++t) {
+            const int u0 = t * 4;
+            const int u = u0 + sublane;
+            const r2d_u32x4 v = __builtin_nontemporal_load((const r2d_u32x4*)(wrow + u * 16));
+            const uint4 cv = make_uint4(v[0], v[1], v[2], v[3]);
+            const float w0 = (u0 + 0 < 5) ? ws0 : (u0 + 0 < 10) ? ws1 : (u0 + 0 < 15) ? ws2 : ws3;
+            const float w1 = (u0 + 1 < 5) ? ws0 : (u0 + 1 < 10) ? ws1 : (u0 + 1 < 15) ? ws2 : ws3;
+            const float w2 = (u0 + 2 < 5) ? ws0 : (u0 + 2 < 10) ? ws1 : (u0 + 2 < 15) ? ws2 : ws3;
+            const float w3 = (u0 + 3 < 5) ? ws0 : (u0 + 3 < 10) ? ws1 : (u0 + 3 < 15) ? ws2 : ws3;
+            uint32_t bd[8];
+            hcf_codes16(cv, bd);
+            const int k = u * 16;
+#pragma unroll
+            for (int m = 0; m < MR; ++m) {
+                const uint4 d0 = *(const uint4*)(sDd + (long)m * 320 + k);
+                const uint4 d1 = *(const uint4*)(sDd + (long)m * 320 + k + 8);
+                const float dt = r2d_hcf::fdot2(
+                    d0.x, bd[0],
+                    r2d_hcf::fdot2(
+                        d0.y, bd[1],
+                        r2d_hcf::fdot2(
+                            d0.z, bd[2],
+                            r2d_hcf::fdot2(
+                                d0.w, bd[3],
+                                r2d_hcf::fdot2(
+                                    d1.x, bd[4],
+                                    r2d_hcf::fdot2(
+                                        d1.y, bd[5],
+                                        r2d_hcf::fdot2(d1.z, bd[6],
+                                                       r2d_hcf::fdot2_zero(d1.w, bd[7]))))))));
+                const float p0 = dt;
+                const float p1 = hcf_qperm<0x55>(dt);
+                const float p2 = hcf_qperm<0xAA>(dt);
+                const float p3 = hcf_qperm<0xFF>(dt);
+                if (sublane == 0) {
+                    acc[m] = fmaf(w0, p0, acc[m]);
+                    acc[m] = fmaf(w1, p1, acc[m]);
+                    acc[m] = fmaf(w2, p2, acc[m]);
+                    acc[m] = fmaf(w3, p3, acc[m]);
+                }
             }
         }
     }
