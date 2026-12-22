@@ -289,7 +289,7 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
   const bool empty = (T <= 0);
   if (empty && !ANC) return;
   const int nacc = naccept ? naccept[n] : 1;
-  constexpr int CVT = (CV >= 2) ? 16 : RU_CVT;
+  constexpr int CVT = (CV == 2) ? 16 : (CV == 3) ? 12 : RU_CVT;
   // Bound T and nacc before touching conv LDS (CVT) or anchor factor slots (RU_TMAX = 16).
   if (CV && !empty && T > CVT) return;
   if (ANC && ((!empty && T > RU_TMAX) || nacc < 0 || nacc > RU_TMAX)) return;
@@ -1038,6 +1038,15 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                             (const int*)sidx, sidx_stride, (const int*)nacc,                  \
                             (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg, \
                             scale, thr, cv);                                                  \
+       else if (cv_mode == 3)                                                                 \
+         hipLaunchKernelGGL((r2d_gdn_recurrent_update_kernel<1, NM, 1, NTC, ANCC, 0, SDTC, 3, CH>), \
+                            grid, blk, 0, (hipStream_t)stream, nullptr, nullptr, nullptr, a, b, \
+                            ab_stride, (const float*)A_log, (const float*)dt_bias,            \
+                            (ru_state<SDTC>::T*)state, st_slot, st_head, (unsigned short*)o,  \
+                            (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,  \
+                            (const int*)sidx, sidx_stride, (const int*)nacc,                  \
+                            (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg, \
+                            scale, thr, cv);                                                  \
        else                                                                                   \
          hipLaunchKernelGGL((r2d_gdn_recurrent_update_kernel<1, NM, 1, NTC, ANCC, 0, SDTC, 1, CH>), \
                             grid, blk, 0, (hipStream_t)stream, nullptr, nullptr, nullptr, a, b, \
@@ -1254,7 +1263,7 @@ static int gdn_conv_recurrent_impl(const RadArgs* a, RadStream s, bool had) {
     const long long mql = cst->shape[2] - (R2D_GDN_CONV_W - 2);
     if (mql < 1) return R2D_NO(RAD_E_SHAPE);
     if (mql > 16) return R2D_NO(RAD_E_UNSUPPORTED);
-    const int cv_mode = (mql > RU_CVT && T > RU_CVT) ? 2 : 1;
+    const int cv_mode = (mql <= RU_CVT || T <= RU_CVT) ? 1 : (mql <= 12 || T <= 12) ? 3 : 2;
 
     /* The recurrent half's checks, as in r2d_rad_gdn_recurrent_update. */
     const int anc = ru_state_form(a);
