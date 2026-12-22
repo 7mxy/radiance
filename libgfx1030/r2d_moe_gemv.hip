@@ -571,6 +571,248 @@ __device__ __forceinline__ void i8a8_gemv_body(const Route& R, const Cls& c0, co
     }
 }
 
+using w4_v4u32 = uint32_t __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ w4_v4u32 w4_nt_u4(r2d_gptr_t<uint8_t> p) {
+    return __builtin_nontemporal_load((const w4_v4u32 R2D_GADDR*)p);
+}
+__device__ __forceinline__ uint8_t w4_nt_u8(r2d_gptr_t<uint8_t> p) {
+    return __builtin_nontemporal_load(p);
+}
+
+/* 2-lanes-per-row w4nl GEMV for K <= 512 (covers 100% of Qwen3.8-Flash-Next trunk & MTP down):
+ * lane = (row << 1) | half, where half 0 holds K[0..63] (scale group 0) and half 1 holds
+ * K[64..127] (scale group 1). Each lane issues only 2 global_load_dwordx4 slc weight loads and
+ * 1 global_load_ubyte slc scale load per 128-K block; activations are pre-converted to f16 in
+ * dynamic LDS once per block so the compute loop has zero v_cvt and coalesced ds_read_b128. */
+template <uint32_t ROWS, uint32_t WAVES>
+__device__ __forceinline__ void w4nl_gemv_2lpr_body(
+    const Route& R, const Cls& c0, const Cls& c1, const Cls& c2, const Cls& c3, const Lv& lv) {
+    const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u);
+    const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid / kWave));
+    const uint32_t y = blockIdx.y;
+    const uint32_t n0 = blockIdx.x * (16u * WAVES) + wave * 16u;
+    if (y < (uint32_t)R.off[0]) return;
+    const uint32_t live = (uint32_t)R.off[R.n_expert];
+    if (y >= live) {
+        if (y == live && n0 < R.N)
+            for (uint32_t i = live + (lane >> 4); i < R.T; i += 2u)
+                R.Y[(size_t)i * R.y_ld + n0 + (lane & 15u)] = 0;
+        return;
+    }
+    const uint32_t ex = expert_of_wave(R.off, R.n_expert, y, lane);
+    const uint32_t r0 = (uint32_t)__builtin_amdgcn_readfirstlane(R.off[ex]);
+    const uint32_t r1 = (uint32_t)__builtin_amdgcn_readfirstlane(R.off[ex + 1u]);
+    if constexpr (ROWS > 1u) {
+        if (((y - r0) & (ROWS - 1u)) != 0u) return;
+    }
+    const uint32_t rem = r1 - y;
+    const uint32_t cnt = rem < ROWS ? rem : ROWS;
+    const Cls c = pick(c0, c1, c2, c3, ex, R.cshift);
+    const uint32_t fy = R.N / R.parts, fc = c.n / R.parts;
+    const uint32_t bn0 = blockIdx.x * (16u * WAVES);
+    if (bn0 < R.N && (bn0 % fy) >= fc && (bn0 % fy) + 16u * WAVES <= fy) {
+        if (n0 < R.N)
+            for (uint32_t i = y + (lane >> 4); i < y + cnt; i += 2u)
+                R.Y[(size_t)i * R.y_ld + n0 + (lane & 15u)] = 0;
+        return;
+    }
+    int32_t srow[ROWS];
+    bool any_live = false;
+#pragma unroll
+    for (uint32_t r = 0; r < ROWS; ++r) {
+        if (r < cnt) {
+            const int32_t f = __builtin_amdgcn_readfirstlane(R.sorted[y + r]);
+            srow[r] = (f < 0) ? -1 : (R.a_sorted ? (int32_t)(y + r) : (int32_t)((uint32_t)f / R.top_k));
+            any_live = any_live || (srow[r] >= 0);
+        } else {
+            srow[r] = -1;
+        }
+    }
+    if (!any_live) {
+        if (n0 < R.N)
+            for (uint32_t i = y + (lane >> 4); i < y + cnt; i += 2u)
+                R.Y[(size_t)i * R.y_ld + n0 + (lane & 15u)] = 0;
+        return;
+    }
+    const uint32_t K = (uint32_t)__builtin_amdgcn_readfirstlane((int)c.k);
+    const uint32_t nsc = (K + R.a_group - 1u) >> R.agsh >> 7;
+    const uint32_t mk01 = c0.k > c1.k ? c0.k : c1.k;
+    const uint32_t mk23 = c2.k > c3.k ? c2.k : c3.k;
+    const uint32_t max_k = mk01 > mk23 ? mk01 : mk23;
+    extern __shared__ __attribute__((aligned(16))) unsigned char smem_raw[];
+    _Float16* sa_f16 = (_Float16*)smem_raw;
+    float* ss = (float*)(smem_raw + (size_t)ROWS * max_k * sizeof(_Float16));
+    const uint32_t k_q4 = K / 4u;
+    for (uint32_t i = tid; i < cnt * k_q4; i += WAVES * kWave) {
+        const uint32_t r = i / k_q4, o = i % k_q4;
+        const int32_t sr = srow[r];
+        uint2 out2 = make_uint2(0u, 0u);
+        if (sr >= 0) {
+            const int32_t av = *(const int32_t*)(R.A + (size_t)sr * R.a_ld + o * 4u);
+            const h2 a01 = { (_Float16)(float)((av << 24) >> 24), (_Float16)(float)((av << 16) >> 24) };
+            const h2 a23 = { (_Float16)(float)((av << 8) >> 24), (_Float16)(float)(av >> 24) };
+            out2.x = __builtin_bit_cast(uint32_t, a01);
+            out2.y = __builtin_bit_cast(uint32_t, a23);
+        }
+        *(uint2*)(sa_f16 + r * K + o * 4u) = out2;
+    }
+    for (uint32_t i = tid; i < cnt * nsc; i += WAVES * kWave) {
+        const uint32_t r = i / nsc, j = i % nsc;
+        const int32_t sr = srow[r];
+        ss[i] = sr >= 0 ? R.As[(size_t)sr * R.as_ld + j] : 0.f;
+    }
+    __syncthreads();
+    if (n0 >= R.N) return;
+    const uint32_t part = n0 / fy, j0 = n0 - part * fy;
+    if (j0 >= fc) {
+        for (uint32_t i = y + (lane >> 4); i < y + cnt; i += 2u)
+            R.Y[(size_t)i * R.y_ld + n0 + (lane & 15u)] = 0;
+        return;
+    }
+    const uint32_t wn0 = part * fc + j0;
+    const uint32_t row = lane >> 1;
+    const uint32_t half = lane & 1u;
+    r2d_gptr_t<uint8_t> w = tab_at(c.w, c.w_s0, ex >> R.cshift);
+    r2d_gptr_t<uint8_t> s = tab_at(c.s, c.s_s0, ex >> R.cshift);
+    const uint32_t w_ld = (uint32_t)__builtin_amdgcn_readfirstlane((int)c.w_ld);
+    const uint32_t s_ld = (uint32_t)__builtin_amdgcn_readfirstlane((int)c.s_ld);
+    r2d_gptr_t<uint8_t> wb = w + (size_t)wn0 * w_ld;
+    r2d_gptr_t<uint8_t> sb = s + (size_t)wn0 * s_ld;
+    r2d_gptr_t<uint8_t> row_w = wb + (size_t)row * w_ld + (size_t)half * 32u;
+    r2d_gptr_t<uint8_t> row_s = sb + (size_t)row * s_ld + (size_t)half;
+    const bool w_al16 = (((uintptr_t)wb & 15u) == 0u);
+    const uint32_t nkb = K / 128u;
+    auto load_kb = [&](uint32_t kb, w4_v4u32& w0, w4_v4u32& w1, uint8_t& sc) {
+        r2d_gptr_t<uint8_t> p = row_w + (size_t)kb * 64u;
+        if (w_al16) {
+            w0 = w4_nt_u4(p);
+            w1 = w4_nt_u4(p + 16u);
+        } else {
+            w0 = { w4_nt_u32(p),       w4_nt_u32(p + 4u),  w4_nt_u32(p + 8u),  w4_nt_u32(p + 12u) };
+            w1 = { w4_nt_u32(p + 16u), w4_nt_u32(p + 20u), w4_nt_u32(p + 24u), w4_nt_u32(p + 28u) };
+        }
+        sc = w4_nt_u8(row_s + (size_t)kb * 2u);
+    };
+    auto dot_r1 = [&](const w4_v4u32& w0, const w4_v4u32& w1, uint8_t sc, uint32_t kb, float& acc0) {
+        const float ws = r2d_fp8::e4m3(sc) * 8.0f;
+        const uint32_t warr[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
+        float sum = 0.f;
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; ++j) {
+            const uint32_t wd = warr[j];
+            h2 l01, l23, h01, h23;
+            levels(wd & 0x0F0F0F0Fu, lv, l01, l23);
+            levels((wd >> 4) & 0x0F0F0F0Fu, lv, h01, h23);
+            const uint4 av = *(const uint4*)(sa_f16 + kb * 128u + half * 64u + j * 8u);
+            sum = __builtin_amdgcn_fdot2(l01, __builtin_bit_cast(h2, av.x), sum, false);
+            sum = __builtin_amdgcn_fdot2(l23, __builtin_bit_cast(h2, av.y), sum, false);
+            sum = __builtin_amdgcn_fdot2(h01, __builtin_bit_cast(h2, av.z), sum, false);
+            sum = __builtin_amdgcn_fdot2(h23, __builtin_bit_cast(h2, av.w), sum, false);
+        }
+        const float p_mine = (sum * 0x1p-16f) * ws;
+        const float p_other = xor_lane<1>(p_mine);
+        if (half == 0u) acc0 += (p_mine + p_other) * ss[kb >> R.agsh];
+    };
+    if (ROWS == 1u || cnt == 1u) {
+        if (srow[0] < 0) {
+            if (half == 0u) R.Y[(size_t)y * R.y_ld + n0 + row] = 0;
+            return;
+        }
+        float acc0 = 0.f;
+        if (nkb == 1u) {
+            w4_v4u32 cw0, cw1; uint8_t cs;
+            load_kb(0u, cw0, cw1, cs);
+            dot_r1(cw0, cw1, cs, 0u, acc0);
+        } else if (nkb == 2u) {
+            w4_v4u32 w0a, w1a, w0b, w1b; uint8_t csa, csb;
+            load_kb(0u, w0a, w1a, csa);
+            load_kb(1u, w0b, w1b, csb);
+            dot_r1(w0a, w1a, csa, 0u, acc0);
+            dot_r1(w0b, w1b, csb, 1u, acc0);
+        } else {
+            w4_v4u32 cw0, cw1; uint8_t cs;
+            load_kb(0u, cw0, cw1, cs);
+            for (uint32_t kb = 0u; kb < nkb; ++kb) {
+                w4_v4u32 nw0, nw1; uint8_t ns = 0u;
+                if (kb + 1u < nkb) load_kb(kb + 1u, nw0, nw1, ns);
+                dot_r1(cw0, cw1, cs, kb, acc0);
+                if (kb + 1u < nkb) { cw0 = nw0; cw1 = nw1; cs = ns; }
+            }
+        }
+        if (half == 0u) R.Y[(size_t)y * R.y_ld + n0 + row] = r2d::f32_to_bf16(acc0);
+        return;
+    }
+    float acc[ROWS];
+#pragma unroll
+    for (uint32_t r = 0; r < ROWS; ++r) acc[r] = 0.f;
+    auto dot_multi = [&](const w4_v4u32& w0, const w4_v4u32& w1, uint8_t sc, uint32_t kb) {
+        const float ws = r2d_fp8::e4m3(sc) * 8.0f;
+        const uint32_t warr[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
+        float sum[ROWS];
+#pragma unroll
+        for (uint32_t r = 0; r < ROWS; ++r) sum[r] = 0.f;
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; ++j) {
+            const uint32_t wd = warr[j];
+            h2 l01, l23, h01, h23;
+            levels(wd & 0x0F0F0F0Fu, lv, l01, l23);
+            levels((wd >> 4) & 0x0F0F0F0Fu, lv, h01, h23);
+            const uint32_t koff = kb * 128u + half * 64u + j * 8u;
+#pragma unroll
+            for (uint32_t r = 0; r < ROWS; ++r) {
+                if (srow[r] < 0) continue;
+                const uint4 av = *(const uint4*)(sa_f16 + r * K + koff);
+                float sr = sum[r];
+                sr = __builtin_amdgcn_fdot2(l01, __builtin_bit_cast(h2, av.x), sr, false);
+                sr = __builtin_amdgcn_fdot2(l23, __builtin_bit_cast(h2, av.y), sr, false);
+                sr = __builtin_amdgcn_fdot2(h01, __builtin_bit_cast(h2, av.z), sr, false);
+                sr = __builtin_amdgcn_fdot2(h23, __builtin_bit_cast(h2, av.w), sr, false);
+                sum[r] = sr;
+            }
+        }
+#pragma unroll
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            if (srow[r] < 0) continue;
+            const float p_mine = (sum[r] * 0x1p-16f) * ws;
+            const float p_other = xor_lane<1>(p_mine);
+            if (half == 0u) acc[r] += (p_mine + p_other) * ss[r * nsc + (kb >> R.agsh)];
+        }
+    };
+    if (nkb == 1u) {
+        w4_v4u32 cw0, cw1; uint8_t cs;
+        load_kb(0u, cw0, cw1, cs);
+        dot_multi(cw0, cw1, cs, 0u);
+    } else if (nkb == 2u) {
+        w4_v4u32 w0a, w1a, w0b, w1b; uint8_t csa, csb;
+        load_kb(0u, w0a, w1a, csa);
+        load_kb(1u, w0b, w1b, csb);
+        dot_multi(w0a, w1a, csa, 0u);
+        dot_multi(w0b, w1b, csb, 1u);
+    } else {
+        w4_v4u32 cw0, cw1; uint8_t cs;
+        load_kb(0u, cw0, cw1, cs);
+        for (uint32_t kb = 0u; kb < nkb; ++kb) {
+            w4_v4u32 nw0, nw1; uint8_t ns = 0u;
+            if (kb + 1u < nkb) load_kb(kb + 1u, nw0, nw1, ns);
+            dot_multi(cw0, cw1, cs, kb);
+            if (kb + 1u < nkb) { cw0 = nw0; cw1 = nw1; cs = ns; }
+        }
+    }
+    if (half != 0u) return;
+#pragma unroll
+    for (uint32_t r = 0; r < ROWS; ++r)
+        if (r < cnt) R.Y[(size_t)(y + r) * R.y_ld + n0 + row] = r2d::f32_to_bf16(acc[r]);
+}
+
+template <uint32_t ROWS, uint32_t WAVES, class CH>
+__global__ __launch_bounds__(WAVES * kWave)
+void moe_w4nl_gemv_2lpr_kernel(
+    Route R, Cls c0, Cls c1, Cls c2, Cls c3, Lv lv) {
+    if (CH::on) r2d_chain_wait();
+    w4nl_gemv_2lpr_body<ROWS, WAVES>(R, c0, c1, c2, c3, lv);
+    if (CH::on) r2d_chain_done();
+}
+
 template <uint32_t ROWS, class CH>
 __global__ __launch_bounds__(kWaves * kWave) void moe_w4nl_gemv_kernel(
     Route R, Cls c0, Cls c1, Cls c2, Cls c3, Lv lv) {
@@ -724,6 +966,22 @@ int r2d_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain, int ncls) 
     const uint32_t mk01 = cl[0].k > cl[1].k ? cl[0].k : cl[1].k;
     const uint32_t mk23 = cl[2].k > cl[3].k ? cl[2].k : cl[3].k;
     const uint32_t max_k = mk01 > mk23 ? mk01 : mk23;
+    bool use_2lpr = (max_k <= 512u);
+    for (int q = 0; q < ncls && use_2lpr; ++q)
+        use_2lpr = ((cl[q].w_ld & 15u) == 0u) && ((cl[q].w_s0 & 15u) == 0u);
+    if (use_2lpr) {
+        const size_t smem_row2 = (size_t)max_k * sizeof(_Float16) + (size_t)(max_k / 128u) * sizeof(float);
+        const int rc = (R.T <= R.top_k)
+            ? (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<1u, kWaves, r4dchain>), grid, block, smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv)
+                     : R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<1u, kWaves, R2dUnchained>), grid, block, smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv))
+            : (R.T <= 8u * R.top_k)
+            ? (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<2u, kWaves, r4dchain>), grid, block, 2u * smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv)
+                     : R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<2u, kWaves, R2dUnchained>), grid, block, 2u * smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv))
+            : (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<kRows, kWaves, r4dchain>), grid, block, kRows * smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv)
+                     : R2D_EMIT(stream, (moe_w4nl_gemv_2lpr_kernel<kRows, kWaves, R2dUnchained>), grid, block, kRows * smem_row2, R, cl[0], cl[1], cl[2], cl[3], lv));
+        if (rc != RAD_OK) return rc;
+        return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+    }
     const size_t smem_row = (size_t)max_k + (size_t)(max_k / 128u) * sizeof(float);
     const int rc = (R.T <= R.top_k)
         ? (chain ? R2D_EMIT(stream, (moe_w4nl_gemv_kernel<1u, r4dchain>), grid, block, 0, R, cl[0], cl[1], cl[2], cl[3], lv)
