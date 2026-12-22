@@ -140,7 +140,9 @@ template <int WS, typename S, int NPEERS>
 __device__ __forceinline__ void r2d_ar_publish(const R2dArWidePeers<S, NPEERS>& peers, int b,
                                                int rank, unsigned int val, int drain, int pub) {
   r2d_ar_drain(drain);
-  __syncthreads();
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
   if (threadIdx.x == 0) {
     if (drain == 2) __threadfence_system();
     const bool shared_mb = (NPEERS >= 2) && (peers.flags[0] == peers.flags[1]);
@@ -236,7 +238,9 @@ __device__ __forceinline__ void r2d_ar_await(const R2dArWidePeers<S, NPEERS>& pe
       if (++z > R2D_AR_SPIN_MAX) __builtin_trap();  // lockstep violation
     }
   }
-  __syncthreads();
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
   if (tl && tid == 0) tl[1] = (long long)wall_clock64();
   r2d_ar_acquire(acq);
 }

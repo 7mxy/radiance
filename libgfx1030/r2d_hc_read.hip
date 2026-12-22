@@ -592,7 +592,7 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask);
     if (lane == 0) red[c][wv] = ss;
-    __syncthreads();
+    lds_barrier();
     float t = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) t += red[c][i];
@@ -644,7 +644,7 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
         for (int mask = 16; mask; mask >>= 1) u += __shfl_xor(u, mask);
         if (lane == 0) ired[cc][c][wv] = u;
     }
-    __syncthreads();
+    lds_barrier();
     if (tid < HC) {
         float u = 0.0f;
         for (int cs = 0; cs < HC; ++cs)
@@ -783,7 +783,7 @@ __device__ __forceinline__ void hcf_normdec_finish_from_sy(
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask);
     if (lane == 0) red[c][wv] = ss;
-    __syncthreads();
+    lds_barrier();
     float t = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) t += red[c][i];
@@ -832,7 +832,7 @@ __device__ __forceinline__ void hcf_normdec_finish_from_sy(
         for (int mask = 16; mask; mask >>= 1) u += __shfl_xor(u, mask);
         if (lane == 0) ired[cc][c][wv] = u;
     }
-    __syncthreads();
+    lds_barrier();
     if (tid < HC) {
         float u = 0.0f;
         for (int cs = 0; cs < HC; ++cs)
@@ -914,7 +914,7 @@ void hcf_ar_normdec_kernel(
             y4[k] = v;
             s_y[tid] = v;
         }
-        __syncthreads();
+        lds_barrier();
         hcf_normdec_finish_from_sy<4>(h, hrow, wadd, injw, sc, Nf, inj_out, irow_out,
                                       inj_prev, iprow, s_y, n, eps, b, tid, hv, g0, g1, iv);
     } else {
@@ -977,13 +977,12 @@ void hcf_ar_gather_normdec_kernel(
     __shared__ float s_w[R2D_ARG_SLOTS];
     __shared__ float s_g[1];
     __shared__ int4  s_y[512];
+    const int K = G.top_k;
+    for (int x = tid; x < K; x += nt) s_i[x] = -1;
     const long long gate_word = r2d_ar_link_word(gate, (unsigned int)tid);
     r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
     const unsigned int s = s_seq;
     const int parity = (int)s_slot;
-    const int K = G.top_k;
-    for (int x = tid; x < K; x += nt) s_i[x] = -1;
-    __syncthreads();
     const int lo = b * K, hi = lo + K;
     for (int i = tid; i < G.T; i += nt) {
         const int f = G.sorted[i];
@@ -995,7 +994,7 @@ void hcf_ar_gather_normdec_kernel(
         const float v0 = bf2f(G.sg[(long)b * G.sg_ld]);
         s_g[0] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
     }
-    __syncthreads();
+    lds_barrier();
 
     const int wpr = n >> 3;
     const int start = b * wpr, end = start + wpr;
@@ -1047,7 +1046,7 @@ void hcf_ar_gather_normdec_kernel(
             y4[k] = v;
             s_y[tid] = v;
         }
-        __syncthreads();
+        lds_barrier();
         hcf_normdec_finish_from_sy<4>(h, hrow, wadd, injw, sc, Nf, inj_out, irow_out,
                                       inj_prev, iprow, s_y, n, eps, b, tid, hv, g0, g1, iv);
     } else {
@@ -4173,7 +4172,8 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
         long my_sc = 0, my_fl = 0, my_sq = 0, gctr = 0;
         if (ar_inst) {
             if (r2d_ar_hc_wide_info(ar_inst, &ari) != RAD_OK) return R2D_NO(RAD_E_INVAL);
-            if (!al(x->data, 16) || xrow != n || rows < 1 || rows > 16 || !injpp || !ip || !injp)
+            if (!al(x->data, 16) || xrow != n || rows < 1 || rows > 16 || !injpp ||
+                (ip != nullptr) != (injp != nullptr))
                 return R2D_NO(RAD_E_SHAPE);
             use_host = !ari.host && ari.my_scratch_host != 0 &&
                        (long long)(rows * n * 2) <= ari.host_slot_bytes;
@@ -4202,19 +4202,20 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                 r2d_ar_aql_next_fence(st, chain ? kR2dArFenceAcqSys : kR2dArFenceBothSys);
                 {
                     R2dChainScope cs(chain);
+                    const int ar_acq = use_host ? 2 : cfgv.acq;
                     if (g_in)
                         hcf_ar_gather_normdec_kernel<CH><<<dim3((unsigned)rows), 1024, 0, st>>>(
                             (int4*)xp, peers, (const int4*)(uintptr_t)my_sc,
                             (unsigned int*)(uintptr_t)my_fl, (unsigned int*)(uintptr_t)my_sq,
                             injpp, iprow, (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow,
-                            (int)n, eps, (int)slot16, ari.rank, cfgv.drain, cfgv.acq, 1, *g_in,
+                            (int)n, eps, (int)slot16, ari.rank, cfgv.drain, ar_acq, 1, *g_in,
                             gate, (unsigned int*)(uintptr_t)gctr);
                     else
                         hcf_ar_normdec_kernel<CH><<<dim3((unsigned)rows), 1024, 0, st>>>(
                             (int4*)xp, peers, (const int4*)(uintptr_t)my_sc,
                             (unsigned int*)(uintptr_t)my_fl, (unsigned int*)(uintptr_t)my_sq,
                             injpp, iprow, (uint16_t*)hp, hrow, wp, wadd, ip, scs, Nf, injp, irow,
-                            (int)n, eps, (int)slot16, ari.rank, cfgv.drain, cfgv.acq, 1, gate,
+                            (int)n, eps, (int)slot16, ari.rank, cfgv.drain, ar_acq, 1, gate,
                             (unsigned int*)(uintptr_t)gctr);
                 }
             } else if (injpp)
@@ -4944,7 +4945,8 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t,
     }
 
     if (ar_inst) {
-        if (!f8 || rows < 1 || rows > 16 || hc != 4 || !injp_t || !inj || !injw)
+        if (!f8 || rows < 1 || rows > 16 || hc != 4 || !injp_t ||
+            (injw != nullptr) != (inj != nullptr))
             return R2D_NO(RAD_E_SHAPE);
         long long xr = 0;
         const long long xrow = r2d_rows_pitch(x, n, &xr);

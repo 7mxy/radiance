@@ -204,7 +204,8 @@ struct HyperConn {
     }
     bool gwread_ar_takes(const HyperConn& prev, int64_t T, int64_t cut) const {
         return op_gwread_ar && T >= 1 && T <= 16 && T <= wread_rows && prev.op_write
-               && prev.takes_gather(T) && prev.w.inj == inj_prev && prev.w.x.x == w.x.x
+               && prev.takes_gather(T) && prev.w.inj == inj_prev
+               && (!c.inject || prev.w.x.x == w.x.x)
                && prev.w.h == w.h && (c.read_rows <= 0 || T <= c.read_rows)
                && (cut <= 0 || cut >= T);
     }
@@ -458,20 +459,21 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
  * it in declaration order. A connection without a write half, an undeclared op (e.g. backends
  * without hc_write_read), or an unresolved op leaves op_wread 0 and the pair runs unfused. */
 inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t rows) {
-    if (!c.inject || !inj_prev_ || inj_prev_ == w.inj || rows < 1) return RAD_OK;
+    if (!inj_prev_ || (c.inject && inj_prev_ == w.inj) || rows < 1) return RAD_OK;
     if (!rad_op_declared(b, "hc_write_read")) return RAD_OK;
     if (rows > g.max_tok) rows = g.max_tok;
     if (c.read_rows > 0 && rows > c.read_rows) rows = c.read_rows;
     const rad_weight wts[4] = { w_norm, w_down, w_up, w_inj };
+    const int n_wts = c.inject ? 4 : 3;
     op_wread = RAD_OP_OPT(b, "hc_write_read",
                           RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                      RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
                                      RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
-                                     RAD_F64("wadd", g.wadd), RAD_INT("inject", 1),
+                                     RAD_F64("wadd", g.wadd), RAD_INT("inject", c.inject ? 1 : 0),
                                      RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
                                      RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
                                      RAD_STR("mix", mix_e4m3 ? "e4m3" : "bf16")),
-                          wts, 4);
+                          wts, n_wts);
     if (!op_wread) return RAD_OK;
     const rad_buf rd[3] = { w.h, w.x.x, inj_prev_ };
     rad_buf wr[7];
@@ -481,7 +483,7 @@ inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t ro
     RAD_ARCH_TRY(rad_op_writes(b, op_wread, wr, n_wr_ + 1));
     inj_prev   = inj_prev_;
     wread_rows = rows;
-    if (g.world == 4 && rows >= 1 && mix_e4m3 && c.inject && c.quant && c.hc == 4 &&
+    if (g.world == 4 && rows >= 1 && mix_e4m3 && c.hc == 4 &&
         g.n_embd % 512 == 0 && g.n_embd / 8 <= 512 && c.lowrank % 64 == 0 &&
         c.lowrank <= 512 && (c.lowrank == 320 || c.lowrank == 256) &&
         ar_wide_write_exact(g, 4)) {
@@ -495,12 +497,13 @@ inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t ro
                                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                                 RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
                                                 RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
-                                                RAD_F64("wadd", g.wadd), RAD_INT("inject", 1),
+                                                RAD_F64("wadd", g.wadd),
+                                                RAD_INT("inject", c.inject ? 1 : 0),
                                                 RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
                                                 RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
                                                 RAD_STR("mix", "e4m3"),
                                                 RAD_INT("world_size", 4), RAD_INT("wire", 0)),
-                                     wts, 4);
+                                     wts, n_wts);
             if (op_wread_ar) {
                 RAD_ARCH_TRY(rad_op_reads (b, op_wread_ar, rd, 3));
                 RAD_ARCH_TRY(rad_op_writes(b, op_wread_ar, wr, n_wr_ + 1));
@@ -555,24 +558,26 @@ inline int HyperConn::declare_gwread_ar(RadBuilder* b, rad_buf inj_prev_, int64_
     if (rows < 1 || g.world != 4 || !ar_wide_write_exact(g, 4)) return RAD_OK;
     const bool shared = gs.sh && gs.sg;
     const rad_buf wts[4] = { w_norm, w_down, w_up, w_inj };
+    const int n_wts = c.inject ? 4 : 3;
     op_gwread_ar = RAD_OP_OPT(b, "hc_gather_write_read_ar",
                               RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                          RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
                                          RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
-                                         RAD_F64("wadd", g.wadd), RAD_INT("inject", 1),
+                                         RAD_F64("wadd", g.wadd),
+                                         RAD_INT("inject", c.inject ? 1 : 0),
                                          RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
                                          RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
                                          RAD_STR("mix", "e4m3"),
                                          RAD_INT("world_size", 4), RAD_INT("wire", 0),
                                          RAD_INT("top_k", gs.top_k),
                                          RAD_STR("act", shared ? "sigmoid" : "none")),
-                              wts, 4);
+                              wts, n_wts);
     if (op_gwread_ar) {
         const rad_buf rd[8] = { w.h, inj_prev_, w.x.x, gs.ye, gs.ew, gs.sorted, gs.sh, gs.sg };
         rad_buf wr[6];
         int n_wr_ = 0;
         wr[n_wr_++] = w.x.x;
-        wr[n_wr_++] = w.inj;
+        if (c.inject) wr[n_wr_++] = w.inj;
         if (c.quant && !xrot) {
             wr[n_wr_++] = c.codes_i8 ? w.x.q8 : w.x.q;
             wr[n_wr_++] = c.codes_i8 ? w.x.s8 : w.x.s;
@@ -593,9 +598,9 @@ inline void HyperConn::gwread_ar(RadCtx* c_, int64_t T, const GatherSrc& gs) con
     const bool shared = gs.sh && gs.sg;
     RAD_ISSUE_N(c_, op_gwread_ar, T,
                 brow_slice(w.h, 0, T, HN), RAD_W(w_norm), RAD_W(w_down), RAD_W(w_up),
-                RAD_W(w_inj),
+                c.inject ? RAD_W(w_inj) : RAD_NONE,
                 brow_slice(w.x.x, 0, T, g.n_embd),
-                brow_slice(w.inj, 0, T, c.hc),
+                c.inject ? brow_slice(w.inj, 0, T, c.hc) : RAD_NONE,
                 (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.q8 : w.x.q, 0, T,
                                                 g.n_embd) : RAD_NONE,
                 (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.s8 : w.x.s, 0, T,

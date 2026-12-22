@@ -2013,7 +2013,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         MtpHcBlock::Wire tw{};
         tw.src  = m.b_h;        tw.hin = m.b_mtp_hin;  tw.hw = m.b_mtp_hw;
-        tw.e    = m.b_mtp_e;    tw.inj = m.b_inj;      tw.hout = m.b_mtp_hout;
+        tw.e    = m.b_mtp_e;    tw.inj = m.b_inj;      tw.inj2 = m.b_inj2; tw.hout = m.b_mtp_hout;
         tw.logits = m.b_logits; tw.x = m.a_x;
         tw.dq   = m.b_mtp_dq;   tw.ds = m.b_mtp_ds;    tw.dsum = m.b_mtp_dsum;
         tw.dlog = m.b_mtp_dlog; tw.didx = m.b_mtp_didx; tw.dval = m.b_mtp_dval;

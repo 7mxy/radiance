@@ -1014,7 +1014,7 @@ extern "C" int r2d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
                             use_host_mb ? in->my_seq_host : in->my_seq,
                             use_host_mb ? in->host_slot16 : in->slot16,
                             c.inp, c.out, c.numel, in->dtype, in->rank, (long)row,
-                            (long)(uintptr_t)s, nb, nt, c.drain, c.acq, c.pub,
+                            (long)(uintptr_t)s, nb, nt, c.drain, use_host_mb ? 2 : c.acq, c.pub,
                             early_mb, early_mb ? in->gate_ctr : 0L, (long)dpitch, (long)spitch,
                             chain));
     return early_mb ? RAD_LINK_ENDED : RAD_OK;
@@ -1345,7 +1345,7 @@ extern "C" int r2d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
             use_host ? in->my_seq_host : in->my_seq,
             use_host ? in->host_slot16 : in->slot16,
             c.inp, c.out, c.numel, in->dtype, in->rank,
-            (long)(uintptr_t)s, nb, nt, c.drain, c.acq,
+            (long)(uintptr_t)s, nb, nt, c.drain, use_host ? 2 : c.acq,
             c.pub, early, early ? in->gate_ctr : 0L,
             r2d_geti_or(a, "chain", 0)));
     return early ? RAD_LINK_ENDED : RAD_OK;
@@ -2160,7 +2160,8 @@ extern "C" int r2d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
             (long)g.irow, (long)g.hrow, r2d_addr(g.ye), r2d_addr(g.ew), r2d_addr(g.so),
             g.sh ? r2d_addr(g.sh) : 0L, g.sh ? r2d_addr(g.sg) : 0L, (long)g.ye_ld,
             (long)g.ew_ld, (long)g.sh_ld, (long)g.sg_ld, (long)g.top_k, (long)g.sig,
-            (long)in->rank, (long)(uintptr_t)s, nblocks, nt, cfgv.drain, cfgv.acq,
+            (long)in->rank, (long)(uintptr_t)s, nblocks, nt, cfgv.drain,
+            use_host ? 2 : cfgv.acq,
             cfgv.pub, g.has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
             early ? in->gate_ctr : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
@@ -2307,7 +2308,7 @@ extern "C" int r2d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
                               r2d_addr(w.y), r2d_addr(w.inj), r2d_addr(w.h),
                               (long)w.M, (long)w.n, (long)w.hc, (long)w.irow, (long)w.hrow,
                               (long)in->rank, (long)(uintptr_t)s, nblocks, nt,
-                              cfgv.drain, cfgv.acq, cfgv.pub, early,
+                              cfgv.drain, use_host ? 2 : cfgv.acq, cfgv.pub, early,
                               early ? in->gate_ctr : 0L));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }

@@ -100,7 +100,8 @@ struct MtpHcBlock {
         rad_buf hin  = 0;   /* [max_tok, hc * n_embd]  what this round continues from */
         rad_buf hw   = 0;   /* [max_tok, hc * n_embd]  the head's own wide stream */
         rad_buf e    = 0;   /* [max_tok, n_embd]       the input token's embedding */
-        rad_buf inj  = 0;   /* [max_tok, hc]           both connections' write gains */
+        rad_buf inj  = 0;   /* [max_tok, hc]           attn connection's write gains */
+        rad_buf inj2 = 0;   /* [max_tok, hc]           mlp connection's write gains (for AR fusion) */
         rad_buf hout = 0;   /* [max_logit_rows, n_embd]  the mixer's output, the lm_head's input */
         rad_buf logits = 0; /* [max_logit_rows, n_vocab] the trunk's, shared */
         ActQ  x{};        /* the narrow block input, the trunk's */
@@ -315,7 +316,7 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
     /* The connection's read also writes the rotated expert input, as on the trunk. */
     HyperConn::Config mcfg = hc;
-    HyperConn::Wire   mwire{w.hw, w.x, w.inj};
+    HyperConn::Wire   mwire{w.hw, w.x, w.inj2 ? w.inj2 : w.inj};
     if (src.mlp.cfg.expert_rot && !w.x.q8_rot) {
         mcfg.rotate = 1;
         mwire.rq = w.mlp.hr.cq();
@@ -352,6 +353,12 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         HyperConn::Wire mixw{};
         mixw.h = w.hw; mixw.x.x = w.hout;      /* q/s deliberately absent */
         RAD_ARCH_TRY(mixer.declare(b, nm, g, nm.f("mtp.output_hc"), mc, mixw, src.hc_mix));
+        if (w.inj2) {
+            RAD_ARCH_TRY(mixer.declare_wread(b, w.inj2, std::min<int64_t>(16, rows)));
+            if (hc_mlp.op_ar_gather_write)
+                RAD_ARCH_TRY(mixer.declare_gwread_ar(b, w.inj2, std::min<int64_t>(16, rows),
+                                                     hc_mlp.gsrc));
+        }
     }
 
     /* The trunk's lm_head over the head's hidden state, banded at the logits buffer's extent (one
@@ -663,7 +670,8 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
 
     hc_mlp.read_pieces(c, L);
     mlp.step_rows(c, L);
-    hc_mlp.write(c, L, 0, L);
+    const bool fuse_mlp_mix = (!tap_history && mixer.gwread_ar_takes(hc_mlp, L, 0));
+    if (!fuse_mlp_mix) hc_mlp.write(c, L, 0, L);
 
     if (tap_history) {
         /* History-only chunks have no proposal. For the last chunk, select the same
@@ -676,11 +684,16 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     }
 
     /* The carry, only if a later round reads it: a history pass is round 1, followed by round 2
-     * when depth > 1; the last round is followed by a trunk step. */
-    if (r < 0 ? depth > 1 : r < depth)
-        RAD_ISSUE_N(c, op_carry, L, brows(w.hw, L), brows(w.hin, L));
-
-    mixer.read(c, L, 0, L);
+     * when depth > 1; the last round is followed by a trunk step. When mlp.write is fused into
+     * mixer.gwread_ar, issue carry AFTER mixer.gwread_ar so it overlaps with draft logits! */
+    const bool need_carry = (r < 0 ? depth > 1 : r < depth);
+    if (fuse_mlp_mix) {
+        mixer.gwread_ar(c, L, hc_mlp.gsrc);
+        if (need_carry) RAD_ISSUE_N(c, op_carry, L, brows(w.hw, L), brows(w.hin, L));
+    } else {
+        if (need_carry) RAD_ISSUE_N(c, op_carry, L, brows(w.hw, L), brows(w.hin, L));
+        mixer.read(c, L, 0, L);
+    }
     if (q2) {
         dhead.step_logits(c, L, w.hout, w.dq, w.ds, w.dsum, w.dlog);
         dhead.step_topk_rerank_merge(c, L, w.hout, w.dlog, w.didx, w.dval, w.dpair, w.dgath, w_lm);
