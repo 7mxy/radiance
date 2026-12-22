@@ -3568,6 +3568,12 @@ void hcf_up_dec1_kernel(
     const float ws2 = hcf_qperm<0xAA>(my_sc);
     const float ws3 = hcf_qperm<0xFF>(my_sc);
 
+    __shared__ __align__(16) uint16_t sDd[MR * 320];
+    constexpr int kDdVecs = (MR * 320) / 8;
+    for (int idx = tid; idx < kDdVecs; idx += 256)
+        ((uint4*)sDd)[idx] = ((const uint4*)Dd)[idx];
+    __syncthreads();
+
     float acc[MR];
 #pragma unroll
     for (int m = 0; m < MR; ++m) acc[m] = 0.0f;
@@ -3586,8 +3592,8 @@ void hcf_up_dec1_kernel(
         const int k = u * 16;
 #pragma unroll
         for (int m = 0; m < MR; ++m) {
-            const uint4 d0 = *(const uint4*)(Dd + (long)m * 320 + k);
-            const uint4 d1 = *(const uint4*)(Dd + (long)m * 320 + k + 8);
+            const uint4 d0 = *(const uint4*)(sDd + (long)m * 320 + k);
+            const uint4 d1 = *(const uint4*)(sDd + (long)m * 320 + k + 8);
             const float dt = r2d_hcf::fdot2(
                 d0.x, bd[0],
                 r2d_hcf::fdot2(
