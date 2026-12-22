@@ -954,7 +954,7 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
     C += (size_t)m_off * c_ld;
     const int M_loc = (M - m_off) < 8 ? (M - m_off) : 8;
     R2D_DYN_LDS(float, red);                                        // [waves][16][MR] split partials
-    const int lane = threadIdx.x & (WAVE - 1), wave = threadIdx.x / WAVE;
+    const int lane = threadIdx.x & (WAVE - 1), wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
     const int c = lane & 15, p = lane >> 4;
     const int tile = blockIdx.x * TPB + wave / SK, ks = wave % SK;
     const bool live = tile < N / 16;
@@ -1018,7 +1018,9 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
 #pragma unroll
                     for (int m = 0; m < MR; ++m) {
                         const int sum = part[m] + __shfl_xor(part[m], 16, 32);
-                        const float as = Ascale[(size_t)(m < M_loc ? m : M_loc - 1) * sa_ld + gabs];
+                        using i8v_cf32 = __attribute__((address_space(4))) const float*;
+                        const float as = ((i8v_cf32)(uintptr_t)(
+                            Ascale + (size_t)(m < M_loc ? m : M_loc - 1) * sa_ld + gabs))[0];
                         acc[m] = fmaf((float)sum, as * r[d].wsc, acc[m]);
                         part[m] = 0;
                     }
