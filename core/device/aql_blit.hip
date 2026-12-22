@@ -331,7 +331,7 @@ extern "C" int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, voi
         /* Unaligned: byte copies have one byte per thread in flight, so across the link they
          * use 16 workgroups instead of the aligned path's one. */
         const uint64_t cap = link ? kLinkByteBlocks : kMaxBlocks;
-        if (!link && rad_dev_chain_enabled())
+        if ((!link || bytes <= 1024) && rad_dev_chain_enabled())
             hipLaunchKernelGGL(r4dchain_copy1, dim3(blocks_for(bytes, 4 * kThreads, cap)),
                                dim3(kThreads), 0, s, (const unsigned char*)src, (unsigned char*)dst,
                                bytes);
