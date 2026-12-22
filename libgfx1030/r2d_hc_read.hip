@@ -4190,6 +4190,10 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             else if (rows == 10) HCF_DN1_MR(10, true);
             else if (rows == 11) HCF_DN1_MR(11, true);
             else if (rows == 12) HCF_DN1_MR(12, true);
+            else if (rows == 13) HCF_DN1_MR(13, true);
+            else if (rows == 14) HCF_DN1_MR(14, true);
+            else if (rows == 15) HCF_DN1_MR(15, true);
+            else if (rows == 16) HCF_DN1_MR(16, true);
             else                 HCF_DN1_MR(16, false);
 #undef HCF_DN1_MR
 #undef HCF_DN1

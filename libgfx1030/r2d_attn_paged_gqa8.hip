@@ -1800,7 +1800,7 @@ void r2d_attn_decode_i8_fdot2_kernel(const R2dArgs a, int splits, const R2dGateQ
 template <int KVB = 0>
 static int g8_decode_i8_fdot2_launch(const R2dArgs* a, RadStream stream,
                                      const R2dGateQuant* gq = nullptr) {
-    constexpr int kMaxQLen = (G8_GQA == 6 && KVB == 0) ? 12 : 8;
+    constexpr int kMaxQLen = (G8_GQA == 6 && KVB == 0) ? 16 : 8;
     const bool allow_cu_q = (G8_GQA == 6 && KVB == 0 && a->q_len > 8);
     if (a->k_descale || a->v_descale || a->window != 0 || a->kv_rep > 1 || a->q_ld != 0 ||
         (!allow_cu_q && a->cu_q) || a->q_len < 1 || a->q_len > kMaxQLen || a->head_dim != 256 || a->block_size != 4 ||
@@ -1811,6 +1811,50 @@ static int g8_decode_i8_fdot2_launch(const R2dArgs* a, RadStream stream,
     const R2dGateQuant gq0 = gq ? *gq : R2dGateQuant{};
     const dim3 grid(splits, a->kv_heads, a->num_seqs);
     if constexpr (G8_GQA == 6 && KVB == 0) {
+        if (a->q_len > 12) {
+            const dim3 blk4(G8_GQA * 4 * 32);
+            if (splits == 1) {
+                if (!gq) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, false, r4dchain, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, false, R2dUnchained, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                } else if (gq->rot) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<3, false, r4dchain, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<3, false, R2dUnchained, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                } else if (gq->i8) {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<2, false, r4dchain, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<2, false, R2dUnchained, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                } else {
+                    if (a->chain)
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<1, false, r4dchain, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                    else
+                        hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<1, false, R2dUnchained, G8_GQA, 0, 4>),
+                                           grid, blk4, 0, s, *a, 1, gq0);
+                }
+                CHK8();
+                return 0;
+            }
+            if (a->chain)
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, true, r4dchain, G8_GQA, 0, 4>),
+                                   grid, blk4, 0, s, *a, splits, gq0);
+            else
+                hipLaunchKernelGGL((r2d_attn_decode_i8_fdot2_kernel<0, true, R2dUnchained, G8_GQA, 0, 4>),
+                                   grid, blk4, 0, s, *a, splits, gq0);
+            CHK8();
+            return decode_merge_launch<256, 1, 0, 0>(a, splits, s, gq);
+        }
         if (a->q_len > 8) {
             const dim3 blk3(G8_GQA * 3 * 32);
             if (splits == 1) {
