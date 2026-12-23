@@ -484,7 +484,7 @@ __global__ void __launch_bounds__(32 * R2D_LG_W * MH) logits_wmma_kernel(const u
 template <bool I8, uint32_t TB = 0>
 void logits_launch(const uint16_t* xp, const uint8_t* wp, float* yp, int M, int N, long K,
                    long stride, long a_ld, long c_ld, hipStream_t st, bool chain = false) {
-    constexpr int MIN_M = 9;
+    constexpr int MIN_M = 7;
     if (M < MIN_M || (a_ld % 8) || (stride % 16) || ((uintptr_t)xp & 15) || ((uintptr_t)wp & 15)) {
         if (M == 1) {
             const dim3 grid((unsigned)((N + 3) / 4), 1);
