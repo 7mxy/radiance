@@ -48,8 +48,7 @@ __device__ __forceinline__ void mtp_ss_kernel_body(const uint16_t* __restrict__ 
         acc += v * v;
     }
     const int lane = tid & 31, wave = tid >> 5;
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) acc += __shfl_xor(acc, mask);
+    acc = r2d_wave_sum(acc);
     if (lane == 0) red[wave] = acc;
     __syncthreads();
     if (tid == 0) {
@@ -163,8 +162,7 @@ void mtp_ss_norm_kernel(const uint16_t* __restrict__ h,
             acc += b * b;
         }
     }
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) acc += __shfl_xor(acc, mask);
+    acc = r2d_wave_sum(acc);
     if (ln == 0) red_s[c][wv] = acc;
     __syncthreads();
     if (tid <= hc) {
@@ -399,7 +397,7 @@ void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
 #pragma unroll
         for (int r = 0; r < RMAX; ++r) {
             if (r < rlim) {
-                acc[r] += __shfl_xor(acc[r], 16, 32);
+                acc[r] += r2d_xor_lane<16>(acc[r]);
                 if (half == 0) red[wave][r][col] = acc[r];
             }
         }
@@ -447,11 +445,13 @@ void mtf_gemv_fused_fdot2_kernel(const uint16_t* __restrict__ ne,
     const uint16_t* ne_r = ne + (long)r * n;
     const uint16_t* nh_r = nh + (long)r * HC * n;
 
-    auto red8 = [&](float a, int base_lane) -> float {
-        float v = __shfl(a, base_lane, 32);
-#pragma unroll
-        for (int ww = 1; ww < 8; ++ww) v += __shfl(a, base_lane + 2 * ww, 32);
-        return v;
+    auto wave_sum_halves = [](float a, float& vs0, float& vs1) {
+        a = r2d_dpp_xor_add<0x161>(a);
+        a = r2d_dpp_xor_add<0x162>(a);
+        a = r2d_dpp_xor_add<0x164>(a);
+        a = r2d_dpp_xor_add<0x168>(a);
+        vs0 = a;
+        vs1 = r2d_xor_lane<16>(a);
     };
 
     /* Pass 1: fc_e * ne, slices (0,1) then (2,3) — 1-ahead prefetch for low VGPR + high MLP */
@@ -482,9 +482,8 @@ void mtf_gemv_fused_fdot2_kernel(const uint16_t* __restrict__ ne,
             cur_w = nxt_w;
             cur_s = nxt_s;
         }
-        acc += __shfl_xor(acc, 1, 32);
-        const float vs0 = red8(acc, 0);
-        const float vs1 = red8(acc, 16);
+        float vs0, vs1;
+        wave_sum_halves(acc, vs0, vs1);
         ve = (s0 == 0) ? (vs0 + vs1) : ((ve + vs0) + vs1);
     }
 
@@ -526,9 +525,8 @@ void mtf_gemv_fused_fdot2_kernel(const uint16_t* __restrict__ ne,
         }
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
-            acc[c] += __shfl_xor(acc[c], 1, 32);
-            const float vs0 = red8(acc[c], 0);
-            const float vs1 = red8(acc[c], 16);
+            float vs0, vs1;
+            wave_sum_halves(acc[c], vs0, vs1);
             vh[c] = (s0 == 0) ? (vs0 + vs1) : ((vh[c] + vs0) + vs1);
         }
     }
@@ -981,9 +979,7 @@ __global__ __launch_bounds__(256) void mtp_plane_pair_i8_kernel(
         vf[2 * i + 1] = (float)v[1];
         am = fmaxf(am, fmaxf(fabsf(vf[2 * i + 0]), fabsf(vf[2 * i + 1])));
     }
-    am = fmaxf(am, __shfl_xor(am, 1));
-    am = fmaxf(am, __shfl_xor(am, 2));
-    am = fmaxf(am, __shfl_xor(am, 4));
+    am = r2d_xor_max<8>(am);
     const float sw = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
     const int grp = k0 >> 7;
     const int sub = (k0 >> 4) & 7;
@@ -1059,10 +1055,7 @@ __global__ __launch_bounds__(256) void mtp_norm_i8_kernel(
                 am = fmaxf(am, fabsf(nv[k]));
             }
         }
-        am = fmaxf(am, __shfl_xor(am, 8));
-        am = fmaxf(am, __shfl_xor(am, 4));
-        am = fmaxf(am, __shfl_xor(am, 2));
-        am = fmaxf(am, __shfl_xor(am, 1));
+        am = r2d_xor_max<16>(am);
         const float sa = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
         if (l16 == 0) dst_s[grp] = sa;
         const float inv = 1.0f / sa;

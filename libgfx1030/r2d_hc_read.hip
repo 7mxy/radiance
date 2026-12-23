@@ -3432,8 +3432,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
             if (!q && !rq) continue;
             if (q) {
                 float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
-#pragma unroll
-                for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask));
+                am = r2d_xor_max<32>(am);
                 uint32_t qw = 0u;
                 if (i8) {
                     const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
@@ -3463,16 +3462,20 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
                 const float a0 = r[0], b0 = r[2], a1 = r[1], b1 = r[3];
                 r[0] = a0 + b0; r[2] = a0 - b0; r[1] = a1 + b1; r[3] = a1 - b1;
             }
-#pragma unroll
-            for (int mask = 1; mask < 32; mask <<= 1)
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const float o = __shfl_xor(r[e], mask);
-                    r[e] = (lane & mask) ? o - r[e] : r[e] + o;
-                }
+#define HC_HAD32_STEP(M_) do { \
+    const float o0 = r2d_xor_lane<M_>(r[0]); r[0] = (lane & (M_)) ? o0 - r[0] : r[0] + o0; \
+    const float o1 = r2d_xor_lane<M_>(r[1]); r[1] = (lane & (M_)) ? o1 - r[1] : r[1] + o1; \
+    const float o2 = r2d_xor_lane<M_>(r[2]); r[2] = (lane & (M_)) ? o2 - r[2] : r[2] + o2; \
+    const float o3 = r2d_xor_lane<M_>(r[3]); r[3] = (lane & (M_)) ? o3 - r[3] : r[3] + o3; \
+} while (0)
+            HC_HAD32_STEP(1);
+            HC_HAD32_STEP(2);
+            HC_HAD32_STEP(4);
+            HC_HAD32_STEP(8);
+            HC_HAD32_STEP(16);
+#undef HC_HAD32_STEP
             float ra = fmaxf(fmaxf(fabsf(r[0]), fabsf(r[1])), fmaxf(fabsf(r[2]), fabsf(r[3])));
-#pragma unroll
-            for (int mask = 16; mask; mask >>= 1) ra = fmaxf(ra, __shfl_xor(ra, mask));
+            ra = r2d_xor_max<32>(ra);
             /* the plain twin's code: int8 (libr4d's hc_rot_group<true>) or E4M3 */
             const float rsc = ra > 0.0f ? ra * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
             if (lane == 0) rs[(long)m * rsrow + g] = rsc;
@@ -3716,8 +3719,7 @@ void hcf_mix_quant_dec1_kernel(
                    (uint32_t)xb[2] | ((uint32_t)xb[3] << 16));
     if (q) {
         float am = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask));
+        am = r2d_xor_max<32>(am);
         uint32_t qw = 0u;
         if (i8) {
             const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
@@ -3747,16 +3749,20 @@ void hcf_mix_quant_dec1_kernel(
             const float a0 = r[0], b0 = r[2], a1 = r[1], b1 = r[3];
             r[0] = a0 + b0; r[2] = a0 - b0; r[1] = a1 + b1; r[3] = a1 - b1;
         }
-#pragma unroll
-        for (int mask = 1; mask < 32; mask <<= 1)
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const float o = __shfl_xor(r[e], mask);
-                r[e] = (lane & mask) ? o - r[e] : r[e] + o;
-            }
+#define HC_HAD32_STEP(M_) do { \
+    const float o0 = r2d_xor_lane<M_>(r[0]); r[0] = (lane & (M_)) ? o0 - r[0] : r[0] + o0; \
+    const float o1 = r2d_xor_lane<M_>(r[1]); r[1] = (lane & (M_)) ? o1 - r[1] : r[1] + o1; \
+    const float o2 = r2d_xor_lane<M_>(r[2]); r[2] = (lane & (M_)) ? o2 - r[2] : r[2] + o2; \
+    const float o3 = r2d_xor_lane<M_>(r[3]); r[3] = (lane & (M_)) ? o3 - r[3] : r[3] + o3; \
+} while (0)
+        HC_HAD32_STEP(1);
+        HC_HAD32_STEP(2);
+        HC_HAD32_STEP(4);
+        HC_HAD32_STEP(8);
+        HC_HAD32_STEP(16);
+#undef HC_HAD32_STEP
         float ra = fmaxf(fmaxf(fabsf(r[0]), fabsf(r[1])), fmaxf(fabsf(r[2]), fabsf(r[3])));
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) ra = fmaxf(ra, __shfl_xor(ra, mask));
+        ra = r2d_xor_max<32>(ra);
         const float rsc = ra > 0.0f ? ra * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
         if (lane == 0) rs[(long)m * rsrow + g] = rsc;
         const float rinv = 1.0f / rsc;
