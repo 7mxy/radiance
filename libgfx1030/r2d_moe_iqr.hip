@@ -91,7 +91,7 @@ __device__ __forceinline__ float red16(float (&a)[16], uint32_t lane) {
 #pragma unroll
     for (uint32_t j = 0; j < 2; ++j) d[j] = r2d_dpp_xor_add<0x168>(r2d_pick(l4, c[2 + j], c[j]));
     const float v = r2d_pick(l8, d[1], d[0]);
-    return v + __shfl_xor(v, 16, 32);
+    return v + r2d_xor_lane<16>(v);
 }
 __device__ __forceinline__ uint32_t red16_row(uint32_t lane) {
     return (lane & 1u) << 3 | (lane & 2u) << 1 | (lane & 4u) >> 1 | (lane & 8u) >> 3;

@@ -87,7 +87,7 @@ __device__ __forceinline__ void r2d_gemm_bf16_nt_m16_kernel_body(
 #pragma unroll
         for (int i = 0; i < MT; ++i) {
             float v = acc[i];
-            for (int off = WAVE / 2; off > 0; off >>= 1) v += __shfl_xor(v, off);
+            v = r2d_wave_sum(v);
             if (lane == 0) red[(col_local * SK + ksplit) * MT + i] = v;
         }
     }
@@ -182,7 +182,7 @@ __device__ __forceinline__ void r2d_gemv_bf16_body(
 #pragma unroll
         for (int c = 0; c < CPW; ++c) {
             float v = acc[i][c];
-            for (int off = WAVE / 2; off > 0; off >>= 1) v += __shfl_xor(v, off);
+            v = r2d_wave_sum(v);
             acc[i][c] = v;
         }
     if (SK == 1) {                                      /* uniform: no wave waits below */

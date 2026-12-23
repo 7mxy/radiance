@@ -61,8 +61,7 @@ __global__ __launch_bounds__(256) void hc_norm_kernel(const uint16_t* __restrict
         ss += v * v;
     }
     const int lane = tid & 31, wave = tid >> 5;
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask);
+    ss = r2d_wave_sum(ss);
     if (lane == 0) red[wave] = ss;
     __syncthreads();
     if (tid == 0) {
@@ -112,8 +111,7 @@ __global__ __launch_bounds__(128) void hc_inj_kernel(const uint16_t* __restrict_
     float acc = 0.0f;
     for (long i = lane; i < HN; i += 32)
         acc += bf16_to_f32(Nr[i]) * bf16_to_f32(wr[i]);
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) acc += __shfl_xor(acc, mask);
+    acc = r2d_wave_sum(acc);
     if (lane == 0)
         inj[m * irow + c] = f32_to_bf16(2.0f * hc_sigmoid(acc * (1.0f / (float)hc)));
 }
@@ -371,8 +369,7 @@ __global__ __launch_bounds__(256) void hcf_stats_kernel(const uint16_t* __restri
         }
     }
     const int lane = tid & 31, wave = tid >> 5;
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask);
+    ss = r2d_wave_sum(ss);
     if (lane == 0) red[wave] = ss;
     __syncthreads();
     if (tid == 0) {
@@ -493,10 +490,10 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
         for (int p = 0; p < RT; ++p)
             for (int cc = 0; cc < hc; ++cc) {
                 float v = ip[p][cc];
-                v += __shfl_xor(v, 8);
-                v += __shfl_xor(v, 4);
-                v += __shfl_xor(v, 2);
-                v += __shfl_xor(v, 1);
+                v = r2d_dpp_xor_add<0x168>(v);
+                v = r2d_dpp_xor_add<0x164>(v);
+                v = r2d_dpp_xor_add<0x162>(v);
+                v = r2d_dpp_xor_add<0x161>(v);
                 const int m = sr + 16 * p;
                 if ((tid & 15) == 0 && m < rows) Ps[(long)m * pw + lr + cc] = v;
             }
@@ -589,8 +586,7 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
             ss += b * b;
         }
     }
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask);
+    ss = r2d_wave_sum(ss);
     if (lane == 0) red[c][wv] = ss;
     lds_barrier();
     float t = 0.0f;
@@ -640,8 +636,7 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
 #pragma unroll
     for (int cc = 0; cc < HC; ++cc) {
         float u = ip[cc];
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) u += __shfl_xor(u, mask);
+        u = r2d_wave_sum(u);
         if (lane == 0) ired[cc][c][wv] = u;
     }
     lds_barrier();
@@ -780,8 +775,7 @@ __device__ __forceinline__ void hcf_normdec_finish_from_sy(
             ss += b * b;
         }
     }
-#pragma unroll
-    for (int mask = 16; mask; mask >>= 1) ss += __shfl_xor(ss, mask);
+    ss = r2d_wave_sum(ss);
     if (lane == 0) red[c][wv] = ss;
     lds_barrier();
     float t = 0.0f;
@@ -828,8 +822,7 @@ __device__ __forceinline__ void hcf_normdec_finish_from_sy(
 #pragma unroll
     for (int cc = 0; cc < HC; ++cc) {
         float u = ip[cc];
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) u += __shfl_xor(u, mask);
+        u = r2d_wave_sum(u);
         if (lane == 0) ired[cc][c][wv] = u;
     }
     lds_barrier();
@@ -1166,11 +1159,8 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
     for (int m = 0; m < MR; ++m) {
         if (EXACT_MR || MR == 1 || m < rows) {
             float v0 = acc0[m], v1 = acc1[m];
-#pragma unroll
-            for (int mask = 16; mask; mask >>= 1) {
-                v0 += __shfl_xor(v0, mask);
-                v1 += __shfl_xor(v1, mask);
-            }
+            v0 = r2d_wave_sum(v0);
+            v1 = r2d_wave_sum(v1);
             if (lane == 0) {
                 float* Ps = P + (long)s * pslice;
                 Ps[(long)m * pw + col0] = v0;
@@ -1650,9 +1640,9 @@ __global__ __launch_bounds__(256) void hcf_plane_pair_i8_kernel(
                 vf[2 * i + 1] = (float)v[1];
                 am = fmaxf(am, fmaxf(fabsf(vf[2 * i + 0]), fabsf(vf[2 * i + 1])));
             }
-            am = fmaxf(am, __shfl_xor(am, 1));
-            am = fmaxf(am, __shfl_xor(am, 2));
-            am = fmaxf(am, __shfl_xor(am, 4));
+            am = fmaxf(am, r2d_xor_lane<1>(am));
+            am = fmaxf(am, r2d_xor_lane<2>(am));
+            am = fmaxf(am, r2d_xor_lane<4>(am));
             const float sw = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
             const int grp = k0 >> 7;
             const int sub = (k0 >> 4) & 7;

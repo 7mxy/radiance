@@ -198,8 +198,7 @@ __device__ __forceinline__ void logits_kernel_body(const uint16_t* __restrict__ 
     for (int m = 0; m < MT; ++m) {
         if (m >= mt) break;
         float v = acc[m];
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) v += __shfl_xor(v, mask);
+        v = r2d_wave_sum(v);
         if (lane == 0) y[(long)(m0 + m) * c_ld + n] = v;
     }
 }

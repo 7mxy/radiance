@@ -40,8 +40,8 @@ typedef __attribute__((address_space(4))) const r2d_u4v* r2d_c4;
 
 /* The activation fragment, as r2d_gemm_w8a8_nt_m64 reads it. */
 __device__ __forceinline__ v4i frag_step(unsigned d0, unsigned d1, int lane) {
-  const unsigned p0 = (unsigned)__shfl_xor((int)d0, 16);
-  const unsigned p1 = (unsigned)__shfl_xor((int)d1, 16);
+  const unsigned p0 = r2d_xor_lane_u32<16>(d0);
+  const unsigned p1 = r2d_xor_lane_u32<16>(d1);
   const bool hi = lane >> 4;
   v4i r;
   r[0] = (int)(hi ? p0 : d0);

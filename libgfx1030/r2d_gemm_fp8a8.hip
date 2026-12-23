@@ -18,6 +18,7 @@
  */
 #include "r2d_chain.h"
 #include "r2d.h"
+#include "r2d_common.h"
 #include "r2d_launch.h"   // R2D_DYN_LDS: tests/r2d_emu runs this unit on the host
 #include "r2d_fp8_args.h"
 #include "r2d_fp8_wmma.h"   // r2d_fp8::e4m3_pk: the exact e4m3 decoder
@@ -1018,7 +1019,7 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                             t = i8v_dot4((int)hi.z, (int)a1.z, t);
                             t = i8v_dot4((int)hi.w, (int)a1.w, t);
                         }
-                        const int sum = t + __shfl_xor(t, 16, 32);
+                        const int sum = t + (int)r2d_xor_lane_u32<16>((uint32_t)t);
                         const float as = ((i8v_cf32)(uintptr_t)(
                             Ascale + (size_t)(m < M_loc ? m : M_loc - 1) * sa_ld + gabs))[0];
                         acc[m] = fmaf((float)sum, as * r[d].wsc, acc[m]);
@@ -1048,7 +1049,7 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                         const int gabs = k0 / SB;
 #pragma unroll
                         for (int m = 0; m < MR; ++m) {
-                            const int sum = part[m] + __shfl_xor(part[m], 16, 32);
+                            const int sum = part[m] + (int)r2d_xor_lane_u32<16>((uint32_t)part[m]);
                             using i8v_cf32 = __attribute__((address_space(4))) const float*;
                             const float as = ((i8v_cf32)(uintptr_t)(
                                 Ascale + (size_t)(m < M_loc ? m : M_loc - 1) * sa_ld + gabs))[0];
