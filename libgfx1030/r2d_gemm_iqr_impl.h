@@ -274,7 +274,8 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
             cf_ptr = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
     }
 
-    typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
+    const uint32_t rp = D::TR ? D::prev_tile(c, rt) : 0u;
+    typename D::Raw cur = D::fetch_rp(c, rt, rp, wave, lane, wave < c.nkb), nxt;
     uint32_t xc[MT], xn[MT];
     float as_cur[MT], as_nxt[MT];
     float fs_cur = 0.0f, fs_nxt = 0.0f;
@@ -288,7 +289,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
     }
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
         if (kb + KW < c.nkb) {
-            nxt = D::fetch(c, rt, kb + KW, lane, true);
+            nxt = D::fetch_rp(c, rt, rp, kb + KW, lane, true);
             const uint32_t kb_n = (uint32_t)__builtin_amdgcn_readfirstlane(kb + KW);
 #pragma unroll
             for (uint32_t m = 0; m < MT; ++m) {
@@ -491,14 +492,22 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
             corr[j][q] = 0.0f;
         }
     }
+    uint32_t A_c = 0u, Bc = 0u;
+    if constexpr (D::TR && D::MAD) {
+        constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+        const uint32_t R2D_IQR_GADDR* ab = r2d_gptr<uint32_t>(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
+        A_c = (uint32_t)__builtin_amdgcn_readfirstlane(ab[0]);
+        Bc  = (uint32_t)__builtin_amdgcn_readfirstlane(ab[1]);
+    }
+    const uint32_t rp = D::TR ? D::prev_tile(c, rt) : 0u;
     uint32_t nflush = 0;
-    typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
+    typename D::Raw cur = D::fetch_rp(c, rt, rp, wave, lane, wave < c.nkb), nxt;
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
         if constexpr (NT > 1) {
-            if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+            if (kb + KW < c.nkb) nxt = D::fetch_rp(c, rt, rp, kb + KW, lane, true);
         }
         uint32_t w[16];
-        D::rows(cur, c, 1.0f, w);
+        D::rows_ab(cur, c, A_c, Bc, 1.0f, w);
         /* the unit through the wave's LDS tile: row q's four bytes of each lane, then each lane's
          * rows lr and lr + 8u sixteen bytes per k step */
 #pragma unroll
@@ -569,7 +578,7 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
             }
         }
         if constexpr (NT == 1) {
-            if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+            if (kb + KW < c.nkb) nxt = D::fetch_rp(c, rt, rp, kb + KW, lane, true);
         }
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
         __builtin_amdgcn_wave_barrier();

@@ -171,8 +171,9 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q) acc[m][q] = 0.0f;
     }
+    const uint32_t rp = D::prev_tile(c, rt);
     uint32_t nflush = 0;
-    typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
+    typename D::Raw cur = D::fetch_rp(c, rt, rp, kph, lane, kph < c.nkb), nxt;
     uint32_t xc[NR], xn[NR];
     float as_cur[NR], as_nxt[NR];
     float fb_cur = 0.0f, fb_nxt = 0.0f;
@@ -186,7 +187,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     }
     for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
         if (kb + KW < c.nkb) {
-            nxt = D::fetch(c, rt, kb + KW, lane, true);
+            nxt = D::fetch_rp(c, rt, rp, kb + KW, lane, true);
             const uint32_t kb_n = (uint32_t)__builtin_amdgcn_readfirstlane(kb + KW);
             fb_nxt = cf[kb_n];
 #pragma unroll
@@ -543,10 +544,11 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
         }
     }
     if (!pad) {
+        const uint32_t rp = D::prev_tile(c, rt);
         uint32_t nflush = 0;
-        typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
+        typename D::Raw cur = D::fetch_rp(c, rt, rp, kph, lane, kph < c.nkb), nxt;
         for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
-            if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+            if (kb + KW < c.nkb) nxt = D::fetch_rp(c, rt, rp, kb + KW, lane, true);
             uint32_t w[16];
             D::rows(cur, c, 1.0f, w);
             uint8_t* const trw = s_tr + wave * kTrBytes;
