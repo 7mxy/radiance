@@ -1112,8 +1112,8 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
 #pragma unroll
     for (int i = 0; i < SPS; ++i) {
         const long k = (long)(sub0 + i) * kHcfSub + lane * 4;
-        cw0[i] = __builtin_nontemporal_load((const uint32_t*)(wrow0 + k));
-        cw1[i] = __builtin_nontemporal_load((const uint32_t*)(wrow1 + k));
+        cw0[i] = *(const uint32_t*)(wrow0 + k);
+        cw1[i] = *(const uint32_t*)(wrow1 + k);
         cs0[i] = wsc0[sub0 + i] * 256.0f;
         cs1[i] = wsc1[sub0 + i] * 256.0f;
     }
@@ -1148,13 +1148,8 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
             }
         }
     };
-    if constexpr (EXACT_MR && MR >= 6) {
-#pragma unroll 1
-        for (int i = 0; i < SPS; ++i) step_i(i);
-    } else {
 #pragma unroll
-        for (int i = 0; i < SPS; ++i) step_i(i);
-    }
+    for (int i = 0; i < SPS; ++i) step_i(i);
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
         if (EXACT_MR || MR == 1 || m < rows) {
@@ -1163,8 +1158,7 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
             v1 = r2d_wave_sum(v1);
             if (lane == 0) {
                 float* Ps = P + (long)s * pslice;
-                Ps[(long)m * pw + col0] = v0;
-                Ps[(long)m * pw + col1] = v1;
+                *(float2*)(&Ps[(long)m * pw + col0]) = make_float2(v0, v1);
             }
         }
     }
