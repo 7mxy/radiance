@@ -1059,10 +1059,9 @@ extern "C" int r2d_shape_gemm_nt_f32(const RadParam* p, int n_p, int operand, Ra
      * silently described as f32. */
     const char* wd = r2d_pgets(p, n_p, "w_dtype");
     uint32_t wdt = (uint32_t)RAD_F32;
-    if (wd && *wd) {
-        if (!std::strcmp(wd, "f32")) wdt = (uint32_t)RAD_F32;
-        else if (!std::strcmp(wd, "bf16")) wdt = (uint32_t)RAD_BF16;
-        else return RAD_E_UNSUPPORTED;
+    if (wd) {
+        if (std::strcmp(wd, "bf16") == 0) wdt = (uint32_t)RAD_BF16;
+        else if (std::strcmp(wd, "f32") != 0) return RAD_E_UNSUPPORTED;
     }
     const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, K), opd(wdt, N, K),
                              opd((uint32_t)RAD_F32, M, N) };
@@ -1607,6 +1606,24 @@ extern "C" int r2d_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int o
         opd((uint32_t)RAD_I8, M, n),
         opd((uint32_t)RAD_F32, M, (n + g - 1) / g),
         opd(D, M, n),
+    };
+    R2D_PICK(l);
+}
+
+extern "C" int r2d_shape_rmsnorm_post_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                     RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const int64_t g = pi(p, n_p, "group", R2D_FP8_BLOCK);
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    if (g != R2D_FP8_BLOCK) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, n),                         /* a */
+        opd((uint32_t)RAD_F32, n),            /* w_a */
+        opd(D, M, n),                         /* x (in/out) */
+        opd((uint32_t)RAD_F32, n),            /* w */
+        opd((uint32_t)RAD_I8, M, n),          /* q */
+        opd((uint32_t)RAD_F32, M, n / g),     /* scale */
     };
     R2D_PICK(l);
 }
