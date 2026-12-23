@@ -127,7 +127,9 @@ constexpr int64_t kAttnOutPrefetchBytes = (int64_t)8 << 20;
  * (the delta net's update, the attention's prologue, the connections' reductions) whose loads
  * queue behind the read's, so a wide read slows them: 16 and 128 blocks measured +0.8 % and
  * +2.0 % a step against 64, 32 -0.3 %. A one-row step keeps 64 (kVerifyRows). */
+constexpr int64_t kPrefetchBlocksVerifyShort = 16;
 constexpr int64_t kPrefetchBlocksVerify = 32;
+constexpr int64_t kVerifyLongRows = 8;
 /* A layer's router likewise, read behind its mixer's out projection, beside the mixer's reduction
  * and the feed-forward's connection read (both latency, with the card's memory mostly idle): the
  * router is 2.5 MB of bf16 that its GEMM otherwise streams cold in front of a top-k that waits for
@@ -155,7 +157,8 @@ struct Layer {
     /* The router's weight read beside the mixer's reduction (kRouterPrefetchBytes); 0 where the
      * deployment reads no weights ahead. */
     rad_op       op_pf_router = 0;
-    /* The same at a verify step's workgroup count (kPrefetchBlocksVerify), from kVerifyRows rows. */
+    rad_op       op_pf_router_s = 0;
+    /* The same at a verify step's workgroup count (kPrefetchBlocksVerify), from kVerifyLongRows rows. */
     rad_op       op_pf_router_v = 0;
 };
 
@@ -1905,21 +1908,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (Layer& lay : m.layers) {
             if (lay.full) {
                 lay.attn.op_pf_o = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes);
+                lay.attn.op_pf_o_s = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes,
+                                                   kPrefetchBlocksVerifyShort);
                 lay.attn.op_pf_o_v = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes,
                                                    kPrefetchBlocksVerify);
-                lay.attn.pf_o_v_rows = kVerifyRows;
+                lay.attn.pf_o_s_rows = kVerifyRows;
+                lay.attn.pf_o_v_rows = kVerifyLongRows;
                 continue;
             }
             lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes);
             lay.gdn.pf_out_rows = kPrefetchRows;
             lay.gdn.pf_out_seqs = kGdnOutPrefetchSeqs;
+            lay.gdn.op_pf_out_s   = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes,
+                                                  kPrefetchBlocksVerifyShort);
             lay.gdn.op_pf_out_v   = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes,
                                                   kPrefetchBlocksVerify);
-            lay.gdn.pf_out_v_rows = kVerifyRows;
+            lay.gdn.pf_out_s_rows = kVerifyRows;
+            lay.gdn.pf_out_v_rows = kVerifyLongRows;
         }
         for (Layer& lay : m.layers) {
             if (!lay.mlp.w_router) continue;
             lay.op_pf_router = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes);
+            lay.op_pf_router_s = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
+                                               kPrefetchBlocksVerifyShort);
             lay.op_pf_router_v = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
                                                kPrefetchBlocksVerify);
         }
@@ -1927,7 +1938,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * and all-reduce, which leaves memory idle longest. */
         for (Layer& lay : m.layers)
             lay.hc_mix.op_pf_down = decl_prefetch(b, lay.hc_mix.w_down, (int64_t)8 << 20,
-                                                  kPrefetchBlocksVerify);
+                                                  kPrefetchBlocksVerifyShort);
     }
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
@@ -3522,10 +3533,12 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         else        l.gdn.step(c, batch);
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
         /* The router's weight, read beside the write's reduction and the read behind it. */
-        if (batch->phase == RAD_PHASE_DECODE)
-            prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
-                                                                    : l.op_pf_router,
-                            l.mlp.w_router, T);
+        if (batch->phase == RAD_PHASE_DECODE) {
+            const rad_op pf_r = (l.op_pf_router_v && T >= kVerifyLongRows) ? l.op_pf_router_v
+                              : (l.op_pf_router_s && T >= kVerifyRows)     ? l.op_pf_router_s
+                                                                           : l.op_pf_router;
+            prefetch_beside(c, pf_r, l.mlp.w_router, T);
+        }
         wdefer(l.hc_mix);
         if (!wfuse) dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
         rd(l.hc_ffn);
