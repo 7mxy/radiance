@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 namespace rad {
 
@@ -442,14 +443,22 @@ public:
     }
     int      set_max_in_flight(int64_t n);
 
-    /* Drop every prefix-cache entry; returns how many, or RAD_E_UNSUPPORTED without a prefix
-     * cache. Takes the step lock because the step path inserts into the map (live sequences hold
-     * their own block references). See IScheduler::reset_prefix_cache. */
+    /* Drop every prefix-cache entry and any cached image embeddings; returns the dropped prefix
+     * count, or the dropped vision-cache count when only the vision cache is enabled, or
+     * RAD_E_UNSUPPORTED when neither cache is enabled. Takes the step lock because the step path
+     * inserts into the map (live sequences hold their own block references). See
+     * IScheduler::reset_prefix_cache. */
     int64_t  reset_prefix_cache();
     /* Expire cached image embeddings past --prefix-cache-ttl. Caller holds the step lock. */
     void     expire_vision_locked();
-    /* Drop only VRAM-resident prefix-cache entries (used by Engine::park before discarding
-     * elastic VRAM), keeping host-tiered entries and their reachable checkpoints intact. */
+    /* Pre-decode lookup by compressed image bytes and effective sizing options. Byte-for-byte
+     * comparison runs outside mu_; returns an isolated encoded clone or null on miss. */
+    std::shared_ptr<mm::Item> find_image(const std::vector<uint8_t>& bytes, size_t hash,
+                                         int64_t max_pixels, int32_t image_tokens = 0);
+    /* Drop VRAM-resident prefix-cache entries and any cached image embeddings (used by
+     * Engine::park before discarding elastic VRAM), keeping host-tiered prefix entries and their
+     * reachable checkpoints intact. Returns the dropped prefix count, or the dropped vision-cache
+     * count when only the vision cache is enabled, or RAD_E_UNSUPPORTED when neither is enabled. */
     int64_t  drop_vram_prefix_cache();
     /* Least recently used entries leave VRAM until `enough()` (called under the step lock) holds
      * or the whole cache has gone; an entry with a host copy stays restorable as long as that
@@ -940,28 +949,44 @@ private:
      * each at most once (Item::queued). mu_ held. */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;
     /* Per-model LRU cache of single-grid BF16 image embeddings (--vision-cache-mib), protected
-     * by mu_. Immutable shared row buffers outlive eviction while any prefill still reads them. */
+     * by mu_. Immutable shared row buffers outlive eviction while any prefill still reads them.
+     * Each entry may also retain one compressed-file alias for pre-decode lookup (find_image). */
     struct VisionEntry {
         int64_t  used_us = 0;
-        uint64_t key_hi = 0, key_lo = 0;
-        int64_t  n_rows = 0;
-        int32_t  grid_h = 0, grid_w = 0;
-        int32_t  rows_h = 0, rows_w = 0;
-        int32_t  seg_rows = 0;
-        int32_t  seg_prefix = 0;
-        bool     patch_raster = false;
-        bool     prefix_at_origin = false;
-        std::vector<uint8_t> types;
-        std::shared_ptr<const std::vector<uint16_t>> rows;
+        std::shared_ptr<const mm::Item> span;
+        std::shared_ptr<const mm::Item::ImageFile> file;
 
         size_t bytes() const {
-            return sizeof(VisionEntry) + types.size() +
-                   (rows ? rows->size() * sizeof(uint16_t) : 0);
+            return sizeof(VisionEntry) + sizeof(mm::Item) + span->types.size() +
+                   (span->expand.size() + span->seg_at.size() + span->row_tokens.size()) *
+                       sizeof(int32_t) +
+                   span->embeddings().size() * sizeof(uint16_t) +
+                   (file ? sizeof(*file) + file->bytes.size() : 0);
         }
     };
     std::list<VisionEntry> vision_rows_;
     size_t vision_bytes_ = 0;
-    void reuse_vision(mm::Item& it);
+    /* In-flight single-grid image encodes deduplicated across concurrent requests (or duplicate
+     * placements within one request). Each entry owns one leader queued in enc_want_ (or active in
+     * Engine::run_encodes when in_pass is true) and zero or more waiting followers. Only the
+     * immutable shared_rows buffer is shared on completion; per-request mm::Item instances and
+     * their custom deleters/cancellation state stay isolated. mu_ held. */
+    struct InFlightVision {
+        std::shared_ptr<mm::Item> leader;
+        std::vector<std::shared_ptr<mm::Item>> followers;
+        bool in_pass = false;
+    };
+    std::vector<InFlightVision> enc_inflight_;
+    bool vision_cache_enabled() const {
+        return cfg_.vision_cache_mib > 0 && !cfg_.kld() && !cfg_.calib();
+    }
+    bool vision_item_eligible(const mm::Item& it) const;
+    bool vision_item_fits_cache(const mm::Item& it, size_t* n_elems = nullptr) const;
+    void reuse_vision(mm::Item& it, bool alias_only = false, bool count_miss = true);
+    bool attach_inflight_vision_locked(const std::shared_ptr<mm::Item>& item);
+    void register_inflight_vision_locked(const std::shared_ptr<mm::Item>& item);
+    void reconcile_inflight_vision_locked();
+    void finish_inflight_vision_locked();
     /* Are the items this request's prefill will read encoded -- every one at or past
      * SchedReq::media_from? The ones that are not are queued for the encoder. */
     bool media_ready(SchedReq& s);

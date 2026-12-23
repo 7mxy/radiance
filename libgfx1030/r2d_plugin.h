@@ -687,9 +687,12 @@ int     r2d_rad_moe_gemm_i8a8_mod4   (const RadArgs*, RadStream);
 int     r2d_rad_moe_gemm_w4a8i8      (const RadArgs*, RadStream);
 int     r2d_rad_moe_gemm_w4a8i8_mod4 (const RadArgs*, RadStream);
 /* IQR weights (r2d_gemm_iqr.hip, r2d_moe_iqr.hip) and their layouts (r2d_iqr_layout.cpp). */
+int     r2d_init_iqr_wcache    (const RadParam*, int, int, int, void**);
+void    r2d_fini_iqr_wcache    (void*);
 int     r2d_rad_gemm_iqr_m64   (const RadArgs*, RadStream);
 int     r2d_rad_gemm_iqr_multi (const RadArgs*, RadStream);
 int     r2d_rad_gemm_iqr_tiled (const RadArgs*, RadStream);
+int64_t r2d_rad_gemm_iqr_multi_scratch(const RadArgs*);
 int64_t r2d_rad_gemm_iqr_scratch(const RadArgs*);
 int     r2d_rad_gemm_iqr_gated (const RadArgs*, RadStream);
 int64_t r2d_rad_gemm_iqr_gated_scratch(const RadArgs*);
@@ -758,6 +761,7 @@ int r2d_rad_had_quant_act_fp8 (const RadArgs*, RadStream);
 int r2d_rad_givens_rotate (const RadArgs*, RadStream);
 int r2d_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int r2d_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int r2d_rad_rmsnorm_post_had_quant_i8g(const RadArgs*, RadStream);
 int r2d_rad_gated_quant_fp8 (const RadArgs*, RadStream);
 int r2d_rad_gated_had_quant_fp8(const RadArgs*, RadStream);
 int r2d_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
@@ -1023,6 +1027,7 @@ int r2d_shape_quant_act_fp8      (const RadParam*, int, int operand, RadOpdDesc*
 int r2d_shape_rmsnorm_quant_fp8  (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gated_quant_fp8    (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_rmsnorm_post_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gated_had_quant_i8g   (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gate_quant_fp8     (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_qsa_score          (const RadParam*, int, int operand, RadOpdDesc*);
@@ -1087,6 +1092,21 @@ int     r2d_fuse_ar_mhc_post_collapse_rmsnorm (const RadParam*, int, uint64_t, i
 #include "r2d_ds41_sparse.h"
 #include "r2d_ds41_ggml.h"
 #include "r2d_ds41_walk.h"
+
+/* Mistral 5 / NemoChonk wave32 kernels (r2d_nemochonk.hip). */
+int r2d_rad_wide_res_init        (const RadArgs*, RadStream);
+int r2d_rad_wide_res_read_rmsnorm(const RadArgs*, RadStream);
+int r2d_rad_wide_res_write       (const RadArgs*, RadStream);
+int r2d_rad_clamped_relu2        (const RadArgs*, RadStream);
+int r2d_rad_gdp_conv_step        (const RadArgs*, RadStream);
+int r2d_rad_gdp_recurrence       (const RadArgs*, RadStream);
+int r2d_rad_gdp_rmsnorm_gated    (const RadArgs*, RadStream);
+int r2d_rad_quant_fp8_pow2       (const RadArgs*, RadStream);
+int r2d_rad_dsa_index_store      (const RadArgs*, RadStream);
+int r2d_rad_dsa_token_score      (const RadArgs*, RadStream);
+int r2d_rad_dsa_token_select     (const RadArgs*, RadStream);
+int r2d_rad_sparse_mqa_attn      (const RadArgs*, RadStream);
+int64_t r2d_rad_sparse_mqa_attn_scratch(const RadArgs*);
 }  /* extern "C" */
 
 #endif /* RAD_R2D_PLUGIN_H */
