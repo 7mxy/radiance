@@ -195,11 +195,7 @@ __device__ __forceinline__ v8f rg_item(const uint16_t* __restrict__ A,
 typedef __bf16 rg_bf162 __attribute__((ext_vector_type(2)));   /* v_dot2_f32_bf16 operand */
 
 __device__ __forceinline__ int4 rg_load_nt_i4(const uint16_t* p) {
-    const uint32_t* u = (const uint32_t*)p;
-    return make_int4((int)__builtin_nontemporal_load(u + 0),
-                     (int)__builtin_nontemporal_load(u + 1),
-                     (int)__builtin_nontemporal_load(u + 2),
-                     (int)__builtin_nontemporal_load(u + 3));
+    return *(const int4*)p;
 }
 
 template <int MT, int C_GRP, bool PREFETCH_W, int MB>
