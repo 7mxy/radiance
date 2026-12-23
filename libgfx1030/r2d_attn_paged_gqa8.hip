@@ -1801,7 +1801,7 @@ template <int KVB = 0>
 static int g8_decode_i8_fdot2_launch(const R2dArgs* a, RadStream stream,
                                      const R2dGateQuant* gq = nullptr) {
     constexpr int kMaxQLen = (G8_GQA == 6 && KVB == 0) ? 16 : 8;
-    const bool allow_cu_q = (G8_GQA == 6 && KVB == 0 && a->q_len > 8);
+    const bool allow_cu_q = (G8_GQA == 6 && KVB == 0);
     if (a->k_descale || a->v_descale || a->window != 0 || a->kv_rep > 1 || a->q_ld != 0 ||
         (!allow_cu_q && a->cu_q) || a->q_len < 1 || a->q_len > kMaxQLen || a->head_dim != 256 || a->block_size != 4 ||
         a->kv_heads <= 0 || a->q_heads / a->kv_heads != G8_GQA)
