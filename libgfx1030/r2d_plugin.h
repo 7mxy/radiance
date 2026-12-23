@@ -591,6 +591,7 @@ int     r2d_rad_hc_write       (const RadArgs*, RadStream);
 
 /* -- all-reduce (r2d_ar_entry.hip) -- */
 int  r2d_rad_ar_init(const RadParam*, int, int rank, int world, void** out);
+int  r2d_rad_ar_coarse_init(const RadParam*, int, int rank, int world, void** out);
 void r2d_rad_ar_fini(void*);
 /* The same three inits with every rank's exchange buffers in pinned host memory, for the host
  * twins of the collective rows (r2d_rows.cpp); launches and fini are shared. */

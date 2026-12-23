@@ -1637,34 +1637,21 @@ static void decode_e4m3_rows(const uint8_t* const* src, uint16_t* const* dst, co
         const uint8_t* s = src[r];
         uint16_t*      d = dst[r];
         int64_t i = 0;
+        auto pack16 = [&](int64_t off) {
+            const uint64_t w0 = (uint64_t)lut[s[off + 0]] | ((uint64_t)lut[s[off + 1]] << 16) |
+                                ((uint64_t)lut[s[off + 2]] << 32) | ((uint64_t)lut[s[off + 3]] << 48);
+            const uint64_t w1 = (uint64_t)lut[s[off + 4]] | ((uint64_t)lut[s[off + 5]] << 16) |
+                                ((uint64_t)lut[s[off + 6]] << 32) | ((uint64_t)lut[s[off + 7]] << 48);
+            const uint64_t w2 = (uint64_t)lut[s[off + 8]] | ((uint64_t)lut[s[off + 9]] << 16) |
+                                ((uint64_t)lut[s[off + 10]] << 32) | ((uint64_t)lut[s[off + 11]] << 48);
+            const uint64_t w3 = (uint64_t)lut[s[off + 12]] | ((uint64_t)lut[s[off + 13]] << 16) |
+                                ((uint64_t)lut[s[off + 14]] << 32) | ((uint64_t)lut[s[off + 15]] << 48);
+            return _mm256_set_epi64x((long long)w3, (long long)w2, (long long)w1, (long long)w0);
+        };
         if (use_stream && (((uintptr_t)d & 31) == 0)) {
-            for (; i + 16 <= n; i += 16) {
-                const uint64_t w0 = (uint64_t)lut[s[i + 0]] | ((uint64_t)lut[s[i + 1]] << 16) |
-                                    ((uint64_t)lut[s[i + 2]] << 32) | ((uint64_t)lut[s[i + 3]] << 48);
-                const uint64_t w1 = (uint64_t)lut[s[i + 4]] | ((uint64_t)lut[s[i + 5]] << 16) |
-                                    ((uint64_t)lut[s[i + 6]] << 32) | ((uint64_t)lut[s[i + 7]] << 48);
-                const uint64_t w2 = (uint64_t)lut[s[i + 8]] | ((uint64_t)lut[s[i + 9]] << 16) |
-                                    ((uint64_t)lut[s[i + 10]] << 32) | ((uint64_t)lut[s[i + 11]] << 48);
-                const uint64_t w3 = (uint64_t)lut[s[i + 12]] | ((uint64_t)lut[s[i + 13]] << 16) |
-                                    ((uint64_t)lut[s[i + 14]] << 32) | ((uint64_t)lut[s[i + 15]] << 48);
-                _mm256_stream_si256((__m256i*)(d + i),
-                                    _mm256_set_epi64x((long long)w3, (long long)w2,
-                                                      (long long)w1, (long long)w0));
-            }
+            for (; i + 16 <= n; i += 16) _mm256_stream_si256((__m256i*)(d + i), pack16(i));
         } else {
-            for (; i + 16 <= n; i += 16) {
-                const uint64_t w0 = (uint64_t)lut[s[i + 0]] | ((uint64_t)lut[s[i + 1]] << 16) |
-                                    ((uint64_t)lut[s[i + 2]] << 32) | ((uint64_t)lut[s[i + 3]] << 48);
-                const uint64_t w1 = (uint64_t)lut[s[i + 4]] | ((uint64_t)lut[s[i + 5]] << 16) |
-                                    ((uint64_t)lut[s[i + 6]] << 32) | ((uint64_t)lut[s[i + 7]] << 48);
-                const uint64_t w2 = (uint64_t)lut[s[i + 8]] | ((uint64_t)lut[s[i + 9]] << 16) |
-                                    ((uint64_t)lut[s[i + 10]] << 32) | ((uint64_t)lut[s[i + 11]] << 48);
-                const uint64_t w3 = (uint64_t)lut[s[i + 12]] | ((uint64_t)lut[s[i + 13]] << 16) |
-                                    ((uint64_t)lut[s[i + 14]] << 32) | ((uint64_t)lut[s[i + 15]] << 48);
-                _mm256_storeu_si256((__m256i*)(d + i),
-                                    _mm256_set_epi64x((long long)w3, (long long)w2,
-                                                      (long long)w1, (long long)w0));
-            }
+            for (; i + 16 <= n; i += 16) _mm256_storeu_si256((__m256i*)(d + i), pack16(i));
         }
         for (; i < n; ++i) d[i] = lut[s[i]];
     }

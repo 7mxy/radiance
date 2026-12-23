@@ -1467,8 +1467,8 @@ static int decode_common(const RadArgs* a, R2dArgs* r, long long row = 0, int re
 // in; KVP picks the cache reader (0 = E4M3 codes with per-(seq,head) descales, 1 = bf16).
 //
 // A non-null `gq` adds the output gate and the fp8/int8 quantiser to the merge's epilogue
-// (attn_paged_gate_quant) instead of a second dispatch; a gated row has no chained form, so it
-// always takes the plain launch, as libr4d's does.
+// (attn_paged_gate_quant) instead of a second dispatch; when `a->chain` is set, decode_merge_launch
+// dispatches the chained `r4dchain` combine kernels for gated rows as well.
 //
 // Returns 0, a negative code for a shape this instantiation does not serve, or -100 - hipError_t.
 //

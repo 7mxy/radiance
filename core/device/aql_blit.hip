@@ -313,7 +313,7 @@ inline int launched() { return hipGetLastError() == hipSuccess ? 0 : -1; }
 }  // namespace
 
 extern "C" int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream,
-                                 bool link) {
+                                 bool link, bool rel_sys) {
     if (bytes == 0) return 0;
     const hipStream_t s = (hipStream_t)stream;
     if (aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | bytes)) {
@@ -331,7 +331,7 @@ extern "C" int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, voi
         /* Unaligned: byte copies have one byte per thread in flight, so across the link they
          * use 16 workgroups instead of the aligned path's one. */
         const uint64_t cap = link ? kLinkByteBlocks : kMaxBlocks;
-        if ((!link || bytes <= 1024) && rad_dev_chain_enabled())
+        if ((!link || (!rel_sys && bytes <= 1024)) && rad_dev_chain_enabled())
             hipLaunchKernelGGL(r4dchain_copy1, dim3(blocks_for(bytes, 4 * kThreads, cap)),
                                dim3(kThreads), 0, s, (const unsigned char*)src, (unsigned char*)dst,
                                bytes);

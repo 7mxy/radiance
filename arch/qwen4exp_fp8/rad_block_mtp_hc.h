@@ -153,6 +153,7 @@ struct MtpHcBlock {
     /* The indexer's window bounds for a pass wider than its score plane (QsaIndexer::step), set by
      * the caller before step(); null where no pass is. */
     const int32_t* qsa_win_cu = nullptr;
+    const int32_t* qsa_rem_cu = nullptr;
     MoeQ       mlp{};
 
     rad_op op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
@@ -608,7 +609,7 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
                     RAD_W(w_pre_h), RAD_W(w_pre_e), RAD_W(w_fc_h), RAD_W(w_fc_e),
                     brow_slice(w.hw, T - 1, 1, HN));
         hc_attn.read_sp(c, T - 1, 1, sp_x, sp_q8, sp_s8, 0);
-        qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch));
+        qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch), qsa_rem_cu);
         attn.step(c, batch);
         hc_attn.write(c, T, T - 1, 1);
         sp_attn_done = true;
@@ -656,7 +657,7 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
 
         /* The indexer runs first because the attention reads its selection; `w.h` is already final,
          * written by the connection above. */
-        qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch));
+        qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch), qsa_rem_cu);
         attn.step(c, batch);
 
         hc_attn.write(c, T, 0, T);

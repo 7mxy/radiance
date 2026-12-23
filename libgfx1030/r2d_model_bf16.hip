@@ -2391,7 +2391,7 @@ extern "C" int r2d_rad_silu_mul(const RadArgs* a, RadStream s) {
     if (y_ld < 0 || gu_ld < 0) return R2D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mg < M) return R2D_NO(RAD_E_SHAPE);
 
-    const bool chain = r2d_geti_or(a, "chain", 0) != 0;
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return silu_mul_bf16_impl(r2d_addr(gu), r2d_addr(y), (int)M, (int)n, (int)gu_ld, (int)y_ld,
                               (long)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
 }

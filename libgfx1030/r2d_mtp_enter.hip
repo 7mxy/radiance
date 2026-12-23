@@ -416,12 +416,13 @@ void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
     if (CH::on) r2d_chain_done();
 }
 
-/* Single-pass bit-exact fused fc_h*nh + fc_e*ne GEMV for decode (hc == 4, n == 2560, sps == 5):
+/* Single-pass fused fc_h*nh + fc_e*ne GEMV for decode (hc == 4, n == 2560, sps == 5):
  * Zero LDS, zero barriers (25 KiB ne/nh fits L1/MALL across all waves).
  * 1 wave per output column i, 4 waves/block (640 blocks at n=2560 across 72 CUs).
- * Lane mapping mirrors mtf_gemv_fdot2_kernel's exact 4-slice x 8-wave x 2-half reduction order
+ * Lane mapping mirrors mtf_gemv_fdot2_kernel's 4-slice x 8-wave x 2-half decomposition
  * (lanes 0..15 handle slice s, lanes 16..31 handle slice s+1; 128 B cache-line coalesced uint2
- * loads per half-wave), so output is BIT-IDENTICAL to the 3-kernel path (0/10240 ULP diff). */
+ * loads per half-wave), using a pairwise XOR-tree reduction across each half-wave (xor 1, 2, 4, 8)
+ * rather than mtf_gemv_fdot2_kernel's sequential red[0] + ... + red[7] sum. */
 template <int HC, int WPB, class CH = R2dUnchained>
 __global__ __launch_bounds__(WPB * 32)
 void mtf_gemv_fused_fdot2_kernel(const uint16_t* __restrict__ ne,
@@ -440,7 +441,6 @@ void mtf_gemv_fused_fdot2_kernel(const uint16_t* __restrict__ ne,
     const float* wh_sc = (const float*)(wh_row + n);
     const int half = lane & 1, wv = (lane >> 1) & 7, sp = lane >> 4;
     const int lane_k = wv * 16 + half * 8;
-    const int n2 = n >> 1;
     const uint16_t* ne_r = ne + (long)r * n;
     const uint16_t* nh_r = nh + (long)r * HC * n;
 
@@ -530,7 +530,6 @@ void mtf_gemv_fused_fdot2_kernel(const uint16_t* __restrict__ ne,
         }
     }
 
-    (void)n2;
     if (lane == 0) {
 #pragma unroll
         for (int c = 0; c < HC; ++c)

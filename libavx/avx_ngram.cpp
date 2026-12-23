@@ -19,8 +19,8 @@
  * block mapping, bio), serialising a call's cold rows, and it keeps a 4 KiB page per 160-byte row
  * (pages average ~1 useful row out of 25). So RowCache (below) holds rows, shared by every
  * gathering thread, and a miss is an O_DIRECT read of the aligned span holding the row (~2 us to
- * submit, 512 bytes instead of 4096). With eight varied sequences a 2^19-row cache (80 MiB)
- * misses 51.0% of rows against 50.6% for an unbounded one.
+ * submit, 512 bytes instead of 4096). RowCache holds 2^21 rows (~320 MiB data + 16 MiB set words
+ * at 160 B/row; originally tuned at 2^19 / 80 MiB where miss rate was 51.0% vs 50.6% unbounded).
  *
  * Each miss is read once. Every rank gathers every row. A thread claims a missing row by marking
  * its slot LOADING, reads it and publishes it READY; others wait instead of re-reading. Ranks start
@@ -94,8 +94,8 @@ static inline uint32_t rad_stx_dio_offset_align(const struct statx& sx) { return
 
 namespace {
 
-/* Prefetch distance, in rows, for cache lookups and decodes. Rows are scattered over an 80 MiB
- * cache and the set words over 4 MiB, so each is an L3 or DRAM miss. */
+/* Prefetch distance, in rows, for cache lookups and decodes. Rows are scattered over a 320 MiB
+ * cache and the set words over 16 MiB (at 160 B/row), so each is an L3 or DRAM miss. */
 constexpr long long kPrefetchRows = 8;
 
 /* One read of a row's aligned span: row m of the call, its key, and its cache slot (-1: decoded
@@ -939,8 +939,8 @@ int stream_read_and_publish_one(const TableFile& tf, RowCache& rc, ReadRing& rr,
     return status;
 }
 
-/* Non-blocking 4-worker helper pool so TP4 prefill gathers drive 8 parallel io_uring rings (4 rank
- * threads + 4 helpers) without ever blocking or deadlocking if all helpers are busy. */
+/* Non-blocking 8-worker helper pool so TP4 prefill gathers drive up to 12 parallel io_uring rings
+ * (4 rank threads + 8 helpers) without ever blocking or deadlocking if all helpers are busy. */
 struct PrefillIoPool {
     static constexpr int kWorkers = 8;
     struct Completion {
@@ -1475,8 +1475,8 @@ constexpr long long kAheadRows = (long long)(RowCache::kRows / 4);
  * wait on, so it stays short. */
 constexpr size_t kJobRows = 8192;
 
-/* Reads the reader has in the drive at once. A drive serves a batch in arrival order, so this is
- * the most a decode step's reads can find ahead of them; 128 still keeps an NVMe queue busy. */
+/* Reads each reader thread has in the drive at once (4 AheadReader threads => up to 1024 queued
+ * ahead of a decode step). */
 constexpr size_t kReaderBatch = 256;
 
 /* The reader's claimed rows `reads[0, total)` (each with a slot), with at most `depth` in the drive

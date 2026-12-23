@@ -207,9 +207,11 @@ int ref_all_gather(const RadArgs* a, RadStream) {
     if (esz <= 0 || y->dtype != x->dtype) return RAD_E_DTYPE;
 
     if (world <= 1) {
-        for (int64_t i = 0; i < nel; ++i)
-            std::memcpy((char*)y->data + offlin(y, i) * esz,
-                        (const char*)x->data + offlin(x, i) * esz, (size_t)esz);
+        for (int64_t i = 0; i < nel; ++i) {
+            void* dst = (char*)y->data + offlin(y, i) * esz;
+            const void* src = (const char*)x->data + offlin(x, i) * esz;
+            if (dst != src) std::memcpy(dst, src, (size_t)esz);
+        }
         return RAD_OK;
     }
 

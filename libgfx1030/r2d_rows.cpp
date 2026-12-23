@@ -1020,20 +1020,22 @@ static const RadConstraint cArGather4Lane[] = {
     C_EQ("overlap", 1), C_P2P,
 };
 static const RadConstraint cArGatherPack4[] = {
-    C_EQ("world_size", 4), C_IN("dtype", "bf16"), C_GE("n_seg", 1), C_LE("n_seg", 6),
+    C_EQ("world_size", 4), C_IN("dtype", "bf16"), C_GE("numel", 1),
+    C_GE("n_seg", 1), C_LE("n_seg", 6),
     C_P2P,
 };
 static const RadConstraint cArGatherPack4Lane[] = {
-    C_EQ("world_size", 4), C_IN("dtype", "bf16"), C_GE("n_seg", 1), C_LE("n_seg", 6),
+    C_EQ("world_size", 4), C_IN("dtype", "bf16"), C_GE("numel", 1),
+    C_GE("n_seg", 1), C_LE("n_seg", 6),
     C_EQ("overlap", 1), C_P2P,
 };
 static const RadConstraint cArRsExact4[] = {
     C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16"),
-    C_DIV("numel", 256), C_P2P,
+    C_GE("numel", 256), C_DIV("numel", 256), C_P2P,
 };
 static const RadConstraint cArRsExact4Lane[] = {
     C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16"),
-    C_DIV("numel", 256), C_EQ("overlap", 1), C_P2P,
+    C_GE("numel", 256), C_DIV("numel", 256), C_EQ("overlap", 1), C_P2P,
 };
 static const RadConstraint cArGather8[] = {
     C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
@@ -1208,14 +1210,16 @@ static const RadConstraint cHcReadE4m3[] = {
     C_IN("dtype", "bf16"), C_IN("mix", "e4m3"),
 };
 static const RadConstraint cHcWreadArE4m3[] = {
-    C_GE("M", 1), C_DIV("n", 512), C_LE("n", 7552), C_EQ("hc", 4),
-    C_DIV("lowrank", 64), C_LE("lowrank", 512), C_LE("group", 128), C_LE("inject", 1),
+    C_GE("M", 1), C_LE("M", 16), C_DIV("n", 512), C_LE("n", 7552), C_EQ("hc", 4),
+    C_GE("lowrank", 256), C_DIV("lowrank", 64), C_LE("lowrank", 320),
+    C_DIV("group", 128), C_LE("group", 128), C_LE("inject", 1),
     C_IN("dtype", "bf16"), C_IN("mix", "e4m3"), C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
 };
 static const RadConstraint cHcGwreadArE4m3[] = {
-    C_GE("M", 1), C_DIV("n", 512), C_LE("n", 7552), C_EQ("hc", 4),
-    C_DIV("lowrank", 64), C_LE("lowrank", 512), C_LE("group", 128), C_LE("inject", 1),
+    C_GE("M", 1), C_LE("M", 16), C_DIV("n", 512), C_LE("n", 7552), C_EQ("hc", 4),
+    C_GE("lowrank", 256), C_DIV("lowrank", 64), C_LE("lowrank", 320),
+    C_DIV("group", 128), C_LE("group", 128), C_LE("inject", 1),
     C_IN("dtype", "bf16"), C_IN("mix", "e4m3"), C_EQ("world_size", 4), C_EQ("wire", 0),
     C_GE("top_k", 1), C_LE("top_k", 64),
     C_P2P,
@@ -1391,6 +1395,9 @@ static const RadConstraint cMoeGemmBf16[] = {
 };
 static const RadConstraint cMoeGather[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMoeGatherStrip[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_GE("col_n", 1), C_IN("dtype", "bf16"),
 };
 
 /* R <= 32 is stage 2's PT (R2D_TOPK_PT2): a lane holds the whole answer, so no distribution of the
@@ -3980,7 +3987,7 @@ R2D_WIN_TREE_PAIR(512, 4) R2D_WIN_TREE_PAIR(512, 8)
 
 { "attn_decode_h256_gqa6_bs4_i8", "attn_paged", "attn",
   "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
-  "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
+  "head_dim 256, 6 queries per kv head, paged block 4, q_len*gqa <= 96 (q_len <= 16), no window",
   "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ATTN_DECODE,
   ROW(cAttnDecodeH256G6Bs4I8), ROW(tAttnSplit), nullptr,
@@ -4878,7 +4885,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "gdn decode: the recurrent update with gdn_conv_update folded into its prologue -- each "
   "workgroup convolves its key head's q and k and its value head's v into LDS, and the last "
   "workgroup of a key head to arrive rewrites that head's conv state",
-  "head_k/head_v 128, conv width 4, a sequence's window at most 8 tokens, the fused row norm",
+  "head_k/head_v 128, conv width 4, a sequence's window at most 16 tokens, the fused row norm",
   "bf16 x / conv weights / conv state / a,b / out; the state cache is f32 or f16. "
   "Byte-identical to gdn_conv_update followed by gdn_recurrent_update",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
@@ -4994,7 +5001,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 
 { "hc_write_read_ar_e4m3", "hc_write_read_ar", "norm",
   "the four-rank exact decode write fused in front of hc_read_e4m3's normdec in one launch",
-  "M 1..8; n a multiple of 512 and at most 7552; hc 4; lowrank a multiple of 64 up to 512; "
+  "M 1..16; n a multiple of 512 and at most 7552; hc 4; lowrank 256 or 320; "
   "group 0 or 128; exact wire at four ranks, all peer-accessible",
   "as hc_read_e4m3, plus the exact four-rank all-reduce of x and bf16 inj_prev",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
@@ -5005,7 +5012,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 
 { "hc_gather_write_read_ar_e4m3", "hc_gather_write_read_ar", "norm",
   "the four-rank exact decode gather+write fused in front of hc_read_e4m3's normdec in one launch",
-  "M 1..8; n a multiple of 512 and at most 7552; hc 4; lowrank a multiple of 64 up to 512; "
+  "M 1..16; n a multiple of 512 and at most 7552; hc 4; lowrank 256 or 320; "
   "group 0 or 128; top_k 1..64; exact wire at four ranks, all peer-accessible",
   "as hc_read_e4m3, plus MoE gather, exact four-rank all-reduce of x, and bf16 inj_prev",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
@@ -5111,21 +5118,21 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_shape_all_gather },
 
 { "ar_gather_pack_4rank", "all_gather_pack", "ar",
-  "packed multi-segment all-gather over P2P coarse scratch (1..4 segments, 1 barrier)",
-  "exactly 4 ranks, all peer-accessible, coarse P2P; n_seg 1..4",
+  "packed multi-segment all-gather over P2P coarse scratch (1..6 segments, 1 barrier)",
+  "exactly 4 ranks, all peer-accessible, coarse P2P; n_seg 1..6",
   "exact copy of each segment",
   RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT,
   ROW(cArGatherPack4), ROW(tAr), nullptr,
-  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_gather_pack_4rank, nullptr, nullptr, nullptr,
+  r2d_rad_ar_coarse_init, r2d_rad_ar_fini, r2d_rad_ar_gather_pack_4rank, nullptr, nullptr, nullptr,
   r2d_shape_all_gather_pack },
 
 { "ar_gather_pack_4rank_lane", "all_gather_pack", "ar",
   "packed multi-segment all-gather over P2P coarse scratch beside compute",
-  "exactly 4 ranks, all peer-accessible, coarse P2P, overlap 1; n_seg 1..4",
+  "exactly 4 ranks, all peer-accessible, coarse P2P, overlap 1; n_seg 1..6",
   "exact copy of each segment",
   RAD_DOMAIN_DEVICE, R2D_PRIO_AR_ONESHOT + 1,
   ROW(cArGatherPack4Lane), ROW(tArTs4Lane), nullptr,
-  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_gather_pack_4rank, nullptr, nullptr, nullptr,
+  r2d_rad_ar_coarse_init, r2d_rad_ar_fini, r2d_rad_ar_gather_pack_4rank, nullptr, nullptr, nullptr,
   r2d_shape_all_gather_pack },
 
 { "ar_rs_4rank_exact", "ar_reduce_scatter", "ar",
@@ -5134,7 +5141,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "bf16 payload, fp32 accumulate in ascending rank order, bit-identical to exact two-shot",
   RAD_DOMAIN_DEVICE, R2D_PRIO_AR_TWOSHOT,
   ROW(cArRsExact4), ROW(tAr), nullptr,
-  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_rs_4rank_exact, nullptr, nullptr, nullptr,
+  r2d_rad_ar_coarse_init, r2d_rad_ar_fini, r2d_rad_ar_rs_4rank_exact, nullptr, nullptr, nullptr,
   r2d_shape_ar_reduce_scatter },
 
 { "ar_rs_4rank_exact_lane", "ar_reduce_scatter", "ar",
@@ -5143,7 +5150,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "bf16 payload, fp32 accumulate in ascending rank order, bit-identical to exact two-shot",
   RAD_DOMAIN_DEVICE, R2D_PRIO_AR_TWOSHOT + 1,
   ROW(cArRsExact4Lane), ROW(tArTs4Lane), nullptr,
-  r2d_rad_ar_init, r2d_rad_ar_fini, r2d_rad_ar_rs_4rank_exact, nullptr, nullptr, nullptr,
+  r2d_rad_ar_coarse_init, r2d_rad_ar_fini, r2d_rad_ar_rs_4rank_exact, nullptr, nullptr, nullptr,
   r2d_shape_ar_reduce_scatter },
 
 { "ar_gather_8rank", "all_gather", "ar",
@@ -6016,6 +6023,15 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "bf16 in and out, f32 or bf16 routing weights",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cMoeGather), NOTUNE,
+  nullptr, nullptr, r2d_rad_moe_gather_inv, nullptr, nullptr, nullptr,
+  r2d_shape_moe_gather_inv },
+
+{ "moe_gather_inv_strip_bf16", "moe_gather_inv_strip", "moe",
+  "column-stripped moe_gather_inv for backends supporting col_off/col_n on moe_gemm_q_mod4 and moe_gather_inv",
+  "any M and n; col_off/col_n specify the slice of columns gathered into Y",
+  "bf16 in and out, f32 or bf16 routing weights",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMoeGatherStrip), NOTUNE,
   nullptr, nullptr, r2d_rad_moe_gather_inv, nullptr, nullptr, nullptr,
   r2d_shape_moe_gather_inv },
 
@@ -7368,7 +7384,6 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa12_bf16kv", "attn_decode_h256_gqa12_i8",
         "attn_decode_h256_gqa6_bs4_bf16kv", "attn_decode_h256_gqa6_bs4_i8",
         "attn_decode_ghq_h256_gqa6_bs4_i8",
-        "moe_gemm_bf16", "silu_mul_bf16",
         "attn_decode_h256_gqa12_i4r", "attn_decode_h256_gqa6_bs4_i4r",
         "attn_decode_h256_gqa12_i6r", "attn_decode_h256_gqa6_bs4_i6r",
         /* Qwen4-35B-A3B's rotated 4-token-page decode rows (gqa4_bs4 / gqa8_bs4); existing

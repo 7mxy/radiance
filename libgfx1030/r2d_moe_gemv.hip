@@ -968,9 +968,9 @@ int r2d_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain, int ncls) 
     const uint32_t max_k = mk01 > mk23 ? mk01 : mk23;
     /* 2-lanes-per-row uint4 NT + LDS f16 staging (S2B/S2C): covers 100% of trunk & MTP down
      * (max_k <= 512) and MTP gate_up (T <= 12*top_k, K=2560 -> 5.2 KiB LDS).
-     * ROWS=1 for single-stream decode (T <= 12*top_k: V=44, 1.9K insns vs 4.7K for ROWS=4, no
-     * cnt-balancing tail stalls), keeping ROWS=4 for c=2..8 concurrency; WAVES=4 when N<=1024 so
-     * MTP gate_up (N=512, T=10) launches 80 blocks across 72 CUs. */
+     * ROWS=1 for T <= 5*top_k or (N <= 1024 && T <= 12*top_k) (WAVES=4 when N <= 1024 so
+     * MTP gate_up launches 80 blocks across 72 CUs), ROWS=2 for 5*top_k < T <= 12*top_k && N > 1024,
+     * keeping ROWS=4 above 12*top_k. */
     bool use_2lpr = (R.T <= 12u * R.top_k && max_k <= 4096u) || (max_k <= 512u);
     for (int q = 0; q < ncls && use_2lpr; ++q)
         use_2lpr = ((cl[q].w_ld & 15u) == 0u) && ((cl[q].w_s0 & 15u) == 0u);

@@ -123,10 +123,8 @@ constexpr int64_t kVerifyRows = 2;
  * step at one stream). */
 constexpr int64_t kAttnOutPrefetchBytes = (int64_t)8 << 20;
 /* The workgroups of this model's weight reads on a verify step (the `prefetch` op's `blocks`, from
- * kVerifyRows rows): 32, half the kernel's own 64. The reads run beside latency-bound kernels
- * (the delta net's update, the attention's prologue, the connections' reductions) whose loads
- * queue behind the read's, so a wide read slows them: 16 and 128 blocks measured +0.8 % and
- * +2.0 % a step against 64, 32 -0.3 %. A one-row step keeps 64 (kVerifyRows). */
+ * kVerifyRows rows): 16 blocks at T >= kVerifyRows (2) and 32 blocks at T >= kVerifyLongRows (8),
+ * half the kernel's own 64. A one-row step keeps 64. */
 constexpr int64_t kPrefetchBlocksVerifyShort = 16;
 constexpr int64_t kPrefetchBlocksVerify = 32;
 constexpr int64_t kVerifyLongRows = 8;
@@ -336,6 +334,7 @@ struct Model {
     rad_buf  b_ple_halo = 0;
     rad_op   op_ag_ple_halo = 0, op_ple_halo_cp = 0;
     bool     sp_h_valid = false;
+    bool     sp_h_has_tail = false;
     int64_t  sp_h_T = 0;
     int64_t  sp_h_r0[2] = { 0, 0 };
     int64_t  sp_h_rn_pad[2] = { 0, 0 };
@@ -1149,10 +1148,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * weight once for two or four times the rows. A calibration run keeps its pieces: its
          * statistics are taken a pass at a time. */
         m.pass_step = ctx->span_pass_step != 0 && m.span_on && !m.pipe_on && !m.moecfg.calib;
-        m.full_moe_pipe = m.pipe_on && !m.moecfg.calib && g.max_tok <= 4096 && g.max_tok > m.piece_rows;
+        const char* da_pre = meta ? rad_meta_gets(meta, "draft.architectures", "") : nullptr;
+        const bool has_dflash_meta = da_pre && std::strstr(da_pre, "DFlash") != nullptr;
+        const bool sp_pre_ok =
+            m.pipe_on && g.world == 4 && g.act_dtype == RAD_BF16 && m.trunk_rot && m.trunk_i8 &&
+            !m.moecfg.calib && !m.calib.on && !has_dflash_meta && m.moecfg.n_ff_shared > 0 &&
+            !m.moecfg.sigmoid_router && !m.moecfg.ext_router &&
+            !m.moecfg.shared_ungated && !m.moecfg.shared_fp32_combine &&
+            m.piece_rows >= 32 && (m.piece_rows % 32) == 0 &&
+            rad_op_declared(b, "ar_reduce_scatter") &&
+            rad_op_declared(b, "all_gather_pack") &&
+            sp_hc_env_on();
+        m.full_moe_pipe = sp_pre_ok && g.max_tok <= 4096 && g.max_tok > m.piece_rows;
         if (ctx->span_pass_step != 0 && !m.pass_step && g.rank == 0)
             rad_note(b, "--prefill-span-pass step: the routed pass stays one checkpoint interval "
                         "(%s)", !m.span_on ? "this deployment has no step wider than an interval"
+                              : m.full_moe_pipe ? "a spanned step runs SP-HC full-step MoE pipe here"
                               : m.pipe_on  ? "a spanned step is pipelined here, a pass a piece "
                                              "beside the other piece's all-reduce"
                                            : "a calibration run takes its statistics a pass at a "
@@ -1248,10 +1259,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * rows and 256K of context). */
         int64_t qsa_rows = (m.span_on && ctx->max_mixed_tok <= m.piece_rows)
                                ? m.piece_rows : g.max_tok;
-        const int64_t max_qsa_rows = ((int64_t)512 * 1024 * 1024 / m.qsacfg.max_blocks) & ~1023LL;
-        if (m.span_on && qsa_rows > max_qsa_rows &&
-            max_qsa_rows >= std::max<int64_t>(2048, m.piece_rows / 4))
-            qsa_rows = max_qsa_rows;
+        if (m.qsacfg.max_blocks > 0) {
+            const int64_t max_qsa_rows =
+                ((int64_t)512 * 1024 * 1024 / m.qsacfg.max_blocks) & ~1023LL;
+            const int64_t min_qsa_rows = std::max<int64_t>(
+                { 2048LL, m.piece_rows / 4, (int64_t)ctx->max_mixed_tok });
+            if (m.span_on && qsa_rows > max_qsa_rows && max_qsa_rows >= min_qsa_rows)
+                qsa_rows = max_qsa_rows;
+        }
         m.qsacfg.plane_rows = qsa_rows < g.max_tok ? qsa_rows : 0;
         /* One row per query, not per sequence (arch/common/rad_qsa.h). The score plane is the
          * only buffer whose size is the product of two deployment bounds, so an oversized one is
@@ -1299,15 +1314,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_INVAL;
     }
 
+    const char* da_pre2 = meta ? rad_meta_gets(meta, "draft.architectures", "") : nullptr;
+    const bool has_dflash_meta2 = da_pre2 && std::strstr(da_pre2, "DFlash") != nullptr;
     const bool sp_ab_rep =
-        m.pipe_on && g.world == 4 && m.trunk_rot && m.trunk_i8 && !m.moecfg.calib &&
-        !m.calib.on && m.moecfg.n_ff_shared > 0 &&
-        !m.moecfg.sigmoid_router && !m.moecfg.ext_router &&
-        !m.moecfg.shared_ungated && !m.moecfg.shared_fp32_combine &&
-        m.piece_rows >= 32 && (m.piece_rows % 32) == 0 &&
-        m.gcfg.n_head_v_all > m.gcfg.n_head_v &&
-        rad_op_declared(b, "ar_reduce_scatter") &&
-        rad_op_declared(b, "all_gather_pack");
+        ctx->shape_probe
+            ? (g_model[rad_build_slot(ctx)].sp_ab_dim > m.gcfg.ab_dim())
+            : (m.pipe_on && g.world == 4 && g.act_dtype == RAD_BF16 && m.trunk_rot && m.trunk_i8 &&
+               !m.moecfg.calib && !m.calib.on && !has_dflash_meta2 && m.moecfg.n_ff_shared > 0 &&
+               !m.moecfg.sigmoid_router && !m.moecfg.ext_router &&
+               !m.moecfg.shared_ungated && !m.moecfg.shared_fp32_combine &&
+               m.piece_rows >= 32 && (m.piece_rows % 32) == 0 &&
+               m.gcfg.n_head_v_all > m.gcfg.n_head_v &&
+               rad_op_declared(b, "ar_reduce_scatter") &&
+               rad_op_declared(b, "all_gather_pack"));
     m.sp_ab_dim = sp_ab_rep ? m.gcfg.ab_dim_all() : m.gcfg.ab_dim();
     m.a_in.x = decl_b(b, nm.f("gdn_in"), g.act_dtype, {T, conv_dim + v_dim});
     RAD_ARCH_TRY(m.a_in.declare_qs(b, nm, g, "gdn_in", conv_dim + v_dim));
@@ -1377,8 +1396,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(m.a_hr.declare_qs(b, nm, g, "moe_hr", g.n_embd));
     }
     m.b_edn       = decl_b(b, nm.f("moe_edn"),       g.act_dtype, {ER, g.n_embd});
-    m.b_edn_strip = decl_b(b, nm.f("moe_edn_strip"), g.act_dtype, {ER, MoeQ::kDnStripW});
-    m.b_inv_strip = decl_b(b, nm.f("moe_inv_strip"), RAD_I32,     {ER});
+    const bool want_strip =
+        ctx->shape_probe
+            ? (g_model[rad_build_slot(ctx)].b_edn_strip != 0)
+            : (!m.moecfg.cyclic6 && !m.moecfg.calib && !m.moecfg.shared_fp32_combine &&
+               (m.moecfg.n_expert_all % 4) == 0 && g.n_embd == MoeQ::kDnStrips * MoeQ::kDnStripW &&
+               rad_op_declared(b, "moe_scatter_inv") && rad_op_declared(b, "moe_gather_inv_strip"));
+    if (want_strip) {
+        m.b_edn_strip = decl_b(b, nm.f("moe_edn_strip"), g.act_dtype, {ER, MoeQ::kDnStripW});
+        m.b_inv_strip = decl_b(b, nm.f("moe_inv_strip"), RAD_I32,     {ER});
+    }
     m.b_emoe    = decl_b(b, nm.f("moe_out"),    g.act_dtype, {T, g.n_embd});
     if (m.moecfg.n_ff_shared > 0) {
         m.b_sgu   = decl_b(b, nm.f("moe_sgu"),   g.act_dtype, {T, 2 * m.moecfg.n_ff_shared});
@@ -1936,9 +1963,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         /* The next connection's down mixing matrix, read beside the feed-forward write's gather
          * and all-reduce, which leaves memory idle longest. */
-        for (Layer& lay : m.layers)
-            lay.hc_mix.op_pf_down = decl_prefetch(b, lay.hc_mix.w_down, (int64_t)8 << 20,
-                                                  kPrefetchBlocksVerifyShort);
+        for (size_t li = 1; li < m.layers.size(); ++li)
+            m.layers[li].hc_mix.op_pf_down = decl_prefetch(b, m.layers[li].hc_mix.w_down,
+                                                           (int64_t)8 << 20,
+                                                           kPrefetchBlocksVerifyShort);
     }
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
@@ -2168,8 +2196,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- Sequence-Parallel HyperConn (SP-HC ÷4) buffers & collectives. */
     const bool sp_eligible =
-        m.pipe_on && g.world == 4 && m.trunk_rot && m.trunk_i8 && !m.moecfg.calib &&
-        !m.calib.on && m.n_taps == 0 && m.moecfg.n_ff_shared > 0 &&
+        m.pipe_on && g.world == 4 && g.act_dtype == RAD_BF16 && m.trunk_rot && m.trunk_i8 &&
+        !m.moecfg.calib && !m.calib.on && m.n_taps == 0 && m.moecfg.n_ff_shared > 0 &&
         !m.moecfg.sigmoid_router && !m.moecfg.ext_router &&
         !m.moecfg.shared_ungated && !m.moecfg.shared_fp32_combine &&
         m.piece_rows >= 32 && (m.piece_rows % 32) == 0 &&
@@ -2703,7 +2731,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     (rn_pad(0) / 4) <= m.sp_cap && (rn_pad(1) / 4) <= m.sp_cap;
     if (sp_hc_ok) {
         ArPieces chk_pc{};
-        chk_pc.rows = R; chk_pc.done = mix_rs_piece; chk_pc.cu = gcu; chk_pc.cu_ck = gcu_ck;
+        chk_pc.rows = R; chk_pc.cu = gcu; chk_pc.cu_ck = gcu_ck;
         for (int64_t li = sp_start; li < n && sp_hc_ok; ++li) {
             const Layer& l = m.layers[(size_t)li];
             const Layer& prev = m.layers[(size_t)li - 1];
@@ -2722,7 +2750,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     !l.qsa.op_pack_k || !l.qsa.op_select_part)
                     sp_hc_ok = false;
             } else {
-                if (!l.gdn.in.i8 || l.gdn.in.op_q || !l.gdn.takes_pieces(batch, &chk_pc) ||
+                if (!l.gdn.in.i8 || l.gdn.in.op_q || !l.gdn.takes_pieces(batch, &chk_pc, /*need_done=*/false) ||
                     (g.world > 1 && !l.gdn.ab_replicated()))
                     sp_hc_ok = false;
             }
@@ -2748,13 +2776,13 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                    (sr(0) + ple_h) <= m.piece_rows && (sr(1) + ple_h) <= m.piece_rows;
     if (sp_blk0) {
         ArPieces l0_chk_pc{};
-        l0_chk_pc.rows = R; l0_chk_pc.done = mix_rs_piece; l0_chk_pc.cu = gcu; l0_chk_pc.cu_ck = gcu_ck;
+        l0_chk_pc.rows = R; l0_chk_pc.cu = gcu; l0_chk_pc.cu_ck = gcu_ck;
         const Layer& l0 = m.layers[0];
         for (int64_t p = 0; p < K; ++p) {
             if (!l0.hc_ffn.wread_takes_piece(l0.hc_mix, T, rn_pad(p) / 4))
                 sp_blk0 = false;
         }
-        if (!l0.gdn.in.i8 || l0.gdn.in.op_q || !l0.gdn.takes_pieces(batch, &l0_chk_pc) ||
+        if (!l0.gdn.in.i8 || l0.gdn.in.op_q || !l0.gdn.takes_pieces(batch, &l0_chk_pc, /*need_done=*/false) ||
             (g.world > 1 && !l0.gdn.ab_replicated()))
             sp_blk0 = false;
         if (!l0.mlp.sh_gate_up.i8 || l0.mlp.sh_gate_up.op_q || l0.mlp.w_router_bias ||
@@ -2857,8 +2885,13 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         const int64_t HN = m.hccfg.hc * g.n_embd;
         const int64_t end_pad = r0(1) + rn_pad(1);
         if (end_pad > T) {
-            rad_memset_async((char*)rad_buf_ptr(c, m.a_x.x) + (size_t)T * (size_t)g.n_embd * 2,
-                             0, (size_t)(end_pad - T) * (size_t)g.n_embd * 2, rad_stream(c));
+            void* xptr = rad_buf_ptr(c, m.a_x.x);
+            if (!xptr || rad_memset_async((char*)xptr + (size_t)T * (size_t)g.n_embd * 2,
+                                          0, (size_t)(end_pad - T) * (size_t)g.n_embd * 2,
+                                          rad_stream(c)) != RAD_OK) {
+                rad_step_fail(c, "qwen4exp: SP-HC tail memset failed");
+                return;
+            }
         }
         on1(true, [&] {
             RAD_ISSUE_N(c, m.op_rs_fast, rn_pad(0) * g.n_embd,
@@ -2888,7 +2921,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         wait1();
         on1(true, [&] { issue_ag_gdn(1); });
         ArPieces l0_pc{};
-        l0_pc.rows = R; l0_pc.done = mix_ar_piece; l0_pc.cu = gcu; l0_pc.cu_ck = gcu_ck;
+        l0_pc.rows = R; l0_pc.cu = gcu; l0_pc.cu_ck = gcu_ck;
         m.layers[0].gdn.step_piece(c, batch, &l0_pc, 0, false, /*ab_done=*/true);
         wait1();
         on1(true, [&] { issue_rs(0); });
@@ -3005,7 +3038,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 m.ple.step_sp(c, batch, rp(0), sr(0), rp(1), sr(1),
                               pcu + 16, pcu + 18, pcu + 20, pcu + 0);
                 ArPieces nx_pc{};
-                nx_pc.rows = R; nx_pc.done = mix_ar_piece; nx_pc.cu = gcu; nx_pc.cu_ck = gcu_ck;
+                nx_pc.rows = R; nx_pc.cu = gcu; nx_pc.cu_ck = gcu_ck;
                 nx->hc_mix.read_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
                 nx->gdn.step_ab_sp(c, m.b_sp_x, m.b_sp_ab, sp0(0), sr(0));
                 on1(true, [&] { issue_ag_gdn(0); });
@@ -3035,7 +3068,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 }
             } else if (nx && !nx->full) {
                 ArPieces nx_pc{};
-                nx_pc.rows = R; nx_pc.done = mix_ar_piece; nx_pc.cu = gcu; nx_pc.cu_ck = gcu_ck;
+                nx_pc.rows = R; nx_pc.cu = gcu; nx_pc.cu_ck = gcu_ck;
                 if (pre_gdn0_done) {
                     auto gdn1_prep = [&] {
                         wait1();
@@ -3158,6 +3191,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     }
                     if (defer_ag_h) {
                         m.sp_h_valid = true;
+                        m.sp_h_has_tail = tail1_only;
                         m.sp_h_T = T;
                         for (int p = 0; p < 2; ++p) {
                             m.sp_h_r0[p] = r0(p);
@@ -3404,7 +3438,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             }
             if (sp_hc_ok && li + 1 == sp_start && !nx->full) {
                 ArPieces nx_pc{};
-                nx_pc.rows = R; nx_pc.done = mix_ar_piece; nx_pc.cu = gcu; nx_pc.cu_ck = gcu_ck;
+                nx_pc.rows = R; nx_pc.cu = gcu; nx_pc.cu_ck = gcu_ck;
                 nx->hc_mix.read_sp(c, rp(0), sr(0), m.b_sp_x, m.b_sp_q8, m.b_sp_s8, sp0(0));
                 nx->gdn.step_ab_sp(c, m.b_sp_x, m.b_sp_ab, sp0(0), sr(0));
                 on1(true, [&] { issue_ag_gdn(0); });
@@ -3562,6 +3596,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     /* An encoder pass runs only the vision tower (RadBatch::enc). */
     if (batch->enc) {
+        m.sp_h_valid = false;
+        m.sp_h_has_tail = false;
         m.vit.step(c, batch);
         return;
     }
@@ -3598,9 +3634,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (do_hints) m.ple.hint_ids(c, batch);
         const int32_t* pcu = pipe_bounds(c, batch, m);
         m.mtp.qsa_win_cu = pcu ? (pcu + 5) : nullptr;
+        m.mtp.qsa_rem_cu = pcu ? (pcu + 14) : nullptr;
         const bool tap_hist = batch->draft_pass < 0 && m.mtp.mlp.c.calib && !m.mtp.mlp.calib_done;
         const bool use_sp_h =
-            m.sp_h_valid && batch->draft_pass < 0 && (batch->n_draft_out <= 0 || (batch->n_draft_out == 1 && m.mtp.op_embed_ar != 0)) && !tap_hist &&
+            m.sp_h_valid && batch->draft_pass < 0 &&
+            (batch->n_draft_out <= 0 ||
+             (batch->n_draft_out == 1 && m.sp_h_has_tail && m.mtp.op_embed_ar != 0)) &&
+            !tap_hist &&
             batch->n_seq == 1 && batch->n_tok == m.sp_h_T && batch->n_out == m.sp_h_T &&
             m.mtp.op_ag_hist && m.mtp.op_ag_hist_ov && m.mtp.op_embed_rs && m.mtp.op_embed_rs_ov;
         if (m.sp_h_valid && !use_sp_h) {
@@ -3625,6 +3665,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             }
         }
         m.sp_h_valid = false;
+        m.sp_h_has_tail = false;
         m.mtp.step(c, batch);
         m.mtp.sp_h_direct = false;
         if (do_hints) m.ple.hint_fetch(c, batch);
@@ -3632,6 +3673,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 
     m.sp_h_valid = false;
+    m.sp_h_has_tail = false;
     m.mtp.sp_h_direct = false;
     m.last_trunk_prefill = (batch->phase == RAD_PHASE_PREFILL || batch->n_tok > 64);
 

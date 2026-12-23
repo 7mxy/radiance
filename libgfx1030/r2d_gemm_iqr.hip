@@ -215,16 +215,22 @@ extern "C" void r2d_fini_iqr_wcache(void* inst_v) {
     auto* inst = static_cast<IqrWCacheInst*>(inst_v);
     if (!inst) return;
     int prev_dev = 0;
-    (void)hipGetDevice(&prev_dev);
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+    int cur_dev = have_prev ? prev_dev : -1;
     {
         std::lock_guard<std::mutex> lk(inst->mu);
         for (const auto& kv : inst->map) {
-            (void)hipSetDevice(kv.second.dev);
-            (void)hipFree(kv.second.ptr);
+            if (kv.second.ptr) {
+                if (kv.second.dev != cur_dev) {
+                    if (hipSetDevice(kv.second.dev) != hipSuccess) continue;
+                    cur_dev = kv.second.dev;
+                }
+                (void)hipFree(kv.second.ptr);
+            }
         }
         inst->map.clear();
     }
-    (void)hipSetDevice(prev_dev);
+    if (have_prev && cur_dev != prev_dev) (void)hipSetDevice(prev_dev);
     delete inst;
 }
 

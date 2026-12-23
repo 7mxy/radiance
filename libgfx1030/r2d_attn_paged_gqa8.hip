@@ -1179,27 +1179,14 @@ void r2d_attn_qsa_union_i8_kernel(const R2dArgs a, const R2dGateQuant gq) {
             const float inv = lr > 0.0f ? (1.0f / lr) : 0.0f;
             auto do_half = [&](int half_idx) {
                 float of[8];
-                if constexpr (SPILL_ACC_LDS) {
-                    if (r == 0) {
+                if (r == 0) {
 #pragma unroll
-                        for (int d = 0; d < 8; ++d)
-                            of[d] = lr > 0.0f ? acc[0][half_idx * 8 + d] * inv : 0.0f;
-                    } else {
-#pragma unroll
-                        for (int d = 0; d < 8; ++d)
-                            of[d] = lr > 0.0f ? sh.sAcc[w][r - 1][half_idx * 8 + d][lane] * inv : 0.0f;
-                    }
+                    for (int d = 0; d < 8; ++d)
+                        of[d] = lr > 0.0f ? acc[0][half_idx * 8 + d] * inv : 0.0f;
                 } else {
-                    auto load_acc = [&](auto idx_tag) {
-                        constexpr int R = decltype(idx_tag)::value;
 #pragma unroll
-                        for (int d = 0; d < 8; ++d)
-                            of[d] = lr > 0.0f ? acc[R][half_idx * 8 + d] * inv : 0.0f;
-                    };
-                    if (r == 0) load_acc(std::integral_constant<int, 0>{});
-                    else if constexpr (R_QH == 2) load_acc(std::integral_constant<int, 1>{});
-                    else if (r == 1) load_acc(std::integral_constant<int, 1>{});
-                    else load_acc(std::integral_constant<int, 2>{});
+                    for (int d = 0; d < 8; ++d)
+                        of[d] = lr > 0.0f ? sh.sAcc[w][r - 1][half_idx * 8 + d][lane] * inv : 0.0f;
                 }
                 emit_half(of, half_idx);
             };
@@ -1284,8 +1271,8 @@ static int g8_union_i8_launch(const R2dArgs* a, long long scratch_bytes, RadStre
 #if R2D_ATTN_GQ && R2D_ATTN_H256 && (G8_GQA == 6 || G8_GQA == 4) && G8_BLOCK_SIZE == 4
 /* Native non-DPP v_dot2c_f32_f16 split-KV paged decode for i8 KV (head_dim=256, bs=4, gqa=4/6):
  * reuses r2d_attn_qsa_union_i8_kernel's 16 KiB double-buffered sK/sV0/sV1 and fdot2 QK/PV math
- * across q_len = 1..8 (QR_WAVES=2) or 1..12 (QR_WAVES=3 for gqa=6, i8), causal + spec_parent tree
- * masks, and chain. */
+ * across q_len = 1..8 (QR_WAVES=2), 1..12 (QR_WAVES=3), or 1..16 (QR_WAVES=4 for gqa=6, i8),
+ * causal + spec_parent tree masks, and chain. */
 template <int GQ, bool SPLIT, int KVB = 0, int QR_WAVES = 2>
 __device__ __forceinline__
 void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQuant& gq) {

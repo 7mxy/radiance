@@ -328,6 +328,18 @@ __device__ __forceinline__ void r2d_gdn_recurrent_update_kernel_body(const unsig
   unsigned int arrived = 0;
   if constexpr (CV) {
     if (!empty) {
+      /* Validate state slots before mutating conv state (spb) or incrementing cv.ctr so a
+       * padding/invalid slot early return never permanently poisons the counter slot.
+       * When ANC is true, acol is always in {1, 2, 3} ({sa1, sa2, sf0}), so checking sidx[0..5]
+       * exhaustively covers the later si < 0 guard without stalling conv on cold state VRAM. */
+      if (ANC) {
+        if (sidx[(size_t)n * sidx_stride + 0] < 0 || sidx[(size_t)n * sidx_stride + 1] < 0 ||
+            sidx[(size_t)n * sidx_stride + 2] < 0 || sidx[(size_t)n * sidx_stride + 3] < 0 ||
+            sidx[(size_t)n * sidx_stride + 4] < 0 || sidx[(size_t)n * sidx_stride + 5] < 0)
+          return;
+      } else {
+        if (sidx[(size_t)n * sidx_stride + (nacc > 0 ? nacc - 1 : 0)] < 0) return;
+      }
       const int cslot = cv.cidx[(size_t)n * cv.ci_stride];
       // A negative slot is padding: every workgroup of the sequence leaves here, so none arrives
       // on the counter.
@@ -903,6 +915,18 @@ __device__ __forceinline__ void r2d_gdn_conv_recurrent_t512_body(
   unsigned short* spa = nullptr;
   unsigned int arrived = 0;
   if (!empty) {
+    /* Validate state slots before mutating conv state (spb) or incrementing cv.ctr so a
+     * padding/invalid slot early return never permanently poisons the counter slot.
+     * When ANC is true, acol is always in {1, 2, 3} ({sa1, sa2, sf0}), so checking sidx[0..5]
+     * exhaustively covers the later si < 0 guard without stalling conv on cold state VRAM. */
+    if (ANC) {
+      if (sidx[(size_t)n * sidx_stride + 0] < 0 || sidx[(size_t)n * sidx_stride + 1] < 0 ||
+          sidx[(size_t)n * sidx_stride + 2] < 0 || sidx[(size_t)n * sidx_stride + 3] < 0 ||
+          sidx[(size_t)n * sidx_stride + 4] < 0 || sidx[(size_t)n * sidx_stride + 5] < 0)
+        return;
+    } else {
+      if (sidx[(size_t)n * sidx_stride + (nacc > 0 ? nacc - 1 : 0)] < 0) return;
+    }
     const int cslot = cv.cidx[(size_t)n * cv.ci_stride];
     if (cslot < 0) return;
     const int off = (naccept && nacc > 0) ? (nacc - 1) : 0;
@@ -1529,9 +1553,8 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
   }
 #define RC_LAUNCH(NTC, ANCC, SDTC)                                                            \
-  do { if (oq_mode == 2)      RC_LAUNCH_NM(3, NTC, ANCC, SDTC);                               \
-       else if (oq_mode == 1) RC_LAUNCH_NM(2, NTC, ANCC, SDTC);                               \
-       else                   RC_LAUNCH_NM(1, NTC, ANCC, SDTC); } while (0)
+  do { if (oq_mode == 1) RC_LAUNCH_NM(2, NTC, ANCC, SDTC);                                    \
+       else              RC_LAUNCH_NM(1, NTC, ANCC, SDTC); } while (0)
 /* `chain`: the chained form (r2d_chain.h), where the row resolved with `chain`. */
 #define RC_LAUNCH_NM(NM, NTC, ANCC, SDTC)                                                     \
   do { if (chain) RC_LAUNCH_CH(NM, NTC, ANCC, SDTC, r4dchain);                                 \
@@ -1765,8 +1788,8 @@ static int gdn_conv_recurrent_impl(const RadArgs* a, RadStream s, bool had) {
         if (!r2d_contig(oq)) return R2D_NO(RAD_E_STRIDE);
     }
 
-    /* The window as in gdn_conv_update: max_query_len = state_len_max - (width - 2), and it must
-     * fit RU_CVT, since the fold holds the tokens in registers. */
+    /* The window as in gdn_conv_update: max_query_len = state_len_max - (width - 2), up to 16
+     * via templated CVT = 8 / 12 / 16 holding the tokens in registers. */
     if (r2d_geti_or(a, "conv_width", 0) != R2D_GDN_CONV_W) return R2D_NO(RAD_E_UNSUPPORTED);
     const long long mql = cst->shape[2] - (R2D_GDN_CONV_W - 2);
     if (mql < 1) return R2D_NO(RAD_E_SHAPE);

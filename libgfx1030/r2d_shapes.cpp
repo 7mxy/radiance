@@ -1022,6 +1022,7 @@ extern "C" int r2d_shape_ar_reduce_scatter(const RadParam* p, int n_p, int opera
                                            RadOpdDesc* out) {
     const int64_t numel = pi(p, n_p, "numel");
     const int64_t world = pi(p, n_p, "world_size");
+    if (numel <= 0 || world <= 0 || (numel % world) != 0) return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = { opd(D, numel), opd(D, numel / world) };
     R2D_PICK(l);
@@ -1029,17 +1030,22 @@ extern "C" int r2d_shape_ar_reduce_scatter(const RadParam* p, int n_p, int opera
 
 extern "C" int r2d_shape_all_gather_pack(const RadParam* p, int n_p, int operand,
                                          RadOpdDesc* out) {
+    const int64_t numel = pi(p, n_p, "numel");
     const int64_t nseg  = pi(p, n_p, "n_seg", 1);
     const int64_t world = pi(p, n_p, "world_size");
-    const int64_t n0 = pi(p, n_p, "n0", 16), n1 = pi(p, n_p, "n1", 16);
-    const int64_t n2 = pi(p, n_p, "n2", 16), n3 = pi(p, n_p, "n3", 16);
-    const int64_t n4 = pi(p, n_p, "n4", 16), n5 = pi(p, n_p, "n5", 16);
-    const uint32_t d0 = dt_act(p, n_p, "d0"), d1 = dt_act(p, n_p, "d1");
-    const uint32_t d2 = dt_act(p, n_p, "d2"), d3 = dt_act(p, n_p, "d3");
-    const uint32_t d4 = dt_act(p, n_p, "d4"), d5 = dt_act(p, n_p, "d5");
-    if (nseg < 1 || nseg > 6 || operand < 0 || operand >= 2 * (int)nseg) return RAD_E_INVAL;
-    const int64_t ns[6]  = { n0, n1, n2, n3, n4, n5 };
-    const uint32_t ds[6] = { d0, d1, d2, d3, d4, d5 };
+    if (numel <= 0 || world <= 0 || nseg < 1 || nseg > 6 || operand < 0 || operand >= 2 * (int)nseg)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t dflt_dt = dt_act(p, n_p, "dtype");
+    static const char* const kN[6] = { "n0", "n1", "n2", "n3", "n4", "n5" };
+    static const char* const kD[6] = { "d0", "d1", "d2", "d3", "d4", "d5" };
+    int64_t ns[6]{};
+    uint32_t ds[6]{};
+    for (int i = 0; i < (int)nseg; ++i) {
+        ns[i] = pi(p, n_p, kN[i], numel);
+        if (ns[i] <= 0) return RAD_E_UNSUPPORTED;
+        const char* s = r2d_pgets(p, n_p, kD[i]);
+        ds[i] = s ? dt_act(p, n_p, kD[i]) : dflt_dt;
+    }
     const int k = operand / 2;
     const bool is_out = (operand & 1) != 0;
     *out = opd(ds[k], is_out ? world * ns[k] : ns[k]);

@@ -2124,7 +2124,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];
     if (w.edn_strip && w.inv_strip && !c.cyclic6 && ncls == 4 && cohorts.size() == 1 &&
         prot.empty() && !src.experts_down_bias && !c.calib &&
-        g.n_embd == kDnStrips * kDnStripW) {
+        g.n_embd == kDnStrips * kDnStripW && rad_op_declared(b, "moe_gather_inv_strip")) {
         const Cohort& co = cohorts[0];
         const char* const dn_dt = edtype_of(co, 1);
         if (dn_dt && !std::strcmp(dn_dt, "w4nl64a8i8h")) {
@@ -2141,7 +2141,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                      RAD_INT("parts", 1), RAD_INT("a_group", dn_g),
                                      RAD_INT("col_off", s * kDnStripW),
                                      RAD_INT("col_n", kDnStripW) };
-                rad_op hd = decl_q("moe_gemm_q_mod4", p4s, 18, tab);
+                std::vector<RadParam> ps(p4s, p4s + 18);
+                if (rad_deterministic_on()) ps.push_back(RAD_INT("dot_wide", 1));
+                rad_op hd = rad_decl_op_optional(b, "moe_gemm_q_mod4", ps.data(), (int)ps.size(),
+                                                 tab.data(), (int)tab.size());
                 if (hd) op_dn_strip[s] = rw(b, hd, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff},
                                             {w.edn_strip});
                 all_ok = (op_dn_strip[s] != 0);
@@ -2340,7 +2343,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (!op_gather) return RAD_E_INVAL;
 
     if (dn_strip_ok && !separate_fp32_combine &&
-        rad_op_declared(b, "moe_scatter_inv") && rad_op_declared(b, "moe_gather_inv")) {
+        rad_op_declared(b, "moe_scatter_inv") && rad_op_declared(b, "moe_gather_inv_strip")) {
         const RadParam ps_st[] = { RAD_RANGE("M", 1, c.rows), RAD_INT("n_expert", c.n_expert),
                                    RAD_INT("top_k", c.top_k), RAD_INT("expert_base", c.expert_base) };
         op_scatter_strip = rw(b, rad_decl_op(b, "moe_scatter_inv", ps_st, 4, RAD_NOWEIGHTS),
@@ -2349,13 +2352,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         for (int s = 0; s < kDnStrips && all_ok; ++s) {
             rad_buf grd_s[5] = { w.edn_strip, w.ew, w.inv_strip, w.sout, w.sgate };
             rad_buf gwr_s[1] = { w.h.x };
-            op_gather_strip[s] = RAD_OP(b, "moe_gather_inv",
-                                        RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
-                                                   RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
-                                                   RAD_STR("act", gfold && !c.shared_ungated ? "sigmoid" : "none"),
-                                                   RAD_INT("col_off", s * kDnStripW),
-                                                   RAD_INT("col_n", kDnStripW)),
-                                        RAD_NOWEIGHTS);
+            op_gather_strip[s] = RAD_OP_OPT(b, "moe_gather_inv_strip",
+                                            RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                                       RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
+                                                       RAD_STR("act", gfold && !c.shared_ungated ? "sigmoid" : "none"),
+                                                       RAD_INT("col_off", s * kDnStripW),
+                                                       RAD_INT("col_n", kDnStripW)),
+                                            RAD_NOWEIGHTS);
             if (op_gather_strip[s]) {
                 rad_op_reads (b, op_gather_strip[s], grd_s, gfold ? 5 : 3);
                 rad_op_writes(b, op_gather_strip[s], gwr_s, 1);
@@ -2849,8 +2852,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                          (rows % (4 * g.world)) == 0 &&
                          (((rows / g.world) * k * 2) % 16) == 0 &&
                          (((rows / g.world) * k * 4) % 16) == 0;
-    const bool use_strip = dn_strip_ok && !op_dn_bias && !op_pgu && !op_combine && !op_gram_gu &&
-                           !c.calib_exp_hook.fn && (rows * k >= 24576) &&
+    const bool split_on = split_tok && r0 == 0 && rows == T;
+    const bool use_strip = dn_strip_ok && !split_on && !op_dn_bias && !op_pgu && !op_combine &&
+                           !op_gram_gu && !c.calib_exp_hook.fn && (rows * k >= 24576) &&
                            !(rfused || sfused || (c.ext_router && ext_scatter));
     const bool use_inv_full = !use_strip && dn_strip_ok && op_gather_inv_full && !op_pgu &&
                               !op_combine && !rfused && !sfused &&
@@ -2969,7 +2973,6 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const int skip6 = c.cyclic6 ? (g.rank - layer % 6 + 7) % 6 : -1;
     const int first_local = skip6 == 0 ? 1 : 0;
     const int64_t n_local = c.cyclic6 ? n_reg - (n_reg + 5 - skip6) / 6 : n_reg;
-    const bool split_on = split_tok && r0 == 0 && rows == T;
     const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;
     if (sh_first)
         shared_up(c_, T, r0, rows,

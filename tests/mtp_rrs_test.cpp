@@ -1284,6 +1284,24 @@ TEST(draft_depth_rule_decides_each_round_from_the_rounds_it_may_read) {
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) == 0.6);
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_PATH) == 0.3);
     CHECK(draft_depth_stat(st, 1, DRAFT_DEPTH_TOP) < 0);   /* another round's state */
+    /* greedy row with T=1 Q (status == 2): top & path stats valid; accepted uncoupled, rejected sampled */
+    st.status = 2; st.round = 2; st.x = 5;
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) == 0.6);
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_PATH) == 0.6);
+    st.x = 42;   /* idx[0] not in Q support -> path returns < 0, top remains valid */
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) == 0.6);
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_PATH) < 0);
+    {
+        RadMtpCoupleDraw d{};
+        d.seed = 7; d.base = 11; d.seq = 1; d.card = 3; d.mode = 0;
+        st.draw = d;
+        std::vector<RadMtpCoupleState> bound;
+        CHECK(mtp_couple_bind_rounds(&st, 1, 1, 0, d, 0, false, 1, &bound));
+        CHECK(bound.size() == 1 && bound[0].status == 2);
+        bound.clear();
+        d.mode = 1; st.draw = d;
+        CHECK(!mtp_couple_bind_rounds(&st, 1, 1, 0, d, 0, true, 1, &bound));
+    }
     st.status = 0;
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) < 0);
 }

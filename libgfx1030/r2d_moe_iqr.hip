@@ -1421,8 +1421,8 @@ void moe_iqr_pf_i8_32_kernel(R2D_MOEIQR_PARAMS) {
 }
 
 /* Full-rate V620 (gfx1030) v_dot4c_i32_i8 run-aligned prefill kernel for IQR TrellisMad+kRowF32:
- * 64x128x128 tile, 256 threads (8x1 waves = 8-row granularity), 4 blocks/WGP (<=128 VGPRs,
- * 25,088 B LDS -> 100/128 KB WGP LDS), inline 4-row MAD decode straight to sW[32][128],
+ * 128x128x128 tile (sA[2][32][64], s_tok[128], s_xs[128], ~37,888 B LDS), 256 threads (8x1 waves),
+ * amdgpu_waves_per_eu(4, 6), inline 4-row MAD decode straight to sW[32][128],
  * transposed grid (N/128, gx) for L2 activation reuse, wait-free vectorized uint2 stores. */
 template <class F>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 6)))
@@ -1972,7 +1972,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     const uint32_t cshift = ncls == 4 ? 2u : 1u;
     const bool skip_tail = r2d_geti_or(a, "skip_tail", 0) != 0;
     g.mode = (a_sorted ? 1u : 0u) | cshift << 1 | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
-             (skip_tail ? 16u : 0u) | (band ? 32u : 0u) | (uint32_t)parts << 8;
+             (skip_tail ? 16u : 0u) | (uint32_t)parts << 8;
 
     if (band) {
         g.map = nullptr;
@@ -2012,7 +2012,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
             g.pf_i8 = false;
         }
     }
-    if ((!band || (!g.map && g.T <= 256u)) && g.gx >= 1u && g.gx <= 65535u) g.mode |= 32u;
+    if (g.gx >= 1u && g.gx <= 65535u) g.mode |= 32u;
 
     int rc = R2D_NO(RAD_E_DTYPE);
 #define R2D_MOEIQR_CASE(b_, l_)                                                                   \

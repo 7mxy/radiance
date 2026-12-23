@@ -78,11 +78,16 @@ struct IqrWCacheHash {
     }
 };
 
+/* Static-weight lifetime invariant: IqrWCacheKey keys only on raw {w, s, N, K, word} pointers
+ * without a content/generation token. Entries live until r2d_fini_iqr_wcache, so weight buffers
+ * must remain immutable and un-reallocated for the op instance lifetime (or set RADIANCE_IQR_W_CACHE=0). */
 struct IqrWCacheEntry {
     int dev;
     int8_t* ptr;
     uint32_t* done_flag;
     size_t bytes;
+    void* first_stream;
+    bool host_synced;
 };
 
 struct IqrWCacheInst {
@@ -638,7 +643,9 @@ __global__ __launch_bounds__(256)
 void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint32_t nunits,
                              uint32_t rt0, uint32_t* __restrict__ done_flag = nullptr) {
     if constexpr (CH::on) r2d_chain_wait();
-    if (done_flag && __builtin_amdgcn_readfirstlane(*(const volatile uint32_t*)done_flag) != 0u) {
+    if (done_flag &&
+        __builtin_amdgcn_readfirstlane(
+            __hip_atomic_load(done_flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) != 0u) {
         if constexpr (CH::on) r2d_chain_done();
         return;
     }
@@ -689,9 +696,9 @@ void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint
         __syncthreads();
         if (threadIdx.x == 0u) {
             __threadfence();
-            if (atomicAdd(done_flag + 1u, 1u) + 1u == gridDim.x) {
-                __threadfence();
-                *(volatile uint32_t*)done_flag = 1u;
+            if (__hip_atomic_fetch_add(done_flag + 1u, 1u, __ATOMIC_ACQ_REL,
+                                       __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x) {
+                __hip_atomic_store(done_flag, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             }
         }
     }
@@ -1288,35 +1295,45 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
         if (g.instance && iqr_wcache_enabled()) {
             auto* inst = static_cast<IqrWCacheInst*>(g.instance);
             const IqrWCacheKey key{ c.W, c.S, N, (uint32_t)g.K, g.word };
-            std::lock_guard<std::mutex> lk(inst->mu);
-            auto it = inst->map.find(key);
-            if (it != inst->map.end()) {
-                cached_w = it->second.ptr;
-                cached_flag = it->second.done_flag;
-            } else {
-                const size_t w_bytes_aligned = align256((size_t)N * (size_t)g.K);
-                const size_t alloc_bytes = w_bytes_aligned + 256;
-                int prev_dev = 0;
-                (void)hipGetDevice(&prev_dev);
-                const int target_dev = (inst->rank >= 0) ? inst->rank : prev_dev;
-                if (target_dev != prev_dev) (void)hipSetDevice(target_dev);
-                size_t free_b = 0, tot_b = 0;
-                if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
-                    free_b >= alloc_bytes + (1536ull << 20)) {
-                    int8_t* ptr = nullptr;
-                    if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
-                        uint32_t* dflag = (uint32_t*)(ptr + w_bytes_aligned);
-                        if (hipMemset(dflag, 0, 8) == hipSuccess) {
-                            inst->map.emplace(key, IqrWCacheEntry{ target_dev, ptr, dflag, alloc_bytes });
-                            cached_w = ptr;
-                            cached_flag = dflag;
-                        } else {
-                            (void)hipFree(ptr);
+            void* sync_stream = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(inst->mu);
+                auto it = inst->map.find(key);
+                if (it != inst->map.end()) {
+                    cached_w = it->second.ptr;
+                    cached_flag = it->second.done_flag;
+                    if (!it->second.host_synced && it->second.first_stream != (void*)stream) {
+                        sync_stream = it->second.first_stream;
+                        it->second.host_synced = true;
+                    }
+                } else {
+                    const size_t w_bytes_aligned = align256((size_t)N * (size_t)g.K);
+                    const size_t alloc_bytes = w_bytes_aligned + 256;
+                    int cur_dev = 0;
+                    if (hipGetDevice(&cur_dev) == hipSuccess) {
+                        size_t free_b = 0, tot_b = 0;
+                        if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
+                            free_b >= alloc_bytes + (1536ull << 20)) {
+                            int8_t* ptr = nullptr;
+                            if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
+                                uint32_t* dflag = (uint32_t*)(ptr + w_bytes_aligned);
+                                /* Init on the null stream + sync so it is ordered before `stream`
+                                 * without inserting a one-time memset into `stream`'s AQL tape. */
+                                if (hipMemset(dflag, 0, 8) == hipSuccess &&
+                                    hipDeviceSynchronize() == hipSuccess) {
+                                    inst->map.emplace(key, IqrWCacheEntry{
+                                        cur_dev, ptr, dflag, alloc_bytes, (void*)stream, false });
+                                    cached_w = ptr;
+                                    cached_flag = dflag;
+                                } else {
+                                    (void)hipFree(ptr);
+                                }
+                            }
                         }
                     }
                 }
-                if (target_dev != prev_dev) (void)hipSetDevice(prev_dev);
             }
+            if (sync_stream) (void)hipStreamSynchronize((hipStream_t)sync_stream);
         }
         if (cached_w) {
             int8_t* w_i8 = cached_w;

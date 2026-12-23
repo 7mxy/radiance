@@ -194,7 +194,7 @@ __device__ __forceinline__ v8f rg_item(const uint16_t* __restrict__ A,
  */
 typedef __bf16 rg_bf162 __attribute__((ext_vector_type(2)));   /* v_dot2_f32_bf16 operand */
 
-__device__ __forceinline__ int4 rg_load_nt_i4(const uint16_t* p) {
+__device__ __forceinline__ int4 rg_load_i4(const uint16_t* p) {
     return *(const int4*)p;
 }
 
@@ -233,11 +233,13 @@ __device__ __forceinline__ void rg_m16_group(const uint16_t* __restrict__ A,
             float w0[C_GRP][4], w1[C_GRP][4];
 #pragma unroll
             for (int c = 0; c < C_GRP; ++c) {
-                const uint32_t* ub = (const uint32_t*)&wv[c];
+                if (valid[c]) {
+                    const uint32_t* ub = (const uint32_t*)&wv[c];
 #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    w0[c][p] = __uint_as_float(ub[p] << 16);
-                    w1[c][p] = __uint_as_float(ub[p] & 0xFFFF0000u);
+                    for (int p = 0; p < 4; ++p) {
+                        w0[c][p] = __uint_as_float(ub[p] << 16);
+                        w1[c][p] = __uint_as_float(ub[p] & 0xFFFF0000u);
+                    }
                 }
             }
 #pragma unroll
@@ -279,17 +281,17 @@ __device__ __forceinline__ void rg_m16_group(const uint16_t* __restrict__ A,
                 int4 wv_cur[C_GRP];
 #pragma unroll
                 for (int c = 0; c < C_GRP; ++c)
-                    if (valid[c]) wv_cur[c] = rg_load_nt_i4(Wrow[c] + loff);
+                    if (valid[c]) wv_cur[c] = rg_load_i4(Wrow[c] + loff);
                 for (int t = 0; t < niter; ++t) {
                     int4 wv_nxt[C_GRP];
                     if (t + 1 < niter) {
 #pragma unroll
                         for (int c = 0; c < C_GRP; ++c)
-                            if (valid[c]) wv_nxt[c] = rg_load_nt_i4(Wrow[c] + (size_t)(t + 1) * 256u + loff);
+                            if (valid[c]) wv_nxt[c] = rg_load_i4(Wrow[c] + (size_t)(t + 1) * 256u + loff);
                     } else if (has_tail) {
 #pragma unroll
                         for (int c = 0; c < C_GRP; ++c)
-                            if (valid[c]) wv_nxt[c] = rg_load_nt_i4(Wrow[c] + (size_t)niter * 256u + loff);
+                            if (valid[c]) wv_nxt[c] = rg_load_i4(Wrow[c] + (size_t)niter * 256u + loff);
                     }
                     dot_k(wv_cur, kbase + t * 256);
 #pragma unroll
@@ -300,7 +302,7 @@ __device__ __forceinline__ void rg_m16_group(const uint16_t* __restrict__ A,
                 int4 wv[C_GRP];
 #pragma unroll
                 for (int c = 0; c < C_GRP; ++c)
-                    if (valid[c]) wv[c] = rg_load_nt_i4(Wrow[c] + loff);
+                    if (valid[c]) wv[c] = rg_load_i4(Wrow[c] + loff);
                 dot_k(wv, kbase);
             }
         } else {
@@ -308,14 +310,14 @@ __device__ __forceinline__ void rg_m16_group(const uint16_t* __restrict__ A,
                 int4 wv[C_GRP];
 #pragma unroll
                 for (int c = 0; c < C_GRP; ++c)
-                    if (valid[c]) wv[c] = rg_load_nt_i4(Wrow[c] + (size_t)t * 256u + loff);
+                    if (valid[c]) wv[c] = rg_load_i4(Wrow[c] + (size_t)t * 256u + loff);
                 dot_k(wv, kbase + t * 256);
             }
             if (has_tail) {
                 int4 wv[C_GRP];
 #pragma unroll
                 for (int c = 0; c < C_GRP; ++c)
-                    if (valid[c]) wv[c] = rg_load_nt_i4(Wrow[c] + (size_t)niter * 256u + loff);
+                    if (valid[c]) wv[c] = rg_load_i4(Wrow[c] + (size_t)niter * 256u + loff);
                 dot_k(wv, kbase + niter * 256);
             }
         }

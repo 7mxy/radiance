@@ -565,7 +565,8 @@ void release(ArInst* in) {
 
 /* ------------------------------------------------------------------ init / fini */
 
-static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, void** out) {
+static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, void** out,
+                   bool need_coarse = false) {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
 
@@ -578,8 +579,13 @@ static int ar_init(const RadParam* p, int n_p, int rank, int world, int host, vo
     const int dt = r2d_ar_dtype_code(r2d_pgets(p, n_p, "dtype"));
     if (dt < 0) return RAD_E_DTYPE;
 
-    const long long numel = pgeti_hi(p, n_p, "numel", 0);
+    long long numel = pgeti_hi(p, n_p, "numel", 0);
     if (numel <= 0) return RAD_E_INVAL;
+    if (need_coarse && !host && world == 4) {
+        const long long es = r2d_ar_esize(dt);
+        const long long min_n = (131072LL + es - 1) / es;
+        if (numel < min_n) numel = min_n;
+    }
 
     ArInst* in = nullptr;
     int rc = acquire(CacheKey{ rank, world, dt, numel, host }, &in);
@@ -595,6 +601,9 @@ extern "C" void r2d_ar8_test_settings(const R2dAr8Settings* s) {
 
 extern "C" int r2d_rad_ar_init(const RadParam* p, int n_p, int rank, int world, void** out) {
     return ar_init(p, n_p, rank, world, 0, out);
+}
+extern "C" int r2d_rad_ar_coarse_init(const RadParam* p, int n_p, int rank, int world, void** out) {
+    return ar_init(p, n_p, rank, world, 0, out, true);
 }
 extern "C" int r2d_rad_ar_host_init(const RadParam* p, int n_p, int rank, int world, void** out) {
     return ar_init(p, n_p, rank, world, 1, out);
@@ -1021,9 +1030,10 @@ extern "C" int r2d_rad_ar_gather_4rank(const RadArgs* a, RadStream s) {
 }
 
 extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
+    if (!a) return R2D_NO(RAD_E_INVAL);
     const int nseg = (int)r2d_pgeti_or(a->p, a->n_p, "n_seg", 0);
     if (nseg < 1 || nseg > 6) return R2D_NO(RAD_E_INVAL);
-    const ArInst* in = static_cast<const ArInst*>(a ? a->instance : nullptr);
+    const ArInst* in = static_cast<const ArInst*>(a->instance);
     if (!in || in->world != 4 || in->host || in->my_scratch_coarse == 0)
         return R2D_NO(RAD_E_STATE);
     long inp_ptrs[6]{}, out_ptrs[6]{}, nbytes_arr[6]{};
@@ -1037,6 +1047,11 @@ extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
         const long nb_out = (long)rad_dtype_bytes(yi->dtype, r2d_numel(yi));
         if (nb_in <= 0 || (nb_in % 16) != 0 || nb_out != 4L * nb_in) return R2D_NO(RAD_E_SHAPE);
         if (!r2d_aligned(xi->data, 16) || !r2d_aligned(yi->data, 16)) return R2D_NO(RAD_E_ALIGN);
+        const uintptr_t ip = (uintptr_t)xi->data;
+        const uintptr_t op = (uintptr_t)yi->data;
+        const bool self_in_place = (op + (uintptr_t)in->rank * (uintptr_t)nb_in == ip);
+        if (!self_in_place && ip < op + (uintptr_t)nb_out && op < ip + (uintptr_t)nb_in)
+            return R2D_NO(RAD_E_INVAL);
         inp_ptrs[k]   = r2d_addr(xi);
         out_ptrs[k]   = r2d_addr(yi);
         nbytes_arr[k] = nb_in;
@@ -1071,6 +1086,7 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
     if (!r2d_contig(x) || !r2d_contig(y)) return R2D_NO(RAD_E_STRIDE);
     const long n = (long)r2d_numel(x);
     if (n <= 0 || (n % 256) != 0 || (long)r2d_numel(y) != n / 4) return R2D_NO(RAD_E_SHAPE);
+    if (n > in->max_numel) return R2D_NO(RAD_E_SHAPE);
     if (!r2d_aligned(x->data, 16) || !r2d_aligned(y->data, 16)) return R2D_NO(RAD_E_ALIGN);
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;
@@ -1330,6 +1346,7 @@ extern "C" int r2d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
         } else if (nb > 4) {
             nb = 4;
         }
+        if (in->max_blocks > 0 && nb > in->max_blocks) nb = in->max_blocks;
     }
     const long gate = link_gate(a), early = (in->host || use_host) ? 0L : gate;
     R2D_TRY("ar_oneshot_4rank_exact",

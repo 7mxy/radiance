@@ -619,7 +619,7 @@ extern "C" int r2d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
     if (w_ld % 8 || w_s0 % 16) return R2D_NO(RAD_E_STRIDE);
 
     const uint32_t ny = (uint32_t)(N / 64);
-    const bool chain = r2d_geti_or(a, "chain", 0) != 0;
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0 && (T <= 128 || mg_decode_band(T, n_expert));
     if (n_expert <= 8 && T <= 128) {
         const dim3 g((unsigned)(N / 4), (unsigned)(n_expert + 1));
         emit_rc = chain
@@ -661,14 +661,11 @@ extern "C" int r2d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
         const bool wide_n = N % kMgPrefillCols == 0;
         const unsigned nyw = (unsigned)(N / kMgPrefillCols);
         const unsigned gx = map ? (unsigned)cap : (unsigned)((T + kMgPrefillRows - 1) / kMgPrefillRows);
+        /* Prefill path stays unchained so blocks never spin resident on r2d_chain_wait(). */
         if (map) {
-            emit_rc = chain
-                ? R2D_EMIT(stream, (mg_blockmap_kernel<r4dchain>), dim3(1), dim3(256), 0,
-                           (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T,
-                           (uint32_t)kMgPrefillRows, (uint32_t)cap, map)
-                : R2D_EMIT(stream, (mg_blockmap_kernel<R2dUnchained>), dim3(1), dim3(256), 0,
-                           (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T,
-                           (uint32_t)kMgPrefillRows, (uint32_t)cap, map);
+            emit_rc = R2D_EMIT(stream, (mg_blockmap_kernel<R2dUnchained>), dim3(1), dim3(256), 0,
+                               (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T,
+                               (uint32_t)kMgPrefillRows, (uint32_t)cap, map);
             if (emit_rc != RAD_OK) return emit_rc;
         }
 #define R2D_MOE16(AL_, NTL_, WGN_, NYG_, CH_)                                                  \
@@ -680,17 +677,10 @@ extern "C" int r2d_rad_moe_gemm_bf16(const RadArgs* a, RadStream stream) {
                  (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N, (uint32_t)K,                      \
                  (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)(a_sorted ? 1 : 0),              \
                  (uint32_t)a_ld, (uint32_t)w_ld, (uint32_t)y_ld, (const uint32_t*)map)
-        if (chain) {
-            if (map)  emit_rc = wide_n ? R2D_MOE16(true, kMgPrefillCols / 16, 4, nyw, r4dchain)
-                                       : R2D_MOE16(true, 4, 2, ny, r4dchain);
-            else      emit_rc = wide_n ? R2D_MOE16(false, kMgPrefillCols / 16, 4, nyw, r4dchain)
-                                       : R2D_MOE16(false, 4, 2, ny, r4dchain);
-        } else {
-            if (map)  emit_rc = wide_n ? R2D_MOE16(true, kMgPrefillCols / 16, 4, nyw, R2dUnchained)
-                                       : R2D_MOE16(true, 4, 2, ny, R2dUnchained);
-            else      emit_rc = wide_n ? R2D_MOE16(false, kMgPrefillCols / 16, 4, nyw, R2dUnchained)
-                                       : R2D_MOE16(false, 4, 2, ny, R2dUnchained);
-        }
+        if (map)  emit_rc = wide_n ? R2D_MOE16(true, kMgPrefillCols / 16, 4, nyw, R2dUnchained)
+                                   : R2D_MOE16(true, 4, 2, ny, R2dUnchained);
+        else      emit_rc = wide_n ? R2D_MOE16(false, kMgPrefillCols / 16, 4, nyw, R2dUnchained)
+                                   : R2D_MOE16(false, 4, 2, ny, R2dUnchained);
 #undef R2D_MOE16
     }
     if (emit_rc != RAD_OK) return emit_rc;

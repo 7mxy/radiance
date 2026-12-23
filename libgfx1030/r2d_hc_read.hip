@@ -666,7 +666,7 @@ void hcf_normdec_kernel(
 
 /* A four-rank decode step's connection write (exact all-reduce of the previous block's output
  * plus its hc_write) followed by this connection's normdec in one launch. Grid `rows` blocks of
- * 1024 threads (rows = 1..8): block b owns row b's 16B words, which is the same row this block's
+ * 1024 threads (rows = 1..16): block b owns row b's 16B words, which is the same row this block's
  * normdec reads after a block barrier. The bytes are those of the separate ar_hc_write_4rank and
  * hcf_normdec_kernel launches, over either the shared host mailbox or the device peer slots. */
 __device__ __forceinline__ int4 hcf_ar_vsum4(const int4* const* src, int k) {
@@ -911,6 +911,7 @@ void hcf_ar_normdec_kernel(
         hcf_normdec_finish_from_sy<4>(h, hrow, wadd, injw, sc, Nf, inj_out, irow_out,
                                       inj_prev, iprow, s_y, n, eps, b, tid, hv, g0, g1, iv);
     } else {
+        /* Fallback for wpr > 512 (currently unreachable from hcf_launch, which enforces n / 8 <= 512). */
         if (shared_mb) {
             int4* dst = peers.scratch[0] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
             for (int k = start + tid; k < end; k += nt) dst[k] = y4[k];
@@ -946,7 +947,7 @@ void hcf_ar_normdec_kernel(
 }
 
 /* Four-rank decode MoE gather + exact all-reduce + hc_write + this connection's normdec in one
- * launch. Grid `rows` blocks of 1024 threads (rows = 1..8): block b builds the 1-row slot table
+ * launch. Grid `rows` blocks of 1024 threads (rows = 1..16): block b builds the 1-row slot table
  * in LDS, gathers row b, exchanges via shared host mailbox (or peer slots), reduces + writes h,
  * and runs hcf_normdec_kernel_body for row b. */
 template <class CH>
@@ -1043,6 +1044,7 @@ void hcf_ar_gather_normdec_kernel(
         hcf_normdec_finish_from_sy<4>(h, hrow, wadd, injw, sc, Nf, inj_out, irow_out,
                                       inj_prev, iprow, s_y, n, eps, b, tid, hv, g0, g1, iv);
     } else {
+        /* Fallback for wpr > 512 (currently unreachable from hcf_launch, which enforces n / 8 <= 512). */
         for (int k = start + tid; k < end; k += nt) {
             const int i0 = (k - start) * 8;
             const int4 out = r2d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, b, 0, i0);
@@ -1521,6 +1523,9 @@ static inline bool hc_wcache_enabled() {
     return !(e && e[0] == '0');
 }
 
+/* Static-weight lifetime invariant: HcWCacheKey keys only on raw {up, down, HN, lr} pointers
+ * without a content/generation token. Entries live until r2d_rad_hc_read_fini, so weight buffers
+ * must remain immutable and un-reallocated for the op instance lifetime (or set RADIANCE_HC_W_CACHE=0). */
 struct HcWCacheKey {
     const void* up;
     const void* down;
@@ -1548,6 +1553,8 @@ struct HcWCacheEntry {
     float* wdn_s;
     uint32_t* done_flag;
     size_t bytes;
+    void* first_stream;
+    bool host_synced;
 };
 
 struct HcWCacheInst {
@@ -1564,7 +1571,10 @@ __global__ __launch_bounds__(256) void hcf_plane_pair_i8_kernel(
     const uint8_t* __restrict__ upp, long uld, int8_t* __restrict__ pf_Wup_q, float* __restrict__ pf_Wup_s, int Gu,
     const uint8_t* __restrict__ dnp, long dld, int8_t* __restrict__ pf_Wdn_q, float* __restrict__ pf_Wdn_s, int Gd,
     int HN, int lr, long pd, int nup_blk, uint32_t* __restrict__ done_flag = nullptr) {
-    if (done_flag && __builtin_amdgcn_readfirstlane(*(const volatile uint32_t*)done_flag) != 0u) return;
+    if (done_flag &&
+        __builtin_amdgcn_readfirstlane(
+            __hip_atomic_load(done_flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) != 0u)
+        return;
     const int b = (int)blockIdx.x;
     const int tid = threadIdx.x;
     if (b < nup_blk) {
@@ -1659,9 +1669,9 @@ __global__ __launch_bounds__(256) void hcf_plane_pair_i8_kernel(
         __syncthreads();
         if (threadIdx.x == 0) {
             __threadfence();
-            if (atomicAdd(done_flag + 1, 1u) + 1u == gridDim.x) {
-                __threadfence();
-                *(volatile uint32_t*)done_flag = 1u;
+            if (__hip_atomic_fetch_add(done_flag + 1, 1u, __ATOMIC_ACQ_REL,
+                                       __HIP_MEMORY_SCOPE_AGENT) + 1u == gridDim.x) {
+                __hip_atomic_store(done_flag, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             }
         }
     }
@@ -3967,60 +3977,71 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             if (a->instance && hc_wcache_enabled()) {
                 auto* inst = static_cast<HcWCacheInst*>(a->instance);
                 const HcWCacheKey key{ upp, dp, (int)HN, (int)lr };
-                std::lock_guard<std::mutex> lk(inst->mu);
-                auto it = inst->map.find(key);
-                if (it != inst->map.end()) {
-                    pf_Wup_q  = it->second.wup_q;
-                    pf_Wup_s  = it->second.wup_s;
-                    pf_Wdn_q  = it->second.wdn_q;
-                    pf_Wdn_s  = it->second.wdn_s;
-                    done_flag = it->second.done_flag;
-                } else {
-                    size_t woff = 0;
-                    const size_t o_wup_q = woff; woff = up256(woff + (size_t)HN * lr);
-                    const size_t o_wup_s = woff; woff = up256(woff + (size_t)HN * 4);
-                    const size_t o_wdn_q = woff; woff = up256(woff + (size_t)lr * HN);
-                    const size_t o_wdn_s = woff; woff = up256(woff + (size_t)(HN >> 7) * lr * 4);
-                    const size_t alloc_bytes = woff + 256;
-                    int prev_dev = 0;
-                    (void)hipGetDevice(&prev_dev);
-                    const int target_dev = (inst->rank >= 0) ? inst->rank : prev_dev;
-                    if (target_dev != prev_dev) (void)hipSetDevice(target_dev);
-                    size_t free_b = 0, tot_b = 0;
-                    if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
-                        free_b >= alloc_bytes + (128ull << 20)) {
-                        uint8_t* ptr = nullptr;
-                        if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
-                            uint32_t* dflag = (uint32_t*)(ptr + woff);
-                            if (hipMemset(dflag, 0, 8) == hipSuccess) {
-                                HcWCacheEntry ent{};
-                                ent.dev       = target_dev;
-                                ent.base      = ptr;
-                                ent.wup_q     = (int8_t*)(ptr + o_wup_q);
-                                ent.wup_s     = (float*)(ptr + o_wup_s);
-                                ent.wdn_q     = (int8_t*)(ptr + o_wdn_q);
-                                ent.wdn_s     = (float*)(ptr + o_wdn_s);
-                                ent.done_flag = dflag;
-                                ent.bytes     = alloc_bytes;
-                                inst->map.emplace(key, ent);
-                                pf_Wup_q  = ent.wup_q;
-                                pf_Wup_s  = ent.wup_s;
-                                pf_Wdn_q  = ent.wdn_q;
-                                pf_Wdn_s  = ent.wdn_s;
-                                done_flag = ent.done_flag;
-                            } else {
-                                (void)hipFree(ptr);
-                            }
+                void* sync_stream = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(inst->mu);
+                    auto it = inst->map.find(key);
+                    if (it != inst->map.end()) {
+                        pf_Wup_q  = it->second.wup_q;
+                        pf_Wup_s  = it->second.wup_s;
+                        pf_Wdn_q  = it->second.wdn_q;
+                        pf_Wdn_s  = it->second.wdn_s;
+                        done_flag = it->second.done_flag;
+                        if (!it->second.host_synced && it->second.first_stream != (void*)st) {
+                            sync_stream = it->second.first_stream;
+                            it->second.host_synced = true;
                         }
                     } else {
-                        static bool warned = false;
-                        if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
-                            std::fprintf(stderr, "r2d_hc_read: HcWCache starved on dev %d (free=%.1f MiB, need=%.1f MiB)\n",
-                                         target_dev, (double)free_b / (1024*1024),
-                                         (double)(alloc_bytes + (128ull << 20)) / (1024*1024));
+                        size_t woff = 0;
+                        const size_t o_wup_q = woff; woff = up256(woff + (size_t)HN * lr);
+                        const size_t o_wup_s = woff; woff = up256(woff + (size_t)HN * 4);
+                        const size_t o_wdn_q = woff; woff = up256(woff + (size_t)lr * HN);
+                        const size_t o_wdn_s = woff; woff = up256(woff + (size_t)(HN >> 7) * lr * 4);
+                        const size_t alloc_bytes = woff + 256;
+                        int cur_dev = 0;
+                        if (hipGetDevice(&cur_dev) == hipSuccess) {
+                            size_t free_b = 0, tot_b = 0;
+                            if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
+                                free_b >= alloc_bytes + (128ull << 20)) {
+                                uint8_t* ptr = nullptr;
+                                if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
+                                    uint32_t* dflag = (uint32_t*)(ptr + woff);
+                                    /* Init on the null stream + sync so it is ordered before `st`
+                                     * without inserting a one-time memset into `st`'s AQL tape. */
+                                    if (hipMemset(dflag, 0, 8) == hipSuccess &&
+                                        hipDeviceSynchronize() == hipSuccess) {
+                                        HcWCacheEntry ent{};
+                                        ent.dev          = cur_dev;
+                                        ent.base         = ptr;
+                                        ent.wup_q        = (int8_t*)(ptr + o_wup_q);
+                                        ent.wup_s        = (float*)(ptr + o_wup_s);
+                                        ent.wdn_q        = (int8_t*)(ptr + o_wdn_q);
+                                        ent.wdn_s        = (float*)(ptr + o_wdn_s);
+                                        ent.done_flag    = dflag;
+                                        ent.bytes        = alloc_bytes;
+                                        ent.first_stream = (void*)st;
+                                        ent.host_synced  = false;
+                                        inst->map.emplace(key, ent);
+                                        pf_Wup_q  = ent.wup_q;
+                                        pf_Wup_s  = ent.wup_s;
+                                        pf_Wdn_q  = ent.wdn_q;
+                                        pf_Wdn_s  = ent.wdn_s;
+                                        done_flag = ent.done_flag;
+                                    } else {
+                                        (void)hipFree(ptr);
+                                    }
+                                }
+                            } else {
+                                static bool warned = false;
+                                if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
+                                    std::fprintf(stderr, "r2d_hc_read: HcWCache starved on dev %d (free=%.1f MiB, need=%.1f MiB)\n",
+                                                 cur_dev, (double)free_b / (1024*1024),
+                                                 (double)(alloc_bytes + (128ull << 20)) / (1024*1024));
+                            }
+                        }
                     }
-                    if (target_dev != prev_dev) (void)hipSetDevice(prev_dev);
                 }
+                if (sync_stream) (void)hipStreamSynchronize((hipStream_t)sync_stream);
             }
 
             size_t off = 0;
@@ -4058,13 +4079,9 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                         hs, hrow, wp, wadd, ip, pf_sm, pf_Nf_q, pf_Nf_s,
                         injp ? injp + r0 * irow : nullptr, irow, (int)n, eps);
                 }
-                if ((lr % 64) == 0) {
-                    hcf_down_i8_64_kernel<kHcfPfS><<<dim3((unsigned)(lr / 64), (unsigned)((sr + 63) / 64), (unsigned)kHcfPfS), 128, 0, st>>>(
-                        pf_Nf_q, pf_Nf_s, pf_Wdn_q, pf_Wdn_s, pf_P, pslice_pf, sr, (int)HN, (int)lr);
-                } else {
-                    hcf_down_i8_kernel<kHcfPfS><<<dim3((unsigned)((lr + 127) / 128), (unsigned)((sr + 63) / 64), (unsigned)kHcfPfS), 256, 0, st>>>(
-                        pf_Nf_q, pf_Nf_s, pf_Wdn_q, pf_Wdn_s, pf_P, pslice_pf, sr, (int)HN, (int)lr);
-                }
+                if ((lr % 64) != 0) return R2D_NO(RAD_E_UNSUPPORTED);
+                hcf_down_i8_64_kernel<kHcfPfS><<<dim3((unsigned)(lr / 64), (unsigned)((sr + 63) / 64), (unsigned)kHcfPfS), 128, 0, st>>>(
+                    pf_Nf_q, pf_Nf_s, pf_Wdn_q, pf_Wdn_s, pf_P, pslice_pf, sr, (int)HN, (int)lr);
                 hcf_dsum_i8_kernel<kHcfPfS><<<dim3((unsigned)((sr + 7) / 8)), 256, 0, st>>>(
                     pf_P, pslice_pf, pf_Dd_q, pf_Dd_s, sr, (int)lr);
                 const dim3 ugrid((unsigned)((sr + 63) / 64), (unsigned)(n / 128));
@@ -4944,8 +4961,10 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp_t,
     }
     if (f8) {
         const int frc = hcf_launch(a, s, p, eps, wadd, injpp, iprow, ar_inst, g_in);
+        if (ar_inst && frc == 1) return R2D_NO(RAD_E_SHAPE);
         if (frc != 1) return frc;
     } else {
+        if (ar_inst) return R2D_NO(RAD_E_SHAPE);
         const int brc = hcb_launch(a, s, p, eps, wadd, injpp, iprow);
         if (brc != 1) return brc;
     }
@@ -5044,18 +5063,18 @@ extern "C" void r2d_rad_hc_read_fini(void* ptr) {
     if (!ptr) return;
     auto* inst = static_cast<HcWCacheInst*>(ptr);
     int prev_dev = 0;
-    (void)hipGetDevice(&prev_dev);
-    int cur_dev = prev_dev;
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+    int cur_dev = have_prev ? prev_dev : -1;
     for (auto& kv : inst->map) {
         if (kv.second.base) {
             if (kv.second.dev != cur_dev) {
-                (void)hipSetDevice(kv.second.dev);
+                if (hipSetDevice(kv.second.dev) != hipSuccess) continue;
                 cur_dev = kv.second.dev;
             }
             (void)hipFree(kv.second.base);
         }
     }
-    if (cur_dev != prev_dev) (void)hipSetDevice(prev_dev);
+    if (have_prev && cur_dev != prev_dev) (void)hipSetDevice(prev_dev);
     delete inst;
 }
 
@@ -5077,8 +5096,11 @@ extern "C" int r2d_rad_hc_wread_ar(const RadArgs* a, RadStream s) {
     const int rc = r2d_ar_hc_wide_info(ar, &ari);
     if (rc != RAD_OK) return R2D_NO(RAD_E_STATE);
     if (a->n_t <= 0) return R2D_NO(RAD_E_SHAPE);
-    const long long rows = a->t[0].shape[0];
     const long long n = r2d_geti_or(a, "n", 0);
+    const long long hc = r2d_geti_or(a, "hc", 0);
+    long long rows = 0;
+    if (n <= 0 || hc <= 0 || r2d_rows_pitch(&a->t[0], hc * n, &rows) < 0)
+        return R2D_NO(RAD_E_SHAPE);
     const bool use_host = !ari.host && ari.my_scratch_host != 0 &&
                           (long long)(rows * n * 2) <= ari.host_slot_bytes;
     long long gv = 0;
@@ -5101,21 +5123,33 @@ extern "C" int r2d_rad_hc_gwread_ar(const RadArgs* a, RadStream s) {
     R2dArHcWideInfo ari{};
     if (r2d_ar_hc_wide_info(ar, &ari) != RAD_OK) return R2D_NO(RAD_E_STATE);
     if (a->n_t <= 0) return R2D_NO(RAD_E_SHAPE);
-    const long long rows = a->t[0].shape[0];
     const long long n = r2d_geti_or(a, "n", 0);
+    const long long hc = r2d_geti_or(a, "hc", 0);
     const long long top_k = r2d_geti_or(a, "top_k", 0);
+    long long rows = 0;
+    if (n <= 0 || hc <= 0 || r2d_rows_pitch(&a->t[0], hc * n, &rows) < 0)
+        return R2D_NO(RAD_E_SHAPE);
     if (top_k < 1 || top_k > R2D_ARG_SLOTS || rows < 1 || rows > 16) return R2D_NO(RAD_E_SHAPE);
-    const long long ye_ld = r2d_row_pitch(ye);
-    const long long ew_ld = r2d_row_pitch(ew);
-    const long long sh_ld = sh ? r2d_row_pitch(sh) : 0;
-    const long long sg_ld = sg ? r2d_row_pitch(sg) : 0;
-    if (ye_ld < 0 || (ye_ld % 8) || ew_ld < top_k || (sh && sh_ld < n) || (sg && sg_ld < 1))
+    const long long T = rows * top_k;
+    long long Te = 0, Mw = 0, shrows = 0, sgrows = 0;
+    const long long ye_ld = r2d_rows_pitch(ye, n, &Te);
+    const long long ew_ld = r2d_rows_pitch(ew, top_k, &Mw);
+    const long long sh_ld = sh ? r2d_rows_pitch(sh, n, &shrows) : 0;
+    const long long sg_ld = sg ? r2d_rows_pitch(sg, 1, &sgrows) : 0;
+    if (ye_ld < n || (ye_ld % 8) || ew_ld < top_k || (sh && sh_ld < n) || (sg && sg_ld < 1))
         return R2D_NO(RAD_E_STRIDE);
+    if (Te < T || Mw < rows || (sh && shrows < rows) || (sg && sgrows < rows))
+        return R2D_NO(RAD_E_SHAPE);
+    if (!r2d_contig(srt) || r2d_numel(srt) < T) return R2D_NO(RAD_E_STRIDE);
+    if (!r2d_aligned(ye->data, 16)) return R2D_NO(RAD_E_ALIGN);
     if (ye->dtype != RAD_BF16 || ew->dtype != RAD_BF16 || srt->dtype != RAD_I32 ||
         (sh && sh->dtype != RAD_BF16) || (sg && sg->dtype != RAD_BF16))
         return R2D_NO(RAD_E_DTYPE);
     const char* act = r2d_gets(a, "act");
-    const bool sig = !act || !*act || !std::strcmp(act, "sigmoid");
+    bool sig = true;
+    if (!act || !*act || !std::strcmp(act, "sigmoid")) sig = true;
+    else if (!std::strcmp(act, "none")) sig = false;
+    else return R2D_NO(RAD_E_UNSUPPORTED);
     R2dArGather G;
     std::memset(&G, 0, sizeof G);
     G.ye = (const unsigned short*)r2d_p(ye);
@@ -5124,7 +5158,7 @@ extern "C" int r2d_rad_hc_gwread_ar(const RadArgs* a, RadStream s) {
     G.sh = sh ? (const unsigned short*)r2d_p(sh) : nullptr;
     G.sg = sg ? (const unsigned short*)r2d_p(sg) : nullptr;
     G.ye_ld = ye_ld; G.ew_ld = ew_ld; G.sh_ld = sh_ld; G.sg_ld = sg_ld;
-    G.top_k = (int)top_k; G.T = (int)(rows * top_k); G.sig = sig ? 1 : 0;
+    G.top_k = (int)top_k; G.T = (int)T; G.sig = sig ? 1 : 0;
     const bool use_host = !ari.host && ari.my_scratch_host != 0 &&
                           (long long)(rows * n * 2) <= ari.host_slot_bytes;
     long long gv = 0;

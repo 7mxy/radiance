@@ -189,8 +189,6 @@ struct GdnQ {
      * trailing add, which would read the delta before the reduction. */
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
               ArPieces* pieces = nullptr) const;
-    void step_slice(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t n,
-                    const int32_t* cu, bool ab_done = false) const;
     void step_piece(RadCtx* c, const RadBatch* batch, ArPieces* pieces, int64_t p,
                     bool hand = true, bool ab_done = false,
                     void (*after_in)(void*) = nullptr, void* after_in_u = nullptr) const;
@@ -201,8 +199,11 @@ struct GdnQ {
     void step_ab_sp(RadCtx* c, rad_buf x_sp, rad_buf ab_sp, int64_t sp0, int64_t sr) const;
     /* Whether step() with `own_ar` false runs the whole block a piece at a time over `pieces`
      * (its piece path), asked by a caller that must know before it commits to a schedule. */
-    bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
-        return pieces && pieces->cu && pieces->cuts(batch->n_tok) &&
+    bool takes_pieces(const RadBatch* batch, const ArPieces* pieces,
+                      bool need_done = true) const {
+        return pieces && pieces->cu &&
+               (need_done ? pieces->cuts(batch->n_tok)
+                          : (pieces->rows > 0 && batch->n_tok > pieces->rows)) &&
                batch->n_tok <= 2 * pieces->rows && (ext_in || pieces->in_ready) && !op_add &&
                batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL;
     }
@@ -499,27 +500,41 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
      * so the band serves up to 16 tokens per sequence. Optional (no RAD_ARCH_TRY): without it the
      * pair runs. */
     {
-        const int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
+        int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
         /* The fold's rotated epilogue writes one scale per (row, 128), or per 256 for an IQ8R
          * trunk's codes (ActQ::g8; `group`, stated to that form alone: last, and cut off
          * otherwise), where this rank's value heads pair up. */
         const bool cr_wide = w.o.q8_rot && w.o.g8 == RAD_I8_GROUP_WIDE && cfg.n_head_v % 2 == 0;
         cr_codes = w.o.cq() && (!w.o.q8_rot || w.o.g8 == RAD_SCALE_GROUP || cr_wide);
-        const RadParam cp[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
-                                RAD_INT("head_v", cfg.head_v),
-                                RAD_INT("conv_width", cfg.conv_width),
-                                RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
-                                RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
-                                RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
-                                RAD_INT("group", RAD_I8_GROUP_WIDE) };
         const rad_weight cw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
         const char* cr_name = w.o.q8_rot && cr_codes ? "gdn_conv_recurrent_update_had"
                                                      : "gdn_conv_recurrent_update";
-        if (rad_op_declared(b, cr_name))
-            op_cr = rw(b, rad_decl_op(b, cr_name,
-                                      cp, (int)(sizeof cp / sizeof *cp) - (cr_wide && cr_codes ? 0 : 1),
-                                      cw, 4),
-                       {w.in.x, w.ab}, {w.o.x});
+        const int n_cp = 10 - (cr_wide && cr_codes ? 0 : 1);
+        if (rad_op_declared(b, cr_name)) {
+            rad_op h_cr = 0;
+            if (hi > 8) {
+                const RadParam cp16[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                          RAD_INT("head_v", cfg.head_v),
+                                          RAD_INT("conv_width", cfg.conv_width),
+                                          RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                          RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                          RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
+                                          RAD_INT("group", RAD_I8_GROUP_WIDE) };
+                h_cr = rad_decl_op_optional(b, cr_name, cp16, n_cp, cw, 4);
+            }
+            if (!h_cr) {
+                hi = g.max_tok < 8 ? g.max_tok : 8;
+                const RadParam cp8[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                         RAD_INT("head_v", cfg.head_v),
+                                         RAD_INT("conv_width", cfg.conv_width),
+                                         RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                         RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                         RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
+                                         RAD_INT("group", RAD_I8_GROUP_WIDE) };
+                h_cr = rad_decl_op_optional(b, cr_name, cp8, n_cp, cw, 4);
+            }
+            if (h_cr) op_cr = rw(b, h_cr, {w.in.x, w.ab}, {w.o.x});
+        }
         if (op_cr && cr_codes) {
             const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
             RAD_ARCH_TRY(rad_op_writes(b, op_cr, oq, 2));
@@ -535,19 +550,36 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         const bool wide = had && w.o.g8 == RAD_I8_GROUP_WIDE && cfg.n_head_v % 2 == 0;
         const char* name = had ? "gdn_conv_recurrent_update_had_tree"
                                : "gdn_conv_recurrent_update_tree";
-        const int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
-        const RadParam tp[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
-                                RAD_INT("head_v", cfg.head_v),
-                                RAD_INT("conv_width", cfg.conv_width),
-                                RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
-                                RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
-                                RAD_STR("state_form", "anchor"),
-                                RAD_INT("group", RAD_I8_GROUP_WIDE) };
+        int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
         const rad_weight tw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
-        if (rad_op_declared(b, name) && g.max_spec + 1 <= hi)
-            op_cr_tree = rw(b, rad_decl_op(b, name, tp,
-                                           (int)(sizeof tp / sizeof *tp) - (wide ? 0 : 1), tw, 4),
-                            {w.in.x, w.ab}, {w.o.x});
+        const int n_tp = 10 - (wide ? 0 : 1);
+        if (rad_op_declared(b, name)) {
+            rad_op h_tr = 0;
+            if (hi > 8 && g.max_spec + 1 <= hi) {
+                const RadParam tp16[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                          RAD_INT("head_v", cfg.head_v),
+                                          RAD_INT("conv_width", cfg.conv_width),
+                                          RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                          RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                          RAD_STR("state_form", "anchor"),
+                                          RAD_INT("group", RAD_I8_GROUP_WIDE) };
+                h_tr = rad_decl_op_optional(b, name, tp16, n_tp, tw, 4);
+            }
+            if (!h_tr) {
+                hi = g.max_tok < 8 ? g.max_tok : 8;
+                if (g.max_spec + 1 <= hi) {
+                    const RadParam tp8[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                             RAD_INT("head_v", cfg.head_v),
+                                             RAD_INT("conv_width", cfg.conv_width),
+                                             RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                             RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                             RAD_STR("state_form", "anchor"),
+                                             RAD_INT("group", RAD_I8_GROUP_WIDE) };
+                    h_tr = rad_decl_op_optional(b, name, tp8, n_tp, tw, 4);
+                }
+            }
+            if (h_tr) op_cr_tree = rw(b, h_tr, {w.in.x, w.ab}, {w.o.x});
+        }
         if (op_cr_tree && cr_codes) {
             const rad_buf oq[2] = { w.o.cq(), w.o.cs() };
             RAD_ARCH_TRY(rad_op_writes(b, op_cr_tree, oq, 2));

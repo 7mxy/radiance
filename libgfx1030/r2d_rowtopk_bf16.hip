@@ -455,9 +455,9 @@ static int rowtopk_bf16_sharded_emit(long y, long partial, long outv, long outi,
     return R2D_NO(RAD_E_SHAPE);
   const int CH  = rowtopk_chunk_width(N, NCH);
   const int nch = (N + CH - 1) / CH;
-  // 32-bit block-merged fast path: exact for any distribution when N <= 65535 and RC <= 8.
+  // 32-bit block-merged fast path: exact for any distribution when N <= 65535 and R <= RC <= 8.
   // Scratch check: M * R2D_TK32_NBLK * RC * 4 <= M * nch * RC * 8.
-  if (N <= 65535 && R <= 8 && RC <= 8 && M <= 64 && PT1 >= 8 &&
+  if (N <= 65535 && R <= 8 && RC >= R && RC <= 8 && M <= 64 && PT1 >= 8 &&
       (size_t)R2D_TK32_NBLK * 4u <= (size_t)nch * 8u) {
     const int chw = rowtopk_chunk_width(N, R2D_TK32_NBLK * R2D_TK32_WPB);
     emit_rc = R2D_EMIT(stream,

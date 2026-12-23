@@ -36668,6 +36668,8 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
     const int64_t shard = numel / W;
     StBarrier bar(W);
     std::vector<int> rcs((size_t)W, 0);
+    std::vector<long long> gate_after((size_t)W, -1);
+    std::atomic<int> init_err{0};
     std::vector<std::vector<uint16_t>> outs((size_t)W);
     std::vector<std::thread> th;
     for (int r = 0; r < W; ++r) {
@@ -36680,8 +36682,13 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
             };
             void* inst = nullptr;
             int rc = row->init ? row->init(params, (int)(sizeof(params) / sizeof(params[0])), r, W, &inst) : RAD_OK;
+            if (rc != RAD_OK) init_err.store(1, std::memory_order_relaxed);
             bar.wait();
-            if (rc != RAD_OK) { rcs[(size_t)r] = rc; return; }
+            if (init_err.load(std::memory_order_relaxed)) {
+                rcs[(size_t)r] = rc != RAD_OK ? rc : RAD_E_STATE;
+                if (rc == RAD_OK && row->fini) row->fini(inst);
+                return;
+            }
             std::vector<uint16_t> h_in((size_t)numel);
             for (int64_t i = 0; i < numel; ++i) {
                 float v = 0.01f * (float)(((i + r * 17) % 113) - 56) * (r == 2 ? -1.0f : 1.0f);
@@ -36691,14 +36698,30 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
             (void)hipMalloc(&d_in, (size_t)numel * 2);
             (void)hipMalloc(&d_out, (size_t)shard * 2);
             st_memcpy(d_in, h_in.data(), (size_t)numel * 2, hipMemcpyHostToDevice);
+            long long* h_gate = nullptr;
+            void* d_gate = nullptr;
+            if (hipHostMalloc((void**)&h_gate, sizeof(long long),
+                              hipHostMallocCoherent | hipHostMallocMapped) == hipSuccess && h_gate) {
+                *h_gate = 1LL;
+                (void)hipHostGetDevicePointer(&d_gate, h_gate, 0);
+            }
+            RadParam lparams[6];
+            const int base_np = (int)(sizeof(params) / sizeof(params[0]));
+            for (int i = 0; i < base_np; ++i) lparams[i] = params[i];
+            int np = base_np;
+            if (d_gate) lparams[np++] = PI("link_gate", (long long)(uintptr_t)d_gate);
             RadTensor ts[2] = { T(d_in, RAD_BF16, { numel }), T(d_out, RAD_BF16, { shard }) };
             RadArgs a{};
-            a.p = params; a.n_p = (int)(sizeof(params) / sizeof(params[0]));
+            a.p = lparams; a.n_p = np;
             a.t = ts; a.n_t = 2; a.instance = inst; a.rank = r; a.world_size = W;
             hipStream_t s = nullptr; (void)hipStreamCreate(&s);
             rc = row->launch(&a, (RadStream)s);
             (void)hipStreamSynchronize(s);
             (void)hipStreamDestroy(s);
+            if (h_gate) {
+                gate_after[(size_t)r] = *h_gate;
+                (void)hipHostFree(h_gate);
+            }
             outs[(size_t)r].resize((size_t)shard);
             st_memcpy(outs[(size_t)r].data(), d_out, (size_t)shard * 2, hipMemcpyDeviceToHost);
             (void)hipFree(d_in); (void)hipFree(d_out);
@@ -36710,7 +36733,9 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
     for (auto& t : th) t.join();
     int bad = 0;
     for (int r = 0; r < W; ++r) {
-        if (rcs[(size_t)r] != RAD_OK) ++bad;
+        if (rcs[(size_t)r] != RAD_OK && rcs[(size_t)r] != RAD_LINK_ENDED) { ++bad; continue; }
+        if (gate_after[(size_t)r] != 0LL) ++bad;
+        if ((int64_t)outs[(size_t)r].size() < shard) { ++bad; continue; }
         for (int64_t i = 0; i < shard; ++i) {
             const int64_t gi = r * shard + i;
             float sum = 0.0f;
@@ -36721,7 +36746,7 @@ static void test_ar_rs_4rank_exact(const Plugin& pl, const std::vector<int>& dev
             if (outs[(size_t)r][(size_t)i] != h_to_bf16(sum)) ++bad;
         }
     }
-    ok(fmt("%s: bit-exact reduce-scatter over 4 ranks (%lld elems)", name, (long long)numel).c_str(),
+    ok(fmt("%s: bit-exact reduce-scatter + link_gate release over 4 ranks (%lld elems)", name, (long long)numel).c_str(),
        bad == 0, std::to_string(bad) + " mismatches");
 }
 
@@ -36735,6 +36760,7 @@ static void test_ar_gather_pack_4rank(const Plugin& pl, const std::vector<int>& 
     const int overlap = std::strstr(name, "_lane") ? 1 : 0;
     StBarrier bar(W);
     std::vector<int> rcs((size_t)W, 0);
+    std::atomic<int> init_err1{0};
     std::vector<std::vector<uint8_t>> o0((size_t)W), o1((size_t)W), o2((size_t)W), o3((size_t)W), o4((size_t)W);
     std::vector<std::thread> th;
     for (int r = 0; r < W; ++r) {
@@ -36750,8 +36776,13 @@ static void test_ar_gather_pack_4rank(const Plugin& pl, const std::vector<int>& 
             };
             void* inst = nullptr;
             int rc = row->init ? row->init(params, (int)(sizeof(params) / sizeof(params[0])), r, W, &inst) : RAD_OK;
+            if (rc != RAD_OK) init_err1.store(1, std::memory_order_relaxed);
             bar.wait();
-            if (rc != RAD_OK) { rcs[(size_t)r] = rc; return; }
+            if (init_err1.load(std::memory_order_relaxed)) {
+                rcs[(size_t)r] = rc != RAD_OK ? rc : RAD_E_STATE;
+                if (rc == RAD_OK && row->fini) row->fini(inst);
+                return;
+            }
             auto fill_and_alloc = [&](int64_t bytes, uint8_t tag, void*& di, void*& do_) {
                 std::vector<uint8_t> h((size_t)bytes);
                 for (int64_t i = 0; i < bytes; ++i) h[(size_t)i] = (uint8_t)((i * 7 + tag + r * 31) & 0xFF);
@@ -36809,6 +36840,7 @@ static void test_ar_gather_pack_4rank(const Plugin& pl, const std::vector<int>& 
 
     /* Also verify 1-segment self-aliased gather (input points into output + rank * n). */
     std::vector<std::vector<uint8_t>> oself((size_t)W);
+    std::atomic<int> init_err2{0};
     std::fill(rcs.begin(), rcs.end(), 0);
     std::vector<std::thread> th2;
     const int64_t ns = 256 * 256;
@@ -36822,8 +36854,13 @@ static void test_ar_gather_pack_4rank(const Plugin& pl, const std::vector<int>& 
             };
             void* inst = nullptr;
             int rc = row->init ? row->init(params, (int)(sizeof(params) / sizeof(params[0])), r, W, &inst) : RAD_OK;
+            if (rc != RAD_OK) init_err2.store(1, std::memory_order_relaxed);
             bar.wait();
-            if (rc != RAD_OK) { rcs[(size_t)r] = rc; return; }
+            if (init_err2.load(std::memory_order_relaxed)) {
+                rcs[(size_t)r] = rc != RAD_OK ? rc : RAD_E_STATE;
+                if (rc == RAD_OK && row->fini) row->fini(inst);
+                return;
+            }
             void* do_ = nullptr;
             (void)hipMalloc(&do_, (size_t)ns * 2 * W);
             std::vector<uint8_t> h((size_t)ns * 2);

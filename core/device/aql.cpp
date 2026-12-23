@@ -3288,7 +3288,8 @@ int a_event_elapsed_ms(RadEvent ra, RadEvent rb, float* out) {
 int blit_copy(Stream* s, void* dst, const void* src, int64_t bytes, uint8_t fence) {
     set_next_fence(fence);
     const bool link = (fence & (kFenceAcquireSystem | kFenceReleaseSystem)) != 0;
-    const int rc = rad_aql_blit_copy(dst, src, (uint64_t)bytes, s, link);
+    const bool rel_sys = (fence & kFenceReleaseSystem) != 0;
+    const int rc = rad_aql_blit_copy(dst, src, (uint64_t)bytes, s, link, rel_sys);
     set_next_fence(0);
     return rc < 0 ? RAD_E_DEVICE : RAD_OK;
 }
