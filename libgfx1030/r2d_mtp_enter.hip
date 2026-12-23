@@ -355,12 +355,14 @@ void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
     const uint8_t* wrow = (mat ? fch : fce) + (long)(ct * 16 + col) * ld;
     const float* wsc = (const float*)(wrow + n);
 
-    uint2 cw[SUB_CAP];
+    uint32_t bd[SUB_CAP][4];
     float cs[SUB_CAP];
 #pragma unroll
     for (int i = 0; i < SUB_CAP; ++i)
         if (i < sps) {
-            cw[i] = *(const uint2*)(wrow + (long)(sub0 + i) * 128 + wave * 16 + half * 8);
+            const uint2 cw = *(const uint2*)(wrow + (long)(sub0 + i) * 128 + wave * 16 + half * 8);
+            r2d_hcf::e4m3x4(cw.x, bd[i][0], bd[i][1]);
+            r2d_hcf::e4m3x4(cw.y, bd[i][2], bd[i][3]);
             cs[i] = wsc[sub0 + i] * 256.0f;
         }
     for (int r0 = 0; r0 < R; r0 += RMAX) {
@@ -373,9 +375,6 @@ void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
 #pragma unroll
         for (int i = 0; i < SUB_CAP; ++i) {
             if (i >= sps) break;
-            uint32_t bd[4];
-            r2d_hcf::e4m3x4(cw[i].x, bd[0], bd[1]);
-            r2d_hcf::e4m3x4(cw[i].y, bd[2], bd[3]);
             const long k0 = (long)(sub0 + i) * 128 + wave * 16 + half * 8;
 #pragma unroll
             for (int r = 0; r < RMAX; ++r) {
@@ -388,7 +387,7 @@ void mtf_gemv_fdot2_kernel(const uint16_t* __restrict__ ne,
                     const uint32_t ad = F16 ? w[e]
                         : r2d_hcf::pk16(bf16_to_f32((uint16_t)w[e]),
                                         bf16_to_f32((uint16_t)(w[e] >> 16)));
-                    t = r2d_hcf::fdot2(ad, bd[e], t);
+                    t = r2d_hcf::fdot2(ad, bd[i][e], t);
                 }
                 acc[r] = fmaf(cs[i], t, acc[r]);
             }
@@ -1358,10 +1357,14 @@ extern "C" int r2d_rad_mtp_enter(const RadArgs* a, RadStream s) {
                 if (fused_norm && sps == 5) MTF_LAUNCH(4, true, 5);
                 else if (fused_norm)        MTF_LAUNCH(4, true, 0);
                 else                        MTF_LAUNCH(4, false, 0);
-            } else {
+            } else if (rows * hc <= 12) {
                 if (fused_norm && sps == 5) MTF_LAUNCH(8, true, 5);
                 else if (fused_norm)        MTF_LAUNCH(8, true, 0);
                 else                        MTF_LAUNCH(8, false, 0);
+            } else {
+                if (fused_norm && sps == 5) MTF_LAUNCH(16, true, 5);
+                else if (fused_norm)        MTF_LAUNCH(16, true, 0);
+                else                        MTF_LAUNCH(16, false, 0);
             }
 #undef MTF_LAUNCH
             if ((n % 4) == 0 && (xrow % 4) == 0 && ((uintptr_t)r2d_p(x) & 7u) == 0 &&

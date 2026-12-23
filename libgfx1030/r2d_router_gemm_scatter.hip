@@ -764,7 +764,7 @@ extern "C" int r2d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
             if (rc != RAD_OK) return rc;
         }
     }
-    const uint32_t mt = M <= 12 ? (uint32_t)M : 16u;
+    const uint32_t mt = M <= 16 ? (uint32_t)M : 16u;
     /* The instance's counter (see the arrival-counter note). Without init there is none and the
      * op is refused. */
     const RgInst* const inst = (const RgInst*)a->instance;
@@ -848,6 +848,9 @@ extern "C" int r2d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
           case 10: rc = R2D_RG_L(OWN, 16, true, 10); break;                                        \
           case 11: rc = R2D_RG_L(OWN, 16, true, 11); break;                                        \
           case 12: rc = R2D_RG_L(OWN, 16, true, 12); break;                                        \
+          case 13: rc = R2D_RG_L(OWN, 16, true, 13); break;                                        \
+          case 14: rc = R2D_RG_L(OWN, 16, true, 14); break;                                        \
+          case 15: rc = R2D_RG_L(OWN, 16, true, 15); break;                                        \
           default: rc = R2D_RG_L(OWN, 16, true, 16); break;                                        \
         }                                                                                          \
     } } while (0)
