@@ -949,15 +949,13 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C,
         int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK, int TPB, int ROT) {
-    const int m_off = (int)blockIdx.y * MR;
-    A += (size_t)m_off * a_ld;
-    Ascale += (size_t)m_off * sa_ld;
-    C += (size_t)m_off * c_ld;
-    const int M_loc = (M - m_off) < MR ? (M - m_off) : MR;
+    (void)M;
     R2D_DYN_LDS(float, red);                                        // [waves][16][MR] split partials
     const int lane = threadIdx.x & (WAVE - 1), wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
     const int c = lane & 15, p = lane >> 4;
-    const int tile = blockIdx.x * TPB + wave / SK, ks = wave % SK;
+    const int p32 = p << 5;
+    const int tile = __builtin_amdgcn_readfirstlane(blockIdx.x * TPB + wave / SK);
+    const int ks = __builtin_amdgcn_readfirstlane(wave % SK);
     const bool live = tile < N / 16;
     const int ts = live ? tile : 0;
     constexpr int UG = SB / 128;
@@ -966,10 +964,11 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
     struct Slot { uint4 w[4]; float wsc; };
     const uint8_t* wt = W + (size_t)ts * (K >> 6) * 1024 + c * 32 + p * 16;
     const uint16_t* wst = Ws + (size_t)ts * nkb * 16 + c;
-    const int rot = ROT && SK > 1 ? (ts % (ng / UG)) * UG : 0;
+    const int rot = (ROT && SK > 1 && (ng / UG) > 1) ? (((ts * 5 + ks * 3) % (ng / UG)) * UG) : 0;
     auto gmap = [&](int g) { return g + rot < ng ? g + rot : g + rot - ng; };
     auto load = [&](Slot& s, int g) {
-        const int k0 = kbase + gmap(g) * 128, gabs = k0 / SB;
+        const int k0 = __builtin_amdgcn_readfirstlane(kbase + gmap(g) * 128);
+        const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
         const uint8_t* ch = wt + (size_t)(k0 >> 6) * 1024;
         s.w[0] = *(const uint4*)ch;
         s.w[1] = *(const uint4*)(ch + 512);
@@ -992,23 +991,23 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
 #pragma unroll
         for (int m = 0; m < MR; ++m) part[m] = 0;
     }
+    using i8v_cf32 = __attribute__((address_space(4))) const float*;
     for (int g0 = 0; g0 < ng; g0 += D) {
 #pragma unroll
         for (int d = 0; d < D; ++d) {
             const int g = g0 + d;
             if (g < ng) {
-                const int k0 = kbase + gmap(g) * 128;
+                const int k0 = __builtin_amdgcn_readfirstlane(kbase + gmap(g) * 128);
                 if constexpr (UG == 1) {
-                    const int gabs = k0 / SB;
-                    using i8v_cf32 = __attribute__((address_space(4))) const float*;
+                    const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
 #pragma unroll
                     for (int m = 0; m < MR; ++m) {
-                        const uint8_t* xr = A + (size_t)(m < M_loc ? m : M_loc - 1) * a_ld + k0 + p * 32;
+                        const uint8_t* a_row = A + (size_t)m * a_ld + k0;
                         int t = 0;
 #pragma unroll
                         for (int c2 = 0; c2 < 2; ++c2) {
-                            const uint4 a0 = *(const uint4*)(xr + c2 * 64);
-                            const uint4 a1 = *(const uint4*)(xr + c2 * 64 + 16);
+                            const uint4 a0 = *(const uint4*)(a_row + c2 * 64 + p32);
+                            const uint4 a1 = *(const uint4*)(a_row + c2 * 64 + p32 + 16);
                             const uint4 lo = r[d].w[2 * c2], hi = r[d].w[2 * c2 + 1];
                             t = i8v_dot4((int)lo.x, (int)a0.x, t);
                             t = i8v_dot4((int)lo.y, (int)a0.y, t);
@@ -1021,17 +1020,17 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                         }
                         const int sum = t + (int)r2d_xor_lane_u32<16>((uint32_t)t);
                         const float as = ((i8v_cf32)(uintptr_t)(
-                            Ascale + (size_t)(m < M_loc ? m : M_loc - 1) * sa_ld + gabs))[0];
+                            Ascale + (size_t)m * sa_ld + gabs))[0];
                         acc[m] = fmaf((float)sum, as * r[d].wsc, acc[m]);
                     }
                 } else {
 #pragma unroll
                     for (int m = 0; m < MR; ++m) {
-                        const uint8_t* xr = A + (size_t)(m < M_loc ? m : M_loc - 1) * a_ld + k0 + p * 32;
+                        const uint8_t* a_row = A + (size_t)m * a_ld + k0;
 #pragma unroll
                         for (int c2 = 0; c2 < 2; ++c2) {
-                            const uint4 a0 = *(const uint4*)(xr + c2 * 64);
-                            const uint4 a1 = *(const uint4*)(xr + c2 * 64 + 16);
+                            const uint4 a0 = *(const uint4*)(a_row + c2 * 64 + p32);
+                            const uint4 a1 = *(const uint4*)(a_row + c2 * 64 + p32 + 16);
                             const uint4 lo = r[d].w[2 * c2], hi = r[d].w[2 * c2 + 1];
                             int t = part[m];
                             t = i8v_dot4((int)lo.x, (int)a0.x, t);
@@ -1046,13 +1045,12 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                         }
                     }
                     if (((kbase / 128 + gmap(g)) % UG) == UG - 1) {
-                        const int gabs = k0 / SB;
+                        const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
 #pragma unroll
                         for (int m = 0; m < MR; ++m) {
                             const int sum = part[m] + (int)r2d_xor_lane_u32<16>((uint32_t)part[m]);
-                            using i8v_cf32 = __attribute__((address_space(4))) const float*;
                             const float as = ((i8v_cf32)(uintptr_t)(
-                                Ascale + (size_t)(m < M_loc ? m : M_loc - 1) * sa_ld + gabs))[0];
+                                Ascale + (size_t)m * sa_ld + gabs))[0];
                             acc[m] = fmaf((float)sum, as * r[d].wsc, acc[m]);
                             part[m] = 0;
                         }
@@ -1081,7 +1079,7 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
     const int n = tile * 16 + c;
 #pragma unroll
     for (int m = 0; m < MR; ++m)
-        if (m < M_loc) C[(size_t)m * c_ld + n] = (__hip_bfloat16)acc[m];
+        C[(size_t)m * c_ld + n] = (__hip_bfloat16)acc[m];
 }
 
 template <int MR, int D, int SB, class CH>
@@ -1138,8 +1136,8 @@ static int i8v_sk(int K, int N, int sb) {
     const int tiles = N / 16, nu = K / sb;
     const int want = I8V_WAVES;
     int best = 1;
-    if (tiles >= 576) return 1;   /* fills the card unsplit; an unsplit call keeps the prefill tile's bytes */
-    for (int s = 1; s <= 16 && 2 * s <= nu; ++s) {
+    if (tiles >= 576) return 1;
+    for (int s = 1; s <= 16 && s <= nu; ++s) {
         if (nu % s) continue;
         best = s;
         if ((long)tiles * s >= want) break;
