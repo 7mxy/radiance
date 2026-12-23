@@ -372,8 +372,9 @@ __global__ __launch_bounds__(512) void r2d_ar_gather4_push_kernel(
   const int start = b * w;
   const int end = (start + w < n16) ? (start + w) : n16;
 
-  for (int step = 1; step <= 3; ++step) {
-    const int dst_rank = rank ^ step;
+  const int kOff[3] = {1, 3, 2};
+  for (int i = 0; i < 3; ++i) {
+    const int dst_rank = (rank + kOff[i]) & 3;
     const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
     int4* dst = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
     for (int k = start + tid; k < end; k += 512)
@@ -543,8 +544,9 @@ __global__ __launch_bounds__(512) void r2d_ar_gather4_pack_push_kernel(
   const int start = b * w;
   const int end = (start + w < tot16) ? (start + w) : tot16;
 
-  for (int step = 1; step <= 3; ++step) {
-    const int dst_rank = rank ^ step;
+  const int kOff[3] = {1, 3, 2};
+  for (int i = 0; i < 3; ++i) {
+    const int dst_rank = (rank + kOff[i]) & 3;
     const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
     int4* dst = peers.scratch[p] + ((size_t)parity * 4 + rank) * (size_t)slot_stride16;
     for (int s = 0; s < pk.nseg; ++s) {
