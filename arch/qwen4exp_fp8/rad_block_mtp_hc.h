@@ -138,6 +138,8 @@ struct MtpHcBlock {
     int     depth  = 0;    /* rounds this deployment runs; decides whether the carry is needed */
     int64_t ngroup = 0;    /* the pre-fc norm's groups: hc, one rsqrt per sub-stream */
     bool    q2     = false;
+    bool    pf_dhead = false;
+    rad_op  op_pf_dhead = 0;
     /* The 2-bit draft head's name. The plugin passes it to mtp_draft_head_q2 (which declares the
      * map) and declares the head's buffers if that returns true. */
     static const char* head_name(Names& nm) { return nm.f("mtp.draft_head.weight"); }
@@ -390,6 +392,8 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         const char* dhn = head_name(nm);
         RAD_ARCH_TRY(dhead.declare_weights(b, dhn, nm.f("mtp.draft_head.scale"),
                                            hrows, g.n_embd, dh_split, grp_layer(l)));
+        if (pf_dhead && g.world > 1 && rad_op_declared(b, "prefetch"))
+            op_pf_dhead = decl_prefetch(b, dhead.w_dh, (int64_t)16 << 20, 32);
         if (dh_shard && g.world == 6) {
             /* TP6's ragged vocabulary shards: this rank's rows of the draft head. */
             RAD_ARCH_TRY(rad_weight_shard_span(b, dhead.w_dh, g.vocab_off, g.vocab_off + g.n_vocab));
@@ -671,6 +675,8 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
     hc_mlp.read_pieces(c, L);
     mlp.step_rows(c, L);
     const bool fuse_mlp_mix = (!tap_history && mixer.gwread_ar_takes(hc_mlp, L, 0));
+    if (r < 0 && !tap_history && !hist_only && L > 0 && q2 && op_pf_dhead)
+        prefetch_beside(c, op_pf_dhead, dhead.w_dh, 1);
     if (!fuse_mlp_mix) hc_mlp.write(c, L, 0, L);
 
     if (tap_history) {
