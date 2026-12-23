@@ -1926,7 +1926,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The next connection's down mixing matrix, read beside the feed-forward write's gather
          * and all-reduce, which leaves memory idle longest. */
         for (Layer& lay : m.layers)
-            lay.hc_mix.op_pf_down = decl_prefetch(b, lay.hc_mix.w_down, (int64_t)8 << 20);
+            lay.hc_mix.op_pf_down = decl_prefetch(b, lay.hc_mix.w_down, (int64_t)8 << 20,
+                                                  kPrefetchBlocksVerify);
     }
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
