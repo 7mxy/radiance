@@ -61,7 +61,9 @@ template <uint32_t TB>
 __device__ __forceinline__ uint4 lm_codes16(const uint8_t* __restrict__ row, uint32_t c,
                                             const uint32_t (&tv)[16]) {
     if constexpr (TB == 0) {
-        return *(const uint4*)(row + c);
+        typedef uint32_t lm_u32x4 __attribute__((ext_vector_type(4)));
+        const lm_u32x4 v = __builtin_nontemporal_load((const lm_u32x4*)(row + c));
+        return make_uint4(v[0], v[1], v[2], v[3]);
     } else {
         /* 2*TB bytes from offset 2*TB*(c/16), read from the dword-aligned window over them */
         constexpr uint32_t ND = (2u * TB + 3u + 3u) / 4u;
@@ -420,7 +422,7 @@ __global__ void __launch_bounds__(32 * R2D_LG_W * MH) logits_wmma_kernel(const u
             for (int rm = 0; rm < RM; ++rm)
 #pragma unroll
                 for (int rn = 0; rn < RN; ++rn) tmp[rm][rn] = 0.f;
-#pragma unroll 4
+#pragma unroll 1
             for (int u = 0; u < 16; ++u) {
                 u32x4 b[RN];
 #pragma unroll
