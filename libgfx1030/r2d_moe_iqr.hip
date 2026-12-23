@@ -332,11 +332,28 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
         const uint32_t rN = r0 + kRows < T ? r0 + kRows : T;
         if (wave == 0u) {
             uint32_t cv[NPT + 1];
+            if (n_expert == kMaxExpert && NPT == 16u) {
+                typedef uint32_t u32x4_a4 __attribute__((ext_vector_type(4), aligned(4)));
+                const uint32_t base = lane * NPT;
+                const u32x4_a4* op = (const u32x4_a4*)(off + base);
+                const u32x4_a4 g0 = op[0], g1 = op[1], g2 = op[2], g3 = op[3];
+                const uint32_t o16 = (uint32_t)off[base + 16u];
+                const uint32_t raw[17] = {
+                    g0[0], g0[1], g0[2], g0[3], g1[0], g1[1], g1[2], g1[3],
+                    g2[0], g2[1], g2[2], g2[3], g3[0], g3[1], g3[2], g3[3], o16
+                };
 #pragma unroll
-            for (uint32_t k = 0; k <= NPT; ++k) {
-                const uint32_t x = lane * NPT + k;
-                const uint32_t o = (uint32_t)off[x < n_expert ? x : n_expert];
-                cv[k] = o < r0 ? r0 : o > rN ? rN : o;
+                for (uint32_t k = 0; k <= NPT; ++k) {
+                    const uint32_t o = raw[k];
+                    cv[k] = o < r0 ? r0 : o > rN ? rN : o;
+                }
+            } else {
+#pragma unroll
+                for (uint32_t k = 0; k <= NPT; ++k) {
+                    const uint32_t x = lane * NPT + k;
+                    const uint32_t o = (uint32_t)off[x < n_expert ? x : n_expert];
+                    cv[k] = o < r0 ? r0 : o > rN ? rN : o;
+                }
             }
             uint32_t pm = 0;
 #pragma unroll
@@ -357,10 +374,9 @@ __device__ __forceinline__ void moe_iqr_body(R2D_MOEIQR_PARAMS) {
                     bits = up ? bits >> h : bits;
                 }
                 const uint32_t ex = lane * NPT + pos;
-                const uint32_t oa = (uint32_t)off[ex], ob = (uint32_t)off[ex + 1];
                 s_sel[0] = ex;
-                s_sel[1] = oa > r0 ? oa : r0;
-                s_sel[2] = ob < rN ? ob : rN;
+                s_sel[1] = cv[pos];
+                s_sel[2] = cv[pos + 1];
             }
         }
         lds_barrier();
