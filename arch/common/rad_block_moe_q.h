@@ -234,6 +234,9 @@ struct MoeQ {
         int     swiglu_quant = 0;
         /* A shared arm without its sigmoid gate: the gate plane is filled with 1. */
         int     shared_ungated = 0;
+        /* Set by an architecture that calls shared_pass(..., add_to_x=true) so declare() registers
+         * the scale_rows op used to fold the split shared output into the residual input. */
+        bool    allow_shared_split = false;
         /* The caller may fill the ungated arm's ones plane once for the whole step, rather than
          * each layer/pass filling the same plane again. */
         int     shared_one_external = 0;
@@ -2382,7 +2385,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     } else {
         dn_strip_ok = false;
     }
-    if (gfold && rad_op_declared(b, "scale_rows")) {
+    if (c.allow_shared_split && gfold && rad_op_declared(b, "scale_rows")) {
         op_scale_rows = rw(b, RAD_OP(b, "scale_rows",
                                      RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
                                                 RAD_STR("dtype", g.dtype),
