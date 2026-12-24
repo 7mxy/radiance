@@ -2457,11 +2457,12 @@ int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     }
     const long long col_off = r2d_geti_or(a, "col_off", 0);
     const long long col_n   = r2d_geti_or(a, "col_n", 0);
+    if (col_off < 0 || col_n < 0) return R2D_NO(RAD_E_SHAPE);
     const bool stripped = (col_n > 0 || col_off != 0);
     if (stripped) {
         if constexpr (W4 != 2) return R2D_NO(RAD_E_UNSUPPORTED);
-        if (ncls != 4 || parts != 1 || col_off < 0 || col_n <= 0 ||
-            (col_off % 128) != 0 || (col_n % 128) != 0 || col_off + col_n > N)
+        if (ncls != 4 || parts != 1 || col_n <= 0 ||
+            (col_off % 128) != 0 || (col_n % 128) != 0 || col_n > N || col_off > N - col_n)
             return R2D_NO(RAD_E_SHAPE);
     }
     if (Aq->dtype != (ai8 ? RAD_I8 : RAD_F8E4M3) || As->dtype != RAD_F32 ||

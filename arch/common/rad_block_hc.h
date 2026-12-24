@@ -577,7 +577,7 @@ inline int HyperConn::declare_gwread_ar(RadBuilder* b, rad_buf inj_prev_, int64_
                               wts, n_wts);
     if (op_gwread_ar) {
         const rad_buf rd[8] = { w.h, inj_prev_, w.x.x, gs.ye, gs.ew, gs.sorted, gs.sh, gs.sg };
-        rad_buf wr[6];
+        rad_buf wr[7];
         int n_wr_ = 0;
         wr[n_wr_++] = w.x.x;
         if (c.inject) wr[n_wr_++] = w.inj;

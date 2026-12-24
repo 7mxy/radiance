@@ -645,7 +645,7 @@ void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint
     if constexpr (CH::on) r2d_chain_wait();
     if (done_flag &&
         __builtin_amdgcn_readfirstlane(
-            __hip_atomic_load(done_flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) != 0u) {
+            __hip_atomic_load(done_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) != 0u) {
         if constexpr (CH::on) r2d_chain_done();
         return;
     }
@@ -1295,7 +1295,6 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
         if (g.instance && iqr_wcache_enabled()) {
             auto* inst = static_cast<IqrWCacheInst*>(g.instance);
             const IqrWCacheKey key{ c.W, c.S, N, (uint32_t)g.K, g.word };
-            void* sync_stream = nullptr;
             {
                 std::lock_guard<std::mutex> lk(inst->mu);
                 auto it = inst->map.find(key);
@@ -1303,8 +1302,11 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                     cached_w = it->second.ptr;
                     cached_flag = it->second.done_flag;
                     if (!it->second.host_synced && it->second.first_stream != (void*)stream) {
-                        sync_stream = it->second.first_stream;
-                        it->second.host_synced = true;
+                        /* Sync under inst->mu so concurrent streams wait until the first
+                         * writer finishes, and avoid dereferencing a possibly destroyed
+                         * stream handle (or skipping nullptr default stream). */
+                        if (hipDeviceSynchronize() == hipSuccess)
+                            it->second.host_synced = true;
                     }
                 } else {
                     const size_t w_bytes_aligned = align256((size_t)N * (size_t)g.K);
@@ -1333,7 +1335,6 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                     }
                 }
             }
-            if (sync_stream) (void)hipStreamSynchronize((hipStream_t)sync_stream);
         }
         if (cached_w) {
             int8_t* w_i8 = cached_w;

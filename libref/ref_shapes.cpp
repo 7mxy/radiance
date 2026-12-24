@@ -2212,7 +2212,11 @@ static int moe_gemm_q_classes(const RadParam* p, int n_p, int operand, const cha
     cls(0);
     o.idx_u({ M * k }, M * k).t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);
     for (int q = 1; q < ncls; ++q) cls(q);
+    const int64_t col_off = GD("col_off", 0);
     const int64_t col_n = GD("col_n", 0);
+    if (col_off < 0 || col_n < 0 || (col_n == 0 && col_off != 0) ||
+        (col_n > 0 && (col_n > N || col_off > N - col_n)))
+        return RAD_E_UNSUPPORTED;
     const int64_t N_out = col_n > 0 ? col_n : N;
     return o.t(D, { M * k, N_out }).skip().finish(op, operand, out);
 }
@@ -2295,7 +2299,11 @@ SHAPE_FN(moe_gemm_w4a4) { return moe_gemm_w4_shape(p, n_p, operand, (uint32_t)RA
 SHAPE_FN(moe_gather) {
     const int64_t M = G("M"), n = G("n"), k = G("top_k");
     if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t col_off = GD("col_off", 0);
     const int64_t col_n = GD("col_n", 0);
+    if (col_off < 0 || col_n < 0 || (col_n == 0 && col_off != 0) ||
+        (col_n > 0 && (col_n > n || col_off > n - col_n)))
+        return RAD_E_UNSUPPORTED;
     const int64_t ye_n = col_n > 0 ? col_n : n;
     const uint32_t D = act_dt(p, n_p);
     Opd o;
@@ -2672,9 +2680,10 @@ SHAPE_FN(all_gather_pack) {
         char nk[8] = { 'n', (char)('0' + i), 0 };
         char dk[8] = { 'd', (char)('0' + i), 0 };
         const int64_t ni = GD(nk, numel);
+        if (ni <= 0) return RAD_E_UNSUPPORTED;
         const char* ds = rad_param_gets(p, n_p, dk, nullptr);
         uint32_t dt = ds ? rad_dtype_parse(ds) : D;
-        if (dt == 0) dt = D;
+        if (dt == 0) return RAD_E_UNSUPPORTED;
         o.t(dt, { ni }).t(dt, { ni * W });
     }
     return o.finish("all_gather_pack", operand, out);

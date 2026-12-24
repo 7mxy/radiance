@@ -827,7 +827,7 @@ int ref_moe_gather(const RadArgs* a, RadStream) {
     const int64_t col_off = p_int(a, "col_off", 0);
     const int64_t col_n = p_int(a, "col_n", 0);
     if (n <= 0 || top_k <= 0 || col_off < 0 || col_n < 0) return RAD_E_SHAPE;
-    if (col_n > 0 && col_off + col_n > n) return RAD_E_SHAPE;
+    if (col_n > 0 && (col_n > n || col_off > n - col_n)) return RAD_E_SHAPE;
     if (col_n == 0 && col_off != 0) return RAD_E_SHAPE;
     const int64_t eff_n = col_n > 0 ? col_n : n;
     const int64_t M = numel(Y) / n;

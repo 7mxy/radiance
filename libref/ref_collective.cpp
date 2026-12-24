@@ -243,6 +243,7 @@ int64_t ref_ar_reduce_scatter_scratch(const RadArgs* a) {
     const int64_t ws = p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
     if (ws <= 1) return 0;
     const int64_t nel = p_int(a, "numel", a->n_t > 0 ? numel(&a->t[0]) : 0);
+    if (nel <= 0) return 0;
     return (nel / ws) * (int64_t)sizeof(float);
 }
 

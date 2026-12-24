@@ -1030,11 +1030,14 @@ extern "C" int r2d_shape_ar_reduce_scatter(const RadParam* p, int n_p, int opera
 
 extern "C" int r2d_shape_all_gather_pack(const RadParam* p, int n_p, int operand,
                                          RadOpdDesc* out) {
+    if (!out) return RAD_E_INVAL;
     const int64_t numel = pi(p, n_p, "numel");
     const int64_t nseg  = pi(p, n_p, "n_seg", 1);
     const int64_t world = pi(p, n_p, "world_size");
-    if (numel <= 0 || world <= 0 || nseg < 1 || nseg > 6 || operand < 0 || operand >= 2 * (int)nseg)
+    if (numel <= 0 || world <= 0 || nseg < 1 || nseg > 6)
         return RAD_E_UNSUPPORTED;
+    if (operand < 0 || operand >= 12) return RAD_E_SHAPE;
+    if (operand >= 2 * (int)nseg) { *out = opd_none(); return RAD_OK; }
     const uint32_t dflt_dt = dt_act(p, n_p, "dtype");
     static const char* const kN[6] = { "n0", "n1", "n2", "n3", "n4", "n5" };
     static const char* const kD[6] = { "d0", "d1", "d2", "d3", "d4", "d5" };
@@ -1419,7 +1422,11 @@ static int moe_gemm_q_mod4_shape(const RadParam* p, int n_p, int operand, RadOpd
         return opd((uint32_t)RAD_BF16, nq[q], i8 ? Nc[q] : (Nc[q] + g - 1) / g,
                    (Kc[q] + g - 1) / g);
     };
-    const int64_t col_n = pi(p, n_p, "col_n", 0);
+    const int64_t col_off = pi(p, n_p, "col_off", 0);
+    const int64_t col_n   = pi(p, n_p, "col_n", 0);
+    if (col_off < 0 || col_n < 0 || (col_n == 0 && col_off != 0) ||
+        (col_n > 0 && (col_n > N || col_off > N - col_n)))
+        return RAD_E_UNSUPPORTED;
     const int64_t N_out = col_n > 0 ? col_n : N;
     const RadOpdDesc l[] = {
         opd(C, AR, K),                                    /* a -- see `a_order` */
@@ -1446,7 +1453,11 @@ extern "C" int r2d_shape_moe_gather(const RadParam* p, int n_p, int operand, Rad
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
     const int64_t k = pi(p, n_p, "top_k");
     if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
-    const int64_t col_n = pi(p, n_p, "col_n", 0);
+    const int64_t col_off = pi(p, n_p, "col_off", 0);
+    const int64_t col_n   = pi(p, n_p, "col_n", 0);
+    if (col_off < 0 || col_n < 0 || (col_n == 0 && col_off != 0) ||
+        (col_n > 0 && (col_n > n || col_off > n - col_n)))
+        return RAD_E_UNSUPPORTED;
     const int64_t ye_n = col_n > 0 ? col_n : n;
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = {

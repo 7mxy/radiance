@@ -7485,14 +7485,16 @@ extern "C" int rad_kernel_collective(int i) {
     if (!k || !k->init) return 0;
     const bool coll = host_init_for(k->init) != nullptr || k->init == r2d_rad_ar_host_init ||
                       k->init == r2d_rad_ar_ln_host_init || k->init == r2d_rad_ar_hc_wide_host_init ||
-                      k->init == r2d_rad_ar_mhc_wide_host_init || k->init == r2d_rad_hc_wread_init;
+                      k->init == r2d_rad_ar_mhc_wide_host_init || k->init == r2d_rad_hc_wread_init ||
+                      k->init == r2d_rad_ar_coarse_init;
     if (!coll) return 0;
     /* The rows that end the engine's link hold themselves, through `link_gate`, as soon as the
      * peers' pushes have landed over P2P (RAD_LINK_ENDED); through the host mailbox they leave it
      * to the engine (`in->host` keeps `early` 0, so the launch returns RAD_OK and the barrier
      * release stands).
      *
-     * Invariant: a launch joins this list only if its device kernel calls r2d_ar_link_landed on
+     * Invariant: a launch joins this list only if its device kernel calls r2d_ar_link_landed (or
+     * an inlined 1-block coarse barrier helper performing the same odd-gate decrement) on
      * every path after its last handshake. A row answering 2 whose kernel does not decrement
      * leaves the gate odd, and every yielding DMA list on that card waits forever. The one-shot
      * family releases after its single handshake, the two-shot family after its second (its

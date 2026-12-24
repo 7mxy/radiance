@@ -526,11 +526,22 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
         const int64_t ng = scale_groups(g.n_embd);
         const int64_t end_pad = p_r0[n_p - 1] + p_rn_pad[n_p - 1];
         if (end_pad > T) {
-            rad_memset_async((char*)rad_buf_ptr(c, w.e) + (size_t)T * (size_t)g.n_embd * 2,
-                             0, (size_t)(end_pad - T) * (size_t)g.n_embd * 2, rad_stream(c));
-            if (!sp_h_direct)
-                rad_memset_async((char*)rad_buf_ptr(c, w.hin) + (size_t)T * (size_t)HN * 2,
-                                 0, (size_t)(end_pad - T) * (size_t)HN * 2, rad_stream(c));
+            void* pe = rad_buf_ptr(c, w.e);
+            if (!pe || rad_memset_async((char*)pe + (size_t)T * (size_t)g.n_embd * 2,
+                                        0, (size_t)(end_pad - T) * (size_t)g.n_embd * 2,
+                                        rad_stream(c)) != RAD_OK) {
+                rad_step_fail(c, "MTP SP-HC tail-pad memset failed on w.e");
+                return;
+            }
+            if (!sp_h_direct) {
+                void* ph = rad_buf_ptr(c, w.hin);
+                if (!ph || rad_memset_async((char*)ph + (size_t)T * (size_t)HN * 2,
+                                            0, (size_t)(end_pad - T) * (size_t)HN * 2,
+                                            rad_stream(c)) != RAD_OK) {
+                    rad_step_fail(c, "MTP SP-HC tail-pad memset failed on w.hin");
+                    return;
+                }
+            }
         }
 
         auto on1 = [&](bool behind0, auto&& issue) {
@@ -609,7 +620,7 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
                     RAD_W(w_pre_h), RAD_W(w_pre_e), RAD_W(w_fc_h), RAD_W(w_fc_e),
                     brow_slice(w.hw, T - 1, 1, HN));
         hc_attn.read_sp(c, T - 1, 1, sp_x, sp_q8, sp_s8, 0);
-        qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch), qsa_rem_cu);
+        qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch), true, 0, qsa_rem_cu);
         attn.step(c, batch);
         hc_attn.write(c, T, T - 1, 1);
         sp_attn_done = true;
@@ -657,7 +668,7 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
 
         /* The indexer runs first because the attention reads its selection; `w.h` is already final,
          * written by the connection above. */
-        qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch), qsa_rem_cu);
+        qsa.step(c, attn.w.h, batch, qsa_win_cu, attn.qsa_use(batch), true, 0, qsa_rem_cu);
         attn.step(c, batch);
 
         hc_attn.write(c, T, 0, T);

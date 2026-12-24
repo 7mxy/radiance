@@ -1573,7 +1573,7 @@ __global__ __launch_bounds__(256) void hcf_plane_pair_i8_kernel(
     int HN, int lr, long pd, int nup_blk, uint32_t* __restrict__ done_flag = nullptr) {
     if (done_flag &&
         __builtin_amdgcn_readfirstlane(
-            __hip_atomic_load(done_flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) != 0u)
+            __hip_atomic_load(done_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) != 0u)
         return;
     const int b = (int)blockIdx.x;
     const int tid = threadIdx.x;
@@ -3977,7 +3977,6 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             if (a->instance && hc_wcache_enabled()) {
                 auto* inst = static_cast<HcWCacheInst*>(a->instance);
                 const HcWCacheKey key{ upp, dp, (int)HN, (int)lr };
-                void* sync_stream = nullptr;
                 {
                     std::lock_guard<std::mutex> lk(inst->mu);
                     auto it = inst->map.find(key);
@@ -3988,8 +3987,11 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                         pf_Wdn_s  = it->second.wdn_s;
                         done_flag = it->second.done_flag;
                         if (!it->second.host_synced && it->second.first_stream != (void*)st) {
-                            sync_stream = it->second.first_stream;
-                            it->second.host_synced = true;
+                            /* Sync under inst->mu so concurrent streams wait until the first
+                             * writer finishes, and avoid dereferencing a possibly destroyed
+                             * stream handle (or skipping nullptr default stream). */
+                            if (hipDeviceSynchronize() == hipSuccess)
+                                it->second.host_synced = true;
                         }
                     } else {
                         size_t woff = 0;
@@ -4041,7 +4043,6 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
                         }
                     }
                 }
-                if (sync_stream) (void)hipStreamSynchronize((hipStream_t)sync_stream);
             }
 
             size_t off = 0;

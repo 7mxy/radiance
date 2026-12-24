@@ -1037,6 +1037,7 @@ extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
     if (!in || in->world != 4 || in->host || in->my_scratch_coarse == 0)
         return R2D_NO(RAD_E_STATE);
     long inp_ptrs[6]{}, out_ptrs[6]{}, nbytes_arr[6]{};
+    uintptr_t ip_a[6]{}, op_a[6]{}, nb_a[6]{};
     long tot_bytes = 0;
     for (int k = 0; k < nseg; ++k) {
         const RadTensor* xi = r2d_opt(a, 2 * k);
@@ -1052,11 +1053,18 @@ extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
         const bool self_in_place = (op + (uintptr_t)in->rank * (uintptr_t)nb_in == ip);
         if (!self_in_place && ip < op + (uintptr_t)nb_out && op < ip + (uintptr_t)nb_in)
             return R2D_NO(RAD_E_INVAL);
+        ip_a[k]       = ip;
+        op_a[k]       = op;
+        nb_a[k]       = (uintptr_t)nb_in;
         inp_ptrs[k]   = r2d_addr(xi);
         out_ptrs[k]   = r2d_addr(yi);
         nbytes_arr[k] = nb_in;
         tot_bytes    += nb_in;
     }
+    for (int i = 0; i < nseg; ++i)
+        for (int j = 0; j < nseg; ++j)
+            if (i != j && ip_a[j] < op_a[i] + 4 * nb_a[i] && op_a[i] < ip_a[j] + nb_a[j])
+                return R2D_NO(RAD_E_INVAL);
     if (tot_bytes / 16 > in->slot16) return R2D_NO(RAD_E_SCRATCH);
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;
@@ -1088,6 +1096,10 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
     if (n <= 0 || (n % 256) != 0 || (long)r2d_numel(y) != n / 4) return R2D_NO(RAD_E_SHAPE);
     if (n > in->max_numel) return R2D_NO(RAD_E_SHAPE);
     if (!r2d_aligned(x->data, 16) || !r2d_aligned(y->data, 16)) return R2D_NO(RAD_E_ALIGN);
+    const uintptr_t xp = (uintptr_t)x->data;
+    const uintptr_t yp = (uintptr_t)y->data;
+    if (xp < yp + (uintptr_t)(n / 4) * 2 && yp < xp + (uintptr_t)n * 2)
+        return R2D_NO(RAD_E_INVAL);
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
