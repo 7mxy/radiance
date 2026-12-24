@@ -7666,9 +7666,12 @@ static void i8a8_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N
  * back through the hooks' inverse. The forms are r2d_iqr.h's: kind 2 a u6 code under a u6 zero, 3 a
  * uB table, 4 a uB code a V-vector, 5 a trellis of 2^L states over runs of 256 rows (`rb` rows a
  * scale on libquant's tcq_rb grid), `two` E4M3 scales under one f32, `rot` the fwht128 forms. */
-struct IqrCase { int kind, B, V, L, rb; bool two, rot; bool rowf = false; };
+struct IqrCase { int kind, B, V, L, rb; bool two, rot; bool rowf = false; int64_t run = 256; };
 
-static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t N, int64_t K) {
+static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t N, int64_t K,
+                          int64_t w_rows = 0, int64_t w_row = 0) {
+    const int64_t wN = w_rows > 0 ? w_rows : N;
+    const bool shifted = wN != N || w_row != 0;
     const char* row = M <= 64 ? "gemm_iqr_nt_m64" : "gemm_iqr_tiled";
     const char* ref = M <= 64 ? "gemm_i8a8_nt_m16"
                     : f.rb >= 32 ? "gemm_i8a8_rb32_tiled"
@@ -7677,13 +7680,14 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     static const char* kKind[] = { "", "signed", "zero", "table", "grid", "trellis", "trellis-mad" };
     const bool tr = f.kind == 5 || f.kind == 6;   /* 6: the computed trellis (tcq_code=mad) */
     char nm[200];
-    std::snprintf(nm, sizeof nm, "%s %s B=%d%s%s%s M=%lld N=%lld K=%lld", row,
+    std::snprintf(nm, sizeof nm, "%s %s B=%d%s%s%s M=%lld N=%lld K=%lld%s", row,
                   kKind[f.kind], f.B,
                   f.kind == 4 ? (" V=" + std::to_string(f.V)).c_str()
                   : tr ? (" L=" + std::to_string(f.L)).c_str() : "",
                   f.rb > 1 ? (" rb=" + std::to_string(f.rb)).c_str() : "",
                   f.rowf ? " row-f32" : f.two ? " e4m3" : "",
-                  (long long)M, (long long)N, (long long)K);
+                  (long long)M, (long long)N, (long long)K,
+                  shifted ? (" rows=" + std::to_string(wN) + " off=" + std::to_string(w_row)).c_str() : "");
     const RadKernelInfo* r = find(pl, row);
     const RadKernelInfo* ri = find(pl, ref);
     if (!r || !ri || !r->layout || !r->relayout || !ri->layout || !ri->relayout) {
@@ -7710,7 +7714,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
         else rad_enc_add_plane(&p.enc, "scale", f.two ? RAD_F8E4M3 : RAD_BF16, 1, 128);
         if (f.two && !f.rowf) rad_enc_add_plane(&p.enc, "scale.1", RAD_F32, 0, 0);
         const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << f.L, 1);
-        p.enc.plane[t].block[0] = 256;
+        p.enc.plane[t].block[0] = f.run;
         p.enc.plane[t].block[1] = f.rb > 1 ? f.rb : 0;
         if (f.kind == 6) rad_enc_add_table(&p.enc, "trellis.mad", RAD_U32, 2, 1);
         if (f.rowf) rad_enc_add_plane(&p.enc, "scale.col", RAD_F32, 0, 128);
@@ -7726,17 +7730,17 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
         }
     }
     if (f.rot) rad_enc_copy_str(p.enc.transform, "fwht128");
-    p.size(N, K);
+    p.size(wN, K);
     const int ic = p.find("codes"), is = p.find("scale"), is2 = p.find("scale.1");
     const int ia = tr ? p.find("trellis") : f.kind == 4 ? p.find("grid")
                  : f.kind == 3 ? p.find("table") : f.kind == 2 ? p.find("zero") : -1;
     const int64_t cols = f.kind == 4 ? K / f.V : K;
-    for (int64_t n = 0; n < N; ++n)
+    for (int64_t n = 0; n < wN; ++n)
         for (int64_t c = 0; c < cols; ++c)
             rad_store_bits(p.data[(size_t)ic].data() + n * p.row_bytes(ic), f.B, c,
                            (uint32_t)(rnd() & ((1ull << f.B) - 1)));
     if (f.kind == 2)
-        for (int64_t n = 0; n < N; ++n)
+        for (int64_t n = 0; n < wN; ++n)
             for (int64_t g = 0; g < nkb; ++g)
                 rad_store_bits(p.data[(size_t)ia].data() + n * p.row_bytes(ia), 6, g,
                                (uint32_t)(24 + rnd() % 17));
@@ -7756,16 +7760,16 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     }
     /* kRowF32: a row's scale of 7 significant bits times a block's power of two, whose product a
      * bf16 holds exactly, so the int8 row reads the same scales */
-    std::vector<float> rsv((size_t)N), cfv((size_t)nkb);
+    std::vector<float> rsv((size_t)wN), cfv((size_t)nkb);
     if (f.rowf) {
-        for (int64_t n = 0; n < N; ++n)
+        for (int64_t n = 0; n < wN; ++n)
             rsv[(size_t)n] = std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -9 - (int)(rnd() % 4));
         for (int64_t g = 0; g < nkb; ++g) cfv[(size_t)g] = std::ldexp(1.0f, (int)(rnd() % 4) - 1);
-        for (int64_t n = 0; n < N; ++n) ((float*)p.data[(size_t)is].data())[n] = rsv[(size_t)n];
+        for (int64_t n = 0; n < wN; ++n) ((float*)p.data[(size_t)is].data())[n] = rsv[(size_t)n];
         float* cfp = (float*)p.data[(size_t)p.find("scale.col")].data();
         for (int64_t g = 0; g < nkb; ++g) cfp[g] = cfv[(size_t)g];
     }
-    for (int64_t n = 0; n < N && !f.rowf; ++n)
+    for (int64_t n = 0; n < wN && !f.rowf; ++n)
         for (int64_t g = 0; g < nkb; ++g) {
             if (f.two) p.data[(size_t)is][(size_t)(n * nkb + g)] = (uint8_t)(0x30 + rnd() % 0x28);
             else rad_store_f32(p.data[(size_t)is].data(), RAD_BF16, n * nkb + g,
@@ -7790,10 +7794,10 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
         return (uint16_t)(u >> 16);
     };
     /* Both per (row, 128-group), tabulated once: the decode below reads them for every value. */
-    std::vector<uint16_t> own_v((size_t)(N * nkb)), blk_v((size_t)(N * nkb));
-    for (int64_t n = 0; n < N; ++n)
+    std::vector<uint16_t> own_v((size_t)(wN * nkb)), blk_v((size_t)(wN * nkb));
+    for (int64_t n = 0; n < wN; ++n)
         for (int64_t g = 0; g < nkb; ++g) own_v[(size_t)(n * nkb + g)] = own(n, g);
-    for (int64_t n = 0; n < N; ++n)
+    for (int64_t n = 0; n < wN; ++n)
         for (int64_t g = 0; g < nkb; ++g) {
             uint16_t m = own_v[(size_t)(n * nkb + g)];
             if (f.rb > 1) {
@@ -7818,24 +7822,25 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     auto decode_rows = [&](int64_t n0, int64_t n1) {
         std::vector<const uint8_t*> win((size_t)C);
         for (int64_t n = n0; n < n1; ++n) {
+            const int64_t sn = w_row + n;
             for (int q = 0; q < C && tr; ++q) {
-                const int64_t rr = n / 256 * 256 + (n % 256 - q + 256) % 256;
+                const int64_t rr = sn / f.run * f.run + (sn % f.run - q + f.run) % f.run;
                 win[(size_t)q] = p.data[(size_t)ic].data() + rr * p.row_bytes(ic);
             }
             for (int64_t k = 0; k < K; ++k) {
                 int v = 0;
-                if (f.kind == 3) v = aux[code(n, k)];
-                else if (f.kind == 4) v = aux[code(n, k / f.V) * f.V + k % f.V];
+                if (f.kind == 3) v = aux[code(sn, k)];
+                else if (f.kind == 4) v = aux[code(sn, k / f.V) * f.V + k % f.V];
                 else if (f.kind == 2)
-                    v = (int)code(n, k) - (int)rad_load_bits(p.data[(size_t)ia].data() + n * p.row_bytes(ia), 6, k / 128);
+                    v = (int)code(sn, k) - (int)rad_load_bits(p.data[(size_t)ia].data() + sn * p.row_bytes(ia), 6, k / 128);
                 else {
                     uint32_t st = 0;
                     for (int q = C - 1; q >= 0; --q)
                         st = ((st << f.B) | rad_load_bits(win[(size_t)q], f.B, k)) & ((1u << f.L) - 1u);
                     v = aux[st];
                     if (f.rb > 1) {
-                        const uint32_t bo = (uint32_t)own_v[(size_t)(n * nkb + k / 128)] << 16,
-                                       bb = (uint32_t)blk_v[(size_t)(n * nkb + k / 128)] << 16;
+                        const uint32_t bo = (uint32_t)own_v[(size_t)(sn * nkb + k / 128)] << 16,
+                                       bb = (uint32_t)blk_v[(size_t)(sn * nkb + k / 128)] << 16;
                         float so, sb;
                         std::memcpy(&so, &bo, 4);
                         std::memcpy(&sb, &bb, 4);
@@ -7857,10 +7862,11 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     }
     for (int64_t n = 0; n < N; ++n)
         for (int64_t g = 0; g < nkb; ++g)
-            ((uint16_t*)pi.data[1].data())[n * nkb + g] = blk(n, g);
+            ((uint16_t*)pi.data[1].data())[n * nkb + g] = blk(w_row + n, g);
 
     const char* dt = f.rot ? "i8a8h" : "i8a8";
     std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", dt) };
+    if (shifted) { lp.push_back(PI("w_rows", wN)); lp.push_back(PI("w_row", w_row)); }
     std::vector<uint8_t> wq, wsc, iq, isc;
     RadLayout lw, ls;
     const bool aux_view = f.kind != 1;
@@ -7884,7 +7890,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
                            : f.two ? restores(r, lp, 3, p, { "scale", "scale.1" }, wsc, &why)
                                  : restores(r, lp, 3, p, { "scale" }, wsc, &why));
         ok((std::string(nm) + ": the stored planes invert").c_str(), back, why);
-        const int64_t want = (f.kind == 4 ? N * K / f.V : N * K) * f.B / 8;
+        const int64_t want = (f.kind == 4 ? wN * K / f.V : wN * K) * f.B / 8;
         ok((std::string(nm) + ": VRAM holds the codes' bits").c_str(),
            lw.bytes >= want && lw.bytes <= want + 1024 + (f.kind == 2 ? N * nkb : 0) + ((int64_t)1 << f.L) + 32768,
            "weight " + std::to_string(lw.bytes) + " B for " + std::to_string(want) + " B of codes");
@@ -7928,9 +7934,11 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     };
     std::vector<RadParam> gp = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128), PS("dtype", dt) };
     if (f.rb > 1) gp.push_back(PI("w_rb", f.rb));
+    std::vector<RadParam> gq = gp;
+    if (shifted) { gq.push_back(PI("w_rows", wN)); gq.push_back(PI("w_row", w_row)); }
     std::vector<RadTensor> tq = {
-        T(d_a, RAD_I8, { M, K }), T(d_as, RAD_F32, { M, nkb }), T(d_w, lw.dtype, { N, K }),
-        T(d_s, ls.dtype, { N, nkb }), T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }),
+        T(d_a, RAD_I8, { M, K }), T(d_as, RAD_F32, { M, nkb }), T(d_w, lw.dtype, { wN, K }),
+        T(d_s, ls.dtype, { wN, nkb }), T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }),
         T(nullptr, RAD_U8, { 1 }),
     };
     absent(tq[5]); absent(tq[6]);
@@ -7940,7 +7948,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
     ti[4] = T(d_yr, RAD_BF16, { M, N });
     /* The narrow IQR row splits K for 512 waves, the int8 tile for 128; the reference is pinned to
      * the IQR row's target so the two sum their partials in one order. */
-    const int rq = launch(r, tq, gp);
+    const int rq = launch(r, tq, gq);
     const int rr = launch(ri, ti, gp);
     if (rq != RAD_OK || rr != RAD_OK) {
         ok(nm, false, "rc " + std::to_string(rq) + " (int8 " + std::to_string(rr) + ")");
@@ -40022,6 +40030,300 @@ static void attn_vit_numeric(const Plugin& pl, const std::vector<int>& segs, int
     ok(nm.c_str(), unwritten == 0 && rel < 1e-2, d);
 }
 
+static void embed_attn_h64_numeric(const Plugin& pl, const std::vector<int>& segs, int msl,
+                                   int heads, int gqa, bool fused = false, bool odd_pitch = false,
+                                   int cu_stride = 1, bool large_cancel = false,
+                                   std::vector<uint16_t>* out = nullptr) {
+    if (!sel("embed_attn_h64_bf16")) return;
+    std::string nm = "embed_attn_h64_bf16 numeric segs";
+    for (int s : segs) nm += " " + std::to_string(s);
+    nm += " msl " + std::to_string(msl) + " H=" + std::to_string(heads) + " G=" + std::to_string(gqa);
+    if (fused) nm += " fused";
+    if (odd_pitch) nm += " odd_pitch";
+    if (cu_stride != 1) nm += " cus=" + std::to_string(cu_stride);
+    if (large_cancel) nm += " large_cancel";
+    const RadKernelInfo* r = find(pl, "embed_attn_h64_bf16");
+    if (!r) { ok(nm.c_str(), false, "row absent"); return; }
+    const int hd = 64, kvh = heads / gqa;
+    std::vector<int> cu = { 0 };
+    for (int s : segs) cu.push_back(cu.back() + s);
+    const int64_t total = cu.back(), qw = (int64_t)heads * hd, kw = (int64_t)kvh * hd;
+    std::vector<uint16_t> hq((size_t)(total * qw)), hk((size_t)(total * kw)), hv((size_t)(total * kw));
+    for (int64_t t = 0; t < total; ++t) {
+        for (int64_t j = 0; j < qw; ++j)
+            hq[(size_t)(t * qw + j)] = h_to_bf16((float)(((t * 7 + j * 13) % 61) - 30) * 0.05f);
+        for (int64_t j = 0; j < kw; ++j) {
+            hk[(size_t)(t * kw + j)] = h_to_bf16((float)(((t * 11 + j * 5) % 53) - 26) * 0.05f);
+            hv[(size_t)(t * kw + j)] = h_to_bf16((float)(((t * 3 + j * 17) % 47) - 23) * 0.1f);
+        }
+        if (large_cancel) {
+            for (int h = 0; h < heads; ++h) {
+                hq[(size_t)(t * qw + h * hd + 0)] = h_to_bf16(500.0f);
+                hq[(size_t)(t * qw + h * hd + 1)] = h_to_bf16(-498.0f);
+            }
+            for (int h = 0; h < kvh; ++h) {
+                hk[(size_t)(t * kw + h * hd + 0)] = h_to_bf16(498.0f);
+                hk[(size_t)(t * kw + h * hd + 1)] = h_to_bf16(500.0f);
+            }
+        }
+    }
+    const int64_t q_ld = fused ? (qw + 2 * kw) : (odd_pitch ? qw + 5 : qw);
+    const int64_t k_ld = fused ? (qw + 2 * kw) : (odd_pitch ? kw + 3 : kw);
+    const int64_t v_ld = fused ? (qw + 2 * kw) : (odd_pitch ? kw + 7 : kw);
+    const int64_t o_ld = odd_pitch ? qw + 1 : qw;
+    std::vector<int> hcu((size_t)(cu.size() * cu_stride), -999);
+    for (size_t i = 0; i < cu.size(); ++i) hcu[i * (size_t)cu_stride] = cu[i];
+
+    std::vector<RadTensor> ts(5);
+    ts[0] = T(nullptr, RAD_BF16, { total, qw }); ts[0].stride[0] = q_ld;
+    ts[1] = T(nullptr, RAD_BF16, { total, kw }); ts[1].stride[0] = k_ld;
+    ts[2] = T(nullptr, RAD_BF16, { total, kw }); ts[2].stride[0] = v_ld;
+    ts[3] = T(nullptr, RAD_I32,  { (int64_t)cu.size() }); ts[3].stride[0] = cu_stride;
+    ts[4] = T(nullptr, RAD_BF16, { total, qw }); ts[4].stride[0] = o_ld;
+
+    void *dq = nullptr, *dk = nullptr, *dv = nullptr, *dcu = nullptr, *do_ = nullptr, *dscr = nullptr;
+    if (fused) {
+        std::vector<uint16_t> hf((size_t)(total * q_ld), 0);
+        for (int64_t t = 0; t < total; ++t) {
+            std::memcpy(&hf[(size_t)(t * q_ld)], &hq[(size_t)(t * qw)], (size_t)qw * 2);
+            std::memcpy(&hf[(size_t)(t * q_ld + qw)], &hk[(size_t)(t * kw)], (size_t)kw * 2);
+            std::memcpy(&hf[(size_t)(t * q_ld + qw + kw)], &hv[(size_t)(t * kw)], (size_t)kw * 2);
+        }
+        dq = dalloc(hf.size() * 2);
+        if (!dq) { ok(nm.c_str(), false, "hipMalloc failed"); return; }
+        st_memcpy(dq, hf.data(), hf.size() * 2, hipMemcpyHostToDevice);
+        ts[0].data = dq;
+        ts[1].data = (void*)((uint16_t*)dq + qw);
+        ts[2].data = (void*)((uint16_t*)dq + qw + kw);
+    } else {
+        auto upload_2d = [&](const std::vector<uint16_t>& src, int64_t w, int64_t ld) -> void* {
+            std::vector<uint16_t> buf((size_t)(total * ld), 0);
+            for (int64_t t = 0; t < total; ++t)
+                std::memcpy(&buf[(size_t)(t * ld)], &src[(size_t)(t * w)], (size_t)w * 2);
+            void* p = dalloc(buf.size() * 2);
+            if (p) st_memcpy(p, buf.data(), buf.size() * 2, hipMemcpyHostToDevice);
+            return p;
+        };
+        dq = upload_2d(hq, qw, q_ld);
+        dk = upload_2d(hk, kw, k_ld);
+        dv = upload_2d(hv, kw, v_ld);
+        ts[0].data = dq; ts[1].data = dk; ts[2].data = dv;
+    }
+    dcu = dalloc(hcu.size() * 4);
+    std::vector<uint16_t> ho_buf((size_t)(total * o_ld), 0x7fc1);
+    do_ = dalloc(ho_buf.size() * 2);
+    dscr = dalloc(64);
+    if (!ts[0].data || !ts[1].data || !ts[2].data || !dcu || !do_ || !dscr) {
+        ok(nm.c_str(), false, "hipMalloc failed"); return;
+    }
+    st_memcpy(dcu, hcu.data(), hcu.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(do_, ho_buf.data(), ho_buf.size() * 2, hipMemcpyHostToDevice);
+    ts[3].data = dcu; ts[4].data = do_;
+
+    std::vector<RadParam> ps = { PI("M", total), PI("head_dim", hd), PI("gqa", gqa),
+                                 PI("causal", 0), PS("dtype", "bf16"), PI("max_seqlen", msl) };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.scratch = dscr; a.scratch_bytes = 64; a.world_size = 1;
+    const int rc = r->launch(&a, (RadStream) nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+        ok(nm.c_str(), false, "rc=" + std::to_string(rc));
+        return;
+    }
+    st_memcpy(ho_buf.data(), do_, ho_buf.size() * 2, hipMemcpyDeviceToHost);
+    if (out) {
+        out->resize((size_t)(total * qw));
+        for (int64_t t = 0; t < total; ++t)
+            std::memcpy(&(*out)[(size_t)(t * qw)], &ho_buf[(size_t)(t * o_ld)], (size_t)qw * 2);
+    }
+    const double scale = 1.0 / std::sqrt((double)hd);
+    double num = 0, den = 0;
+    int64_t unwritten = 0;
+    std::vector<double> sc;
+    for (size_t g = 0; g + 1 < cu.size(); ++g)
+        for (int h = 0; h < heads; ++h) {
+            const int kh = h / gqa;
+            for (int qi = cu[g]; qi < cu[g + 1]; ++qi) {
+                sc.assign((size_t)(cu[g + 1] - cu[g]), 0.0);
+                double mx = -1e300;
+                for (int kj = cu[g]; kj < cu[g + 1]; ++kj) {
+                    double dot = 0;
+                    for (int c = 0; c < hd; ++c)
+                        dot += (double)h_bf16(hq[(size_t)(qi * qw + h * hd + c)]) *
+                               (double)h_bf16(hk[(size_t)(kj * kw + kh * hd + c)]);
+                    sc[(size_t)(kj - cu[g])] = dot * scale;
+                    mx = std::max(mx, dot * scale);
+                }
+                double l = 0;
+                for (double& x : sc) { x = std::exp(x - mx); l += x; }
+                for (int c = 0; c < hd; ++c) {
+                    double ref = 0;
+                    for (int kj = cu[g]; kj < cu[g + 1]; ++kj)
+                        ref += sc[(size_t)(kj - cu[g])] * (double)h_bf16(hv[(size_t)(kj * kw + kh * hd + c)]);
+                    ref /= l;
+                    const uint16_t gb = ho_buf[(size_t)(qi * o_ld + h * hd + c)];
+                    if (gb == 0x7fc1) { ++unwritten; continue; }
+                    const double got = (double)h_bf16(gb);
+                    num += (got - ref) * (got - ref);
+                    den += ref * ref;
+                }
+            }
+        }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[96];
+    std::snprintf(d, sizeof d, "rel_l2 %.3e, unwritten %lld", rel, (long long)unwritten);
+    ok(nm.c_str(), unwritten == 0 && rel < 1e-2, d);
+}
+
+static void embed_attn_h128_numeric(const Plugin& pl, const std::vector<int>& segs, int msl,
+                                    int heads, int gqa, bool fused = false, bool odd_pitch = false,
+                                    int cu_stride = 1, bool large_cancel = false,
+                                    std::vector<uint16_t>* out = nullptr) {
+    if (!sel("embed_attn_h128_bf16")) return;
+    std::string nm = "embed_attn_h128_bf16 numeric segs";
+    for (int s : segs) nm += " " + std::to_string(s);
+    nm += " msl " + std::to_string(msl) + " H=" + std::to_string(heads) + " G=" + std::to_string(gqa);
+    if (fused) nm += " fused";
+    if (odd_pitch) nm += " odd_pitch";
+    if (cu_stride != 1) nm += " cus=" + std::to_string(cu_stride);
+    if (large_cancel) nm += " large_cancel";
+    const RadKernelInfo* r = find(pl, "embed_attn_h128_bf16");
+    if (!r) { ok(nm.c_str(), false, "row absent"); return; }
+    const int hd = 128, kvh = heads / gqa;
+    std::vector<int> cu = { 0 };
+    for (int s : segs) cu.push_back(cu.back() + s);
+    const int64_t total = cu.back(), qw = (int64_t)heads * hd, kw = (int64_t)kvh * hd;
+    std::vector<uint16_t> hq((size_t)(total * qw)), hk((size_t)(total * kw)), hv((size_t)(total * kw));
+    for (int64_t t = 0; t < total; ++t) {
+        for (int64_t j = 0; j < qw; ++j)
+            hq[(size_t)(t * qw + j)] = h_to_bf16((float)(((t * 7 + j * 13) % 61) - 30) * 0.05f);
+        for (int64_t j = 0; j < kw; ++j) {
+            hk[(size_t)(t * kw + j)] = h_to_bf16((float)(((t * 11 + j * 5) % 53) - 26) * 0.05f);
+            hv[(size_t)(t * kw + j)] = h_to_bf16((float)(((t * 3 + j * 17) % 47) - 23) * 0.1f);
+        }
+        if (large_cancel) {
+            for (int h = 0; h < heads; ++h) {
+                hq[(size_t)(t * qw + h * hd + 0)] = h_to_bf16(500.0f);
+                hq[(size_t)(t * qw + h * hd + 1)] = h_to_bf16(-498.0f);
+            }
+            for (int h = 0; h < kvh; ++h) {
+                hk[(size_t)(t * kw + h * hd + 0)] = h_to_bf16(498.0f);
+                hk[(size_t)(t * kw + h * hd + 1)] = h_to_bf16(500.0f);
+            }
+        }
+    }
+    const int64_t q_ld = fused ? (qw + 2 * kw) : (odd_pitch ? qw + 5 : qw);
+    const int64_t k_ld = fused ? (qw + 2 * kw) : (odd_pitch ? kw + 3 : kw);
+    const int64_t v_ld = fused ? (qw + 2 * kw) : (odd_pitch ? kw + 7 : kw);
+    const int64_t o_ld = odd_pitch ? qw + 1 : qw;
+    std::vector<int> hcu((size_t)(cu.size() * cu_stride), -999);
+    for (size_t i = 0; i < cu.size(); ++i) hcu[i * (size_t)cu_stride] = cu[i];
+
+    std::vector<RadTensor> ts(5);
+    ts[0] = T(nullptr, RAD_BF16, { total, qw }); ts[0].stride[0] = q_ld;
+    ts[1] = T(nullptr, RAD_BF16, { total, kw }); ts[1].stride[0] = k_ld;
+    ts[2] = T(nullptr, RAD_BF16, { total, kw }); ts[2].stride[0] = v_ld;
+    ts[3] = T(nullptr, RAD_I32,  { (int64_t)cu.size() }); ts[3].stride[0] = cu_stride;
+    ts[4] = T(nullptr, RAD_BF16, { total, qw }); ts[4].stride[0] = o_ld;
+
+    void *dq = nullptr, *dk = nullptr, *dv = nullptr, *dcu = nullptr, *do_ = nullptr, *dscr = nullptr;
+    if (fused) {
+        std::vector<uint16_t> hf((size_t)(total * q_ld), 0);
+        for (int64_t t = 0; t < total; ++t) {
+            std::memcpy(&hf[(size_t)(t * q_ld)], &hq[(size_t)(t * qw)], (size_t)qw * 2);
+            std::memcpy(&hf[(size_t)(t * q_ld + qw)], &hk[(size_t)(t * kw)], (size_t)kw * 2);
+            std::memcpy(&hf[(size_t)(t * q_ld + qw + kw)], &hv[(size_t)(t * kw)], (size_t)kw * 2);
+        }
+        dq = dalloc(hf.size() * 2);
+        if (!dq) { ok(nm.c_str(), false, "hipMalloc failed"); return; }
+        st_memcpy(dq, hf.data(), hf.size() * 2, hipMemcpyHostToDevice);
+        ts[0].data = dq;
+        ts[1].data = (void*)((uint16_t*)dq + qw);
+        ts[2].data = (void*)((uint16_t*)dq + qw + kw);
+    } else {
+        auto upload_2d = [&](const std::vector<uint16_t>& src, int64_t w, int64_t ld) -> void* {
+            std::vector<uint16_t> buf((size_t)(total * ld), 0);
+            for (int64_t t = 0; t < total; ++t)
+                std::memcpy(&buf[(size_t)(t * ld)], &src[(size_t)(t * w)], (size_t)w * 2);
+            void* p = dalloc(buf.size() * 2);
+            if (p) st_memcpy(p, buf.data(), buf.size() * 2, hipMemcpyHostToDevice);
+            return p;
+        };
+        dq = upload_2d(hq, qw, q_ld);
+        dk = upload_2d(hk, kw, k_ld);
+        dv = upload_2d(hv, kw, v_ld);
+        ts[0].data = dq; ts[1].data = dk; ts[2].data = dv;
+    }
+    dcu = dalloc(hcu.size() * 4);
+    std::vector<uint16_t> ho_buf((size_t)(total * o_ld), 0x7fc1);
+    do_ = dalloc(ho_buf.size() * 2);
+    dscr = dalloc(64);
+    if (!ts[0].data || !ts[1].data || !ts[2].data || !dcu || !do_ || !dscr) {
+        ok(nm.c_str(), false, "hipMalloc failed"); return;
+    }
+    st_memcpy(dcu, hcu.data(), hcu.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(do_, ho_buf.data(), ho_buf.size() * 2, hipMemcpyHostToDevice);
+    ts[3].data = dcu; ts[4].data = do_;
+
+    std::vector<RadParam> ps = { PI("M", total), PI("head_dim", hd), PI("gqa", gqa),
+                                 PI("causal", 0), PS("dtype", "bf16"), PI("max_seqlen", msl) };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    a.scratch = dscr; a.scratch_bytes = 64; a.world_size = 1;
+    const int rc = r->launch(&a, (RadStream) nullptr);
+    if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+        ok(nm.c_str(), false, "rc=" + std::to_string(rc));
+        return;
+    }
+    st_memcpy(ho_buf.data(), do_, ho_buf.size() * 2, hipMemcpyDeviceToHost);
+    if (out) {
+        out->resize((size_t)(total * qw));
+        for (int64_t t = 0; t < total; ++t)
+            std::memcpy(&(*out)[(size_t)(t * qw)], &ho_buf[(size_t)(t * o_ld)], (size_t)qw * 2);
+    }
+    const double scale = 1.0 / std::sqrt((double)hd);
+    double num = 0, den = 0;
+    int64_t unwritten = 0;
+    std::vector<double> sc;
+    for (size_t g = 0; g + 1 < cu.size(); ++g)
+        for (int h = 0; h < heads; ++h) {
+            const int kh = h / gqa;
+            for (int qi = cu[g]; qi < cu[g + 1]; ++qi) {
+                sc.assign((size_t)(cu[g + 1] - cu[g]), 0.0);
+                double mx = -1e300;
+                for (int kj = cu[g]; kj < cu[g + 1]; ++kj) {
+                    double dot = 0;
+                    for (int c = 0; c < hd; ++c)
+                        dot += (double)h_bf16(hq[(size_t)(qi * qw + h * hd + c)]) *
+                               (double)h_bf16(hk[(size_t)(kj * kw + kh * hd + c)]);
+                    sc[(size_t)(kj - cu[g])] = dot * scale;
+                    mx = std::max(mx, dot * scale);
+                }
+                double l = 0;
+                for (double& x : sc) { x = std::exp(x - mx); l += x; }
+                for (int c = 0; c < hd; ++c) {
+                    double ref = 0;
+                    for (int kj = cu[g]; kj < cu[g + 1]; ++kj)
+                        ref += sc[(size_t)(kj - cu[g])] * (double)h_bf16(hv[(size_t)(kj * kw + kh * hd + c)]);
+                    ref /= l;
+                    const uint16_t gb = ho_buf[(size_t)(qi * o_ld + h * hd + c)];
+                    if (gb == 0x7fc1) { ++unwritten; continue; }
+                    const double got = (double)h_bf16(gb);
+                    num += (got - ref) * (got - ref);
+                    den += ref * ref;
+                }
+            }
+        }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[96];
+    std::snprintf(d, sizeof d, "rel_l2 %.3e, unwritten %lld", rel, (long long)unwritten);
+    ok(nm.c_str(), unwritten == 0 && rel < 1e-2, d);
+}
+
 static void device_phase(const Plugin& pl) {
     int n = 0;
     if (hipGetDeviceCount(&n) != hipSuccess || n < 1) {
@@ -40580,6 +40882,60 @@ static void device_phase(const Plugin& pl) {
            dims && dhd == 72 && rl == 128 && rs == 32 && sp == 256,
            "head_dim " + std::to_string(dhd) + ", rows " + std::to_string(rl) + "/" +
                std::to_string(rs) + ", split " + std::to_string(sp));
+    }
+    if (sel("embed_attn_h64_bf16")) {
+        /* One-pass fdot2 FlashAttention (small < 512, large >= 512), fused QKV, GQA, strided
+         * cu_seqlens, unaligned odd-pitch fallback, and large cancelling coordinates. */
+        embed_attn_h64_numeric(pl, { 37 }, 37, 2, 1);
+        embed_attn_h64_numeric(pl, { 1, 63, 64, 65 }, 65, 2, 1);
+        embed_attn_h64_numeric(pl, { 191, 192, 193 }, 512, 2, 1);
+        embed_attn_h64_numeric(pl, { 513, 129, 17 }, 600, 2, 1);
+        embed_attn_h64_numeric(pl, { 520, 65 }, 520, 4, 1, /*fused=*/true);
+        embed_attn_h64_numeric(pl, { 73, 19 }, 73, 6, 3, /*fused=*/false, /*odd_pitch=*/false, /*cu_stride=*/2);
+        embed_attn_h64_numeric(pl, { 37, 17 }, 37, 4, 2, /*fused=*/false, /*odd_pitch=*/true);
+        embed_attn_h64_numeric(pl, { 64, 129 }, 129, 2, 1, /*fused=*/true, /*odd_pitch=*/false, /*cu_stride=*/1,
+                               /*large_cancel=*/true);
+        /* Small (max_seqlen 511) and large (max_seqlen 512) instantiations must agree bit for
+         * bit. Total tokens must exceed the 512 split so the host clamp (limit = min(M, msl))
+         * does not map both calls to the small kernel. */
+        std::vector<uint16_t> o511, o512;
+        embed_attn_h64_numeric(pl, { 200, 200, 200 }, 511, 2, 1, false, false, 1, false, &o511);
+        embed_attn_h64_numeric(pl, { 200, 200, 200 }, 512, 2, 1, false, false, 1, false, &o512);
+        const bool same = !o511.empty() && o511.size() == o512.size() &&
+                          std::memcmp(o511.data(), o512.data(), o511.size() * 2) == 0;
+        int64_t diff = 0;
+        for (size_t i = 0; i < std::min(o511.size(), o512.size()); ++i) diff += o511[i] != o512[i];
+        ok("embed_attn_h64_bf16 max_seqlen 511 and 512 give the same bytes", same,
+           o511.empty() || o512.empty() ? std::string("a launch failed (see above)")
+                                        : std::to_string(diff) + " of " + std::to_string(o511.size()) +
+                                              " values differ");
+    }
+    if (sel("embed_attn_h128_bf16")) {
+        /* One-pass 4-thread-per-row fdot2 FlashAttention (small < 512, large >= 512),
+         * exact Nemotron-3.5 1B geometry (H=24, G=3), fused QKV, strided cu_seqlens,
+         * unaligned odd-pitch fallback, large cancelling coordinates, and 511/512 parity. */
+        embed_attn_h128_numeric(pl, { 37 }, 37, 6, 3);
+        embed_attn_h128_numeric(pl, { 1, 63, 64, 65 }, 65, 6, 3);
+        embed_attn_h128_numeric(pl, { 191, 192, 193 }, 512, 6, 3);
+        embed_attn_h128_numeric(pl, { 513, 129, 17 }, 600, 6, 3);
+        embed_attn_h128_numeric(pl, { 520, 65 }, 520, 24, 3, /*fused=*/true);
+        embed_attn_h128_numeric(pl, { 73, 19 }, 73, 6, 3, /*fused=*/false, /*odd_pitch=*/false, /*cu_stride=*/2);
+        embed_attn_h128_numeric(pl, { 37, 17 }, 37, 4, 2, /*fused=*/false, /*odd_pitch=*/true);
+        embed_attn_h128_numeric(pl, { 64, 129 }, 129, 4, 2, /*fused=*/true, /*odd_pitch=*/false, /*cu_stride=*/1,
+                                /*large_cancel=*/true);
+        /* Total tokens (600) exceed the 512 split so the host clamp (limit = min(M, msl))
+         * actually dispatches max_seqlen=511 to small and 512 to large. */
+        std::vector<uint16_t> o511, o512;
+        embed_attn_h128_numeric(pl, { 200, 200, 200 }, 511, 6, 3, false, false, 1, false, &o511);
+        embed_attn_h128_numeric(pl, { 200, 200, 200 }, 512, 6, 3, false, false, 1, false, &o512);
+        const bool same = !o511.empty() && o511.size() == o512.size() &&
+                          std::memcmp(o511.data(), o512.data(), o511.size() * 2) == 0;
+        int64_t diff = 0;
+        for (size_t i = 0; i < std::min(o511.size(), o512.size()); ++i) diff += o511[i] != o512[i];
+        ok("embed_attn_h128_bf16 max_seqlen 511 and 512 give the same bytes", same,
+           o511.empty() || o512.empty() ? std::string("a launch failed (see above)")
+                                        : std::to_string(diff) + " of " + std::to_string(o511.size()) +
+                                              " values differ");
     }
     /* The encoder attention rows: a fused [q|k|v] projection read through column slices, at each
      * compiled (head_dim, gqa), with and without a window. Launch only; numerics are rad-kbench's
@@ -42054,6 +42410,13 @@ static void device_phase(const Plugin& pl) {
                 iqr_gemm_case(pl, f, 64, 512, 2560);
                 iqr_gemm_case(pl, f, 300, 512, 1024);
             }
+            /* A computed trellis loaded as its whole 1024-row run, with the GEMM reading a
+             * 512-row slice at row 512 (TP8's q/gate shard) and at a mid-run offset. */
+            const IqrCase half = { 6, 4, 0, 16, 1, false, true, true, 1024 };
+            iqr_gemm_case(pl, half, 1, 512, 1024, 1024, 512);
+            iqr_gemm_case(pl, half, 64, 512, 1024, 1024, 512);
+            iqr_gemm_case(pl, half, 300, 512, 1024, 1024, 512);
+            iqr_gemm_case(pl, half, 300, 512, 1024, 1024, 384);
         }
         bias_gemm_numeric(pl, 1100, 1001, 200, 1, true, false);
         bias_gemm_numeric(pl, 520, 1040, 1104, 0, true, true);

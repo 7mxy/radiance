@@ -335,6 +335,7 @@ inline std::atomic<uint64_t>& r2d_ar_extent_epoch() {
   return epoch;
 }
 
+
 // Host side: checks stride and grid against the real allocations. Every scratch, flag and seq
 // pointer comes from hipMalloc / hipIpcOpenMemHandle, so the runtime can report its extent; a
 // pointer it cannot size is refused.

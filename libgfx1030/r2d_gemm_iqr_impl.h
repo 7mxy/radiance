@@ -38,6 +38,9 @@ struct IqrMultiSlices {
     const float*  xs[kIqrMultiMax];
     uint16_t*     y[kIqrMultiMax];
     uint32_t      N[kIqrMultiMax], x_ld[kIqrMultiMax], xs_ld[kIqrMultiMax], end[kIqrMultiMax];
+    int8_t*       w[kIqrMultiMax];
+    uint32_t*     wflag[kIqrMultiMax];
+    uint32_t      end_tiles[kIqrMultiMax];
     uint32_t      n;
 };
 
@@ -56,6 +59,7 @@ struct Operands {
     long long scratch_bytes;
     void* instance;
     long long M, N, K, nkb, a_ld, sa_ld;
+    long long w_rows, w_row;
     uint32_t word;
     bool chain;   /* the chained forms (r2d_chain.h): the engine resolved the row with chain = 1 */
 };
@@ -63,9 +67,10 @@ struct Operands {
 struct IqrWCacheKey {
     const void* w;
     const void* s;
-    uint32_t N, K, word;
+    uint32_t N, K, word, wN, wrow;
     bool operator==(const IqrWCacheKey& o) const {
-        return w == o.w && s == o.s && N == o.N && K == o.K && word == o.word;
+        return w == o.w && s == o.s && N == o.N && K == o.K && word == o.word &&
+               wN == o.wN && wrow == o.wrow;
     }
 };
 
@@ -74,11 +79,12 @@ struct IqrWCacheHash {
         size_t h = std::hash<const void*>{}(k.w);
         h ^= std::hash<const void*>{}(k.s) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= (size_t)k.N * 1315423911ULL ^ ((size_t)k.K << 16) ^ k.word;
+        h ^= (size_t)k.wN * 2654435761ULL ^ ((size_t)k.wrow << 7);
         return h;
     }
 };
 
-/* Static-weight lifetime invariant: IqrWCacheKey keys only on raw {w, s, N, K, word} pointers
+/* Static-weight lifetime invariant: IqrWCacheKey keys only on raw {w, s, N, K, word, wN, wrow} pointers
  * without a content/generation token. Entries live until r2d_fini_iqr_wcache, so weight buffers
  * must remain immutable and un-reallocated for the op instance lifetime (or set RADIANCE_IQR_W_CACHE=0). */
 struct IqrWCacheEntry {
@@ -101,6 +107,99 @@ inline bool iqr_wcache_enabled() {
     return !(e && e[0] == '0');
 }
 
+struct IqrWSlot {
+    int8_t* ptr = nullptr;
+    uint32_t* flag = nullptr;
+    IqrWCacheInst* inst = nullptr;
+    IqrWCacheKey key{};
+    IqrWCacheEntry pending{};
+    bool cache_miss = false;
+    std::unique_lock<std::mutex> lk;
+};
+
+/* Find or allocate this weight's decoded int8 plane in the cross-step cache.
+ * On a cache miss, holds `out.lk` until the caller commits or frees `out.pending` after emit. */
+inline IqrWSlot iqr_wcache_get_locked(IqrWCacheInst* inst, std::unique_lock<std::mutex>* held_lk,
+                                       const Ctx& c, RadStream stream, uint32_t N, long long K,
+                                       uint32_t word) {
+    IqrWSlot out{};
+    if (!inst || !iqr_wcache_enabled()) return out;
+    const IqrWCacheKey key{ c.W, c.S, N, (uint32_t)K, word, c.N, c.w_row };
+    auto it = inst->map.find(key);
+    if (it != inst->map.end()) {
+        bool sync_ok = true;
+        if (!it->second.host_synced && it->second.first_stream != (void*)stream) {
+            if (hipDeviceSynchronize() == hipSuccess)
+                it->second.host_synced = true;
+            else
+                sync_ok = false;
+        }
+        if (sync_ok) {
+            out.ptr = it->second.ptr;
+            out.flag = it->second.done_flag;
+        }
+        return out;
+    }
+    const size_t w_bytes_aligned = align256((size_t)N * (size_t)K);
+    const size_t alloc_bytes = w_bytes_aligned + 256;
+    int prev_dev = 0;
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+    const int target_dev = (inst->rank >= 0) ? inst->rank : prev_dev;
+    if (target_dev != prev_dev && hipSetDevice(target_dev) != hipSuccess) return out;
+    size_t free_b = 0, tot_b = 0;
+    if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
+        free_b >= alloc_bytes + (1536ull << 20)) {
+        int8_t* ptr = nullptr;
+        if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
+            uint32_t* dflag = (uint32_t*)(ptr + w_bytes_aligned);
+            /* Init on the null stream + sync so it is ordered before `stream`
+             * without inserting a one-time memset into `stream`'s AQL tape. */
+            if (hipMemset(dflag, 0, 8) == hipSuccess &&
+                hipDeviceSynchronize() == hipSuccess) {
+                out.ptr = ptr;
+                out.flag = dflag;
+                out.inst = inst;
+                out.key = key;
+                out.pending = IqrWCacheEntry{
+                    target_dev, ptr, dflag, alloc_bytes, (void*)stream, false };
+                out.cache_miss = true;
+                if (held_lk) out.lk = std::move(*held_lk);
+            } else {
+                (void)hipFree(ptr);
+            }
+        }
+    }
+    if (have_prev && target_dev != prev_dev) (void)hipSetDevice(prev_dev);
+    return out;
+}
+
+inline IqrWSlot iqr_wcache_get(void* instance, const Ctx& c, RadStream stream,
+                               uint32_t N, long long K, uint32_t word) {
+    if (!instance || !iqr_wcache_enabled()) return IqrWSlot{};
+    auto* inst = static_cast<IqrWCacheInst*>(instance);
+    std::unique_lock<std::mutex> lk(inst->mu);
+    return iqr_wcache_get_locked(inst, &lk, c, stream, N, K, word);
+}
+
+inline void iqr_wcache_finish_locked(IqrWSlot& slot, int rc) {
+    if (!slot.cache_miss) return;
+    if (rc == RAD_OK) {
+        slot.inst->map.emplace(slot.key, slot.pending);
+    } else {
+        int prev_dev = 0;
+        const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+        if (slot.pending.dev != prev_dev) (void)hipSetDevice(slot.pending.dev);
+        (void)hipFree(slot.pending.ptr);
+        if (have_prev && slot.pending.dev != prev_dev) (void)hipSetDevice(prev_dev);
+    }
+    slot.cache_miss = false;
+}
+
+inline void iqr_wcache_finish(IqrWSlot& slot, int rc) {
+    if (!slot.cache_miss) return;
+    iqr_wcache_finish_locked(slot, rc);
+    slot.lk.unlock();
+}
 inline int operands(const RadArgs* a, Operands* g) {
     g->a = r2d_opt(a, 0);
     g->as = r2d_opt(a, 1);
@@ -123,7 +222,12 @@ inline int operands(const RadArgs* a, Operands* g) {
     if (g->M < 1 || r2d_numel(g->y) % g->M) return R2D_NO(RAD_E_SHAPE);
     g->N = r2d_numel(g->y) / g->M;
     g->K = g->b->shape[1];
-    if (g->b->shape[0] != g->N || g->N % 16 || g->K % kFK) return R2D_NO(RAD_E_SHAPE);
+    g->w_row = r2d_geti_or(a, "w_row", 0);
+    g->w_rows = r2d_geti_or(a, "w_rows", 0);
+    if (g->w_rows <= 0) g->w_rows = g->N;
+    if (g->w_rows < g->N || g->w_row < 0 || g->w_row + g->N > g->w_rows)
+        return R2D_NO(RAD_E_SHAPE);
+    if (g->b->shape[0] != g->w_rows || g->N % 16 || g->K % kFK) return R2D_NO(RAD_E_SHAPE);
     g->nkb = g->K / kBlock;
     if (g->a->shape[0] != g->M || r2d_numel(g->a) != g->M * g->K) return R2D_NO(RAD_E_SHAPE);
     if (g->as->shape[0] != g->M || g->as->shape[1] != g->nkb) return R2D_NO(RAD_E_SHAPE);
@@ -133,7 +237,10 @@ inline int operands(const RadArgs* a, Operands* g) {
     if (!r2d_aligned(g->a->data, 16) || !r2d_aligned(g->b->data, 256)) return R2D_NO(RAD_E_ALIGN);
     if (g->a_ld % 16) return R2D_NO(RAD_E_ALIGN);   /* the B fragment's 16-byte reads */
     const Form f = form(g->word);
-    if (is_trellis(f.kind) && g->N % ((long long)1 << f.lrun)) return R2D_NO(RAD_E_SHAPE);
+    if ((g->w_rows != g->N || g->w_row != 0) && !is_trellis(f.kind))
+        return R2D_NO(RAD_E_SHAPE);
+    if (is_trellis(f.kind) && (g->w_rows % ((long long)1 << f.lrun) || g->w_row % 16))
+        return R2D_NO(RAD_E_SHAPE);
     return RAD_OK;
 }
 
@@ -141,8 +248,9 @@ inline Ctx ctx_of(const Operands& g) {
     Ctx c{};
     c.W = (const uint8_t*)g.b->data;
     c.S = (const uint8_t*)g.bs->data;
-    c.N = (uint32_t)g.N;
+    c.N = (uint32_t)g.w_rows;
     c.nkb = (uint32_t)g.nkb;
+    c.w_row = (uint32_t)g.w_row;
     const Form f = form(g.word);
     c.run_tiles = is_trellis(f.kind) ? (1u << f.lrun) / 16u : 1u;
     return c;
@@ -213,6 +321,11 @@ constexpr float kRbBiasF = 12582912.0f;
 constexpr uint32_t kRbFlush = 8;
 
 __device__ __forceinline__ float pick(bool c, float x, float y) { return c ? x : y; }
+__device__ __forceinline__ int iqr_sdot4_init(int a, int b, int add) {
+    int d;
+    asm("v_dot4_i32_i8 %0, %1, %2, %3" : "=v"(d) : "v"(a), "v"(b), "s"(add));
+    return d;
+}
 /* Sixteen values a lane, each summed over the wave (libr4d's red16): lane l ends with the wave's
  * sum of value red16_row(l). */
 __device__ __forceinline__ float red16(float (&a)[16], uint32_t lane) {
@@ -256,6 +369,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
         D::stage(s_tab, c, tid, KW * kWave);
         __syncthreads();
     }
+    const uint32_t wrt = rt + (c.w_row >> 4);
 
     float acc[16][MT];
 #pragma unroll
@@ -279,8 +393,8 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
             cf_ptr = r2d_gptr<float>(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
     }
 
-    const uint32_t rp = D::TR ? D::prev_tile(c, rt) : 0u;
-    typename D::Raw cur = D::fetch_rp(c, rt, rp, wave, lane, wave < c.nkb), nxt;
+    const uint32_t rp = D::TR ? D::prev_tile(c, wrt) : 0u;
+    typename D::Raw cur = D::fetch_rp(c, wrt, rp, wave, lane, wave < c.nkb), nxt;
     uint32_t xc[MT], xn[MT];
     float as_cur[MT], as_nxt[MT];
     float fs_cur = 0.0f, fs_nxt = 0.0f;
@@ -294,7 +408,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
     }
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
         if (kb + KW < c.nkb) {
-            nxt = D::fetch_rp(c, rt, rp, kb + KW, lane, true);
+            nxt = D::fetch_rp(c, wrt, rp, kb + KW, lane, true);
             const uint32_t kb_n = (uint32_t)__builtin_amdgcn_readfirstlane(kb + KW);
 #pragma unroll
             for (uint32_t m = 0; m < MT; ++m) {
@@ -306,7 +420,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
         if constexpr (!D::MAD) {
             uint32_t w[16];
             D::rows(cur, c, 1.0f, w);
-            const uint16_t* sp = (const uint16_t*)c.S + ((size_t)rt * c.nkb + kb) * 16u;
+            const uint16_t* sp = (const uint16_t*)c.S + ((size_t)wrt * c.nkb + kb) * 16u;
 #pragma unroll
             for (uint32_t m = 0; m < MT; ++m) {
                 const float asm_ = as_cur[m];
@@ -323,7 +437,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
         if constexpr (!ROWF) {
             /* A bf16 scale a (row, 128) (libr4d's UNS form): each row's sum folded with its own
              * scale, the activation's bias sum taken off in the dot. */
-            const uint16_t* sp = (const uint16_t*)c.S + ((size_t)rt * c.nkb + kb) * 16u;
+            const uint16_t* sp = (const uint16_t*)c.S + ((size_t)wrt * c.nkb + kb) * 16u;
             uint32_t xs[MT][4];
             int xsum[MT];
 #pragma unroll
@@ -470,6 +584,7 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     }
     uint8_t* const tr = s_u.tr + wave * kTrBytes;
     const uint32_t rt = blockIdx.x, row0 = rt * 16u;
+    const uint32_t wrt = rt + (c.w_row >> 4);
     const uint32_t m0 = blockIdx.y * 16u * NT;
     const uint32_t mg = M - m0 < 16u * NT ? M - m0 : 16u * NT;
     /* Token tile j is the group's tokens 16 j .. 16 j + 15; native non-DPP sdot4 over 8x4
@@ -504,12 +619,12 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         A_c = (uint32_t)__builtin_amdgcn_readfirstlane(ab[0]);
         Bc  = (uint32_t)__builtin_amdgcn_readfirstlane(ab[1]);
     }
-    const uint32_t rp = D::TR ? D::prev_tile(c, rt) : 0u;
+    const uint32_t rp = D::TR ? D::prev_tile(c, wrt) : 0u;
     uint32_t nflush = 0;
-    typename D::Raw cur = D::fetch_rp(c, rt, rp, wave, lane, wave < c.nkb), nxt;
+    typename D::Raw cur = D::fetch_rp(c, wrt, rp, wave, lane, wave < c.nkb), nxt;
     for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
         if constexpr (NT > 1) {
-            if (kb + KW < c.nkb) nxt = D::fetch_rp(c, rt, rp, kb + KW, lane, true);
+            if (kb + KW < c.nkb) nxt = D::fetch_rp(c, wrt, rp, kb + KW, lane, true);
         }
         uint32_t w[16];
         D::rows_ab(cur, c, A_c, Bc, 1.0f, w);
@@ -583,7 +698,7 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
             }
         }
         if constexpr (NT == 1) {
-            if (kb + KW < c.nkb) nxt = D::fetch_rp(c, rt, rp, kb + KW, lane, true);
+            if (kb + KW < c.nkb) nxt = D::fetch_rp(c, wrt, rp, kb + KW, lane, true);
         }
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
         __builtin_amdgcn_wave_barrier();
@@ -662,7 +777,8 @@ void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint
         __syncthreads();
     }
     const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & (kWave - 1u);
-    const bool sp_ok = D::MAD && (c.run_tiles == 8u) && ((rt0 & 7u) == 0u) && ((nunits / c.nkb) % 8u == 0u);
+    const bool sp_ok = D::MAD && (c.run_tiles == 8u) && ((rt0 & 7u) == 0u) &&
+                       ((nunits / c.nkb) % 8u == 0u);
     if (sp_ok) {
         const uint32_t kb = blockIdx.x % c.nkb;
         const uint32_t rg = blockIdx.x / c.nkb;
@@ -763,8 +879,10 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
     const float* sp = XS + (size_t)(tid < 64u ? (m0 + tid < M ? m0 + tid : M - 1u) : 0u) * xs_ld;
     const uint32_t ncol0 = n_off + n0 + wn * 32u + ln * 4u;
     const uint32_t ncol1 = ncol0 + 16u;
+    const uint32_t wcol0 = c.w_row + ncol0;
+    const uint32_t wcol1 = wcol0 + 16u;
     const uint16_t* wsp0 = ROWF ? nullptr
-                                : ((const uint16_t*)c.S + ((size_t)(ncol0 >> 4) * c.nkb * 16u + ln * 4u));
+                                : ((const uint16_t*)c.S + ((size_t)(wcol0 >> 4) * c.nkb * 16u + ln * 4u));
     const uint16_t* wsp1 = ROWF ? nullptr : (wsp0 + (size_t)c.nkb * 16u);
 
     float acc[4][8];
@@ -922,8 +1040,8 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
     float rsc[8];
     if constexpr (ROWF) {
         const float* rbase = (const float*)c.S;
-        const r2d_u32x4 v0 = *(iqr_g4u)(rbase + ncol0);
-        const r2d_u32x4 v1 = *(iqr_g4u)(rbase + ncol1);
+        const r2d_u32x4 v0 = *(iqr_g4u)(rbase + wcol0);
+        const r2d_u32x4 v1 = *(iqr_g4u)(rbase + wcol1);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             rsc[k]     = __uint_as_float(v0[k]);
@@ -962,14 +1080,13 @@ void iqr_pf_dot4_kernel(Ctx c, const int8_t* __restrict__ X, const float* __rest
     if constexpr (CH::on) r2d_chain_done();
 }
 
-/* ---- Pass 2 (128x128x64, 8x8 thread tile, 6w/SIMD): -33% LDS reads & -50% W_i8 L2 reads ------ */
-template <class F, class CH = R2dUnchained>
-__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 6)))
-void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __restrict__ XS,
-                            const int8_t* __restrict__ W_i8, uint16_t* __restrict__ Y,
-                            uint32_t M, uint32_t K, uint32_t N, uint32_t x_ld, uint32_t xs_ld,
-                            uint32_t n_off) {
-    if constexpr (CH::on) r2d_chain_wait();
+template <class F>
+__device__ __forceinline__ void iqr_pf_dot4_128_core(Ctx c, const int8_t* __restrict__ X,
+                                                    const float* __restrict__ XS,
+                                                    const int8_t* __restrict__ W_i8,
+                                                    uint16_t* __restrict__ Y, uint32_t M, uint32_t K,
+                                                    uint32_t N, uint32_t x_ld, uint32_t xs_ld,
+                                                    uint32_t n_off, uint32_t m0, uint32_t n0) {
     constexpr bool ROWF = F::SC == kRowF32;
     __shared__ __attribute__((aligned(16))) uint32_t sA[2][16][128];
     __shared__ __attribute__((aligned(16))) uint32_t sW[2][16][128];
@@ -979,12 +1096,6 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
     const uint32_t wm = wave >> 2, wn = wave & 3u;
     const uint32_t lm = lane >> 2, ln = lane & 3u;
 
-    constexpr uint32_t kGroupM = 8u;
-    const uint32_t per = kGroupM * gridDim.x, lin = blockIdx.y * gridDim.x + blockIdx.x;
-    const uint32_t first = (lin / per) * kGroupM, rr = lin % per;
-    const uint32_t gm = min((uint32_t)gridDim.y - first, kGroupM);
-    const uint32_t m0 = (first + (rr % gm)) * 128u;
-    const uint32_t n0 = (rr / gm) * 128u;
 
     const uint32_t kt1 = c.nkb * 2u;
 
@@ -1002,8 +1113,10 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
     const float* sp = XS + (size_t)(tid < 128u ? (m0 + tid < M ? m0 + tid : M - 1u) : 0u) * xs_ld;
     const uint32_t ncol0 = n_off + n0 + wn * 32u + ln * 4u;
     const uint32_t ncol1 = ncol0 + 16u;
+    const uint32_t wcol0 = c.w_row + ncol0;
+    const uint32_t wcol1 = wcol0 + 16u;
     const uint16_t* wsp0 = ROWF ? nullptr
-                                : ((const uint16_t*)c.S + ((size_t)(ncol0 >> 4) * c.nkb * 16u + ln * 4u));
+                                : ((const uint16_t*)c.S + ((size_t)(wcol0 >> 4) * c.nkb * 16u + ln * 4u));
     const uint16_t* wsp1 = ROWF ? nullptr : (wsp0 + (size_t)c.nkb * 16u);
 
     float acc[8][8];
@@ -1061,24 +1174,35 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
                 for (int in = 0; in < 4; ++in)
                     tmp[moff + im][noff + in] = r2d_sdot4((int)a[im], (int)w[in], tmp[moff + im][noff + in]);
         };
-#pragma unroll 1
+        auto dot_4x4_init = [&](const r2d_u32x4& a, const r2d_u32x4& w, int moff, int noff) {
+            const int add = ROWF ? kRbBias : 0;
+#pragma unroll
+            for (int im = 0; im < 4; ++im)
+#pragma unroll
+                for (int in = 0; in < 4; ++in)
+                    tmp[moff + im][noff + in] = iqr_sdot4_init((int)a[im], (int)w[in], add);
+        };
+#pragma unroll
         for (uint32_t kg = 0u; kg < 4u; ++kg) {
             const uint32_t sw = kg << 3;
             const uint32_t* pa0 = &sA[buf][kg * 4u][a_col0 ^ sw];
             const uint32_t* pa1 = &sA[buf][kg * 4u][a_col1 ^ sw];
             const uint32_t* pw0 = &sW[buf][kg * 4u][w_col0 ^ sw];
             const uint32_t* pw1 = &sW[buf][kg * 4u][w_col1 ^ sw];
-#pragma unroll 2
+#pragma unroll
             for (uint32_t t = 0u; t < 4u; ++t) {
                 const r2d_u32x4 w0 = *(const r2d_u32x4*)(pw0 + t * 128u);
                 const r2d_u32x4 w1 = *(const r2d_u32x4*)(pw1 + t * 128u);
-                {
-                    const r2d_u32x4 a0 = *(const r2d_u32x4*)(pa0 + t * 128u);
+                const r2d_u32x4 a0 = *(const r2d_u32x4*)(pa0 + t * 128u);
+                const r2d_u32x4 a1 = *(const r2d_u32x4*)(pa1 + t * 128u);
+                if (kg == 0u && t == 0u && (kt & 1u) == 0u) {
+                    dot_4x4_init(a0, w0, 0, 0);
+                    dot_4x4_init(a0, w1, 0, 4);
+                    dot_4x4_init(a1, w0, 4, 0);
+                    dot_4x4_init(a1, w1, 4, 4);
+                } else {
                     dot_4x4(a0, w0, 0, 0);
                     dot_4x4(a0, w1, 0, 4);
-                }
-                {
-                    const r2d_u32x4 a1 = *(const r2d_u32x4*)(pa1 + t * 128u);
                     dot_4x4(a1, w0, 4, 0);
                     dot_4x4(a1, w1, 4, 4);
                 }
@@ -1097,7 +1221,7 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
 #pragma unroll
                     for (int in = 0; in < 8; ++in) {
                         acc[im][in] = __builtin_fmaf(__int_as_float(tmp[im][in]), sb, acc[im][in]);
-                        tmp[im][in] = kRbBias;
+
                     }
                 }
                 if (++nflush == kRbFlush) {
@@ -1147,8 +1271,8 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
     float rsc[8];
     if constexpr (ROWF) {
         const float* rbase = (const float*)c.S;
-        const r2d_u32x4 v0 = *(iqr_g4u)(rbase + ncol0);
-        const r2d_u32x4 v1 = *(iqr_g4u)(rbase + ncol1);
+        const r2d_u32x4 v0 = *(iqr_g4u)(rbase + wcol0);
+        const r2d_u32x4 v1 = *(iqr_g4u)(rbase + wcol1);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             rsc[k]     = __uint_as_float(v0[k]);
@@ -1186,6 +1310,272 @@ void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __
             }
         }
     }
+}
+
+/* ---- Pass 2 (128x128x64, 8x8 thread tile, 6w/SIMD): -33% LDS reads & -50% W_i8 L2 reads ------ */
+template <class F, class CH = R2dUnchained>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 6)))
+void iqr_pf_dot4_128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __restrict__ XS,
+                            const int8_t* __restrict__ W_i8, uint16_t* __restrict__ Y,
+                            uint32_t M, uint32_t K, uint32_t N, uint32_t x_ld, uint32_t xs_ld,
+                            uint32_t n_off) {
+    if constexpr (CH::on) r2d_chain_wait();
+    constexpr uint32_t kGroupM = 8u;
+    const uint32_t per = kGroupM * gridDim.x, lin = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t first = (lin / per) * kGroupM, rr = lin % per;
+    const uint32_t gm = min((uint32_t)gridDim.y - first, kGroupM);
+    const uint32_t m0 = (first + (rr % gm)) * 128u;
+    const uint32_t n0 = (rr / gm) * 128u;
+    iqr_pf_dot4_128_core<F>(c, X, XS, W_i8, Y, M, K, N, x_ld, xs_ld, n_off, m0, n0);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* 128x128x128 K tile: one scale group per iteration, double-buffered in 64 KiB LDS, scales read directly from XS. */
+template <class F>
+__device__ __forceinline__ void iqr_pf_dot4_k128_core(Ctx c, const int8_t* __restrict__ X,
+                                                       const float* __restrict__ XS,
+                                                       const int8_t* __restrict__ W_i8,
+                                                       uint16_t* __restrict__ Y, uint32_t M, uint32_t K,
+                                                       uint32_t N, uint32_t x_ld, uint32_t xs_ld,
+                                                       uint32_t n_off, uint32_t m0, uint32_t n0) {
+    static_assert(F::SC == kRowF32, "prototype rowf32 only");
+    __shared__ __attribute__((aligned(16))) uint32_t sA[2][32][128];
+    __shared__ __attribute__((aligned(16))) uint32_t sW[2][32][128];
+
+    const uint32_t tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
+    const uint32_t wm = wave >> 2, wn = wave & 3u;
+    const uint32_t lm = lane >> 2, ln = lane & 3u;
+    const uint32_t niters = c.nkb;      // K / 128
+    const uint32_t nkt = c.nkb * 2u;    // K / 64 (W layout blocks)
+
+    const uint32_t r0 = tid >> 2, r1 = r0 + 64u, ag = tid & 3u;
+    const uint32_t agr0 = m0 + r0 < M ? m0 + r0 : M - 1u;
+    const uint32_t agr1 = m0 + r1 < M ? m0 + r1 : M - 1u;
+    const int8_t* ap0 = X + (size_t)agr0 * x_ld + ag * 16u;
+    const int8_t* ap1 = X + (size_t)agr1 * x_ld + ag * 16u;
+    const uint32_t wt0 = tid >> 6, wo0 = (tid & 63u) * 16u;
+    const size_t wp_stride = (size_t)4u * nkt * 1024u;
+    const int8_t* wp0 = W_i8 + (size_t)((n0 >> 4) + wt0) * nkt * 1024u + wo0;
+    const uint32_t sw_col0 = r0 ^ (ag << 3), sw_col1 = r1 ^ (ag << 3), sw_row = ag * 4u;
+
+    const uint32_t a_col0 = wm * 64u + lm * 4u, a_col1 = a_col0 + 32u;
+    const uint32_t w_col0 = wn * 32u + ln * 4u, w_col1 = w_col0 + 16u;
+    const uint32_t mbase0 = m0 + a_col0, mbase1 = m0 + a_col1;
+    const uint32_t mr0 = min(mbase0 + 0u, M - 1u), mr1 = min(mbase0 + 1u, M - 1u);
+    const uint32_t mr2 = min(mbase0 + 2u, M - 1u), mr3 = min(mbase0 + 3u, M - 1u);
+    const uint32_t mr4 = min(mbase1 + 0u, M - 1u), mr5 = min(mbase1 + 1u, M - 1u);
+    const uint32_t mr6 = min(mbase1 + 2u, M - 1u), mr7 = min(mbase1 + 3u, M - 1u);
+    const uint32_t sx0 = mr0 * xs_ld, sx1 = mr1 * xs_ld, sx2 = mr2 * xs_ld, sx3 = mr3 * xs_ld;
+    const uint32_t sx4 = mr4 * xs_ld, sx5 = mr5 * xs_ld, sx6 = mr6 * xs_ld, sx7 = mr7 * xs_ld;
+
+    const uint32_t ncol0 = n_off + n0 + wn * 32u + ln * 4u;
+    const uint32_t ncol1 = ncol0 + 16u;
+
+    float acc[8][8];
+    int tmp[8][8];
+    float corr[8];
+#pragma unroll
+    for (int im = 0; im < 8; ++im) {
+        corr[im] = 0.0f;
+#pragma unroll
+        for (int in = 0; in < 8; ++in) { acc[im][in] = 0.0f; tmp[im][in] = kRbBias; }
+    }
+
+    auto store_tile = [&](int buf, const r2d_u32x4& a00, const r2d_u32x4& a10,
+                          const r2d_u32x4& a01, const r2d_u32x4& a11,
+                          const r2d_u32x4& w00, const r2d_u32x4& w10,
+                          const r2d_u32x4& w01, const r2d_u32x4& w11) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            sA[buf][sw_row + (uint32_t)t][sw_col0] = a00[t];
+            sA[buf][sw_row + (uint32_t)t][sw_col1] = a10[t];
+            sA[buf][16u + sw_row + (uint32_t)t][sw_col0] = a01[t];
+            sA[buf][16u + sw_row + (uint32_t)t][sw_col1] = a11[t];
+            sW[buf][sw_row + (uint32_t)t][sw_col0] = w00[t];
+            sW[buf][sw_row + (uint32_t)t][sw_col1] = w10[t];
+            sW[buf][16u + sw_row + (uint32_t)t][sw_col0] = w01[t];
+            sW[buf][16u + sw_row + (uint32_t)t][sw_col1] = w11[t];
+        }
+    };
+
+    r2d_u32x4 ca00{}, ca10{}, ca01{}, ca11{}, cw00{}, cw10{}, cw01{}, cw11{};
+    if (niters > 0u) {
+        ca00 = *(iqr_g4u)ap0; ca10 = *(iqr_g4u)ap1;
+        ca01 = *(iqr_g4u)(ap0 + 64); ca11 = *(iqr_g4u)(ap1 + 64);
+        cw00 = *(iqr_g4u)wp0; cw10 = *(iqr_g4u)(wp0 + wp_stride);
+        cw01 = *(iqr_g4u)(wp0 + 1024); cw11 = *(iqr_g4u)(wp0 + 1024 + wp_stride);
+        store_tile(0, ca00, ca10, ca01, ca11, cw00, cw10, cw01, cw11);
+        lds_barrier();
+    }
+
+    uint32_t nflush = 0u;
+    for (uint32_t it = 0u; it < niters; ++it) {
+        const uint32_t buf = it & 1u, nxt = buf ^ 1u;
+        const bool has_next = (it + 1u < niters);
+        r2d_u32x4 na00{}, na10{}, na01{}, na11{}, nw00{}, nw10{}, nw01{}, nw11{};
+        const float sbw = fold_f32<F>(c, 0u, it);
+        float sc[8];
+        sc[0] = XS[sx0 + it]; sc[1] = XS[sx1 + it]; sc[2] = XS[sx2 + it]; sc[3] = XS[sx3 + it];
+        sc[4] = XS[sx4 + it]; sc[5] = XS[sx5 + it]; sc[6] = XS[sx6 + it]; sc[7] = XS[sx7 + it];
+        if (has_next) {
+            ap0 += 128; ap1 += 128; wp0 += 2048;
+            na00 = *(iqr_g4u)ap0; na10 = *(iqr_g4u)ap1;
+            na01 = *(iqr_g4u)(ap0 + 64); na11 = *(iqr_g4u)(ap1 + 64);
+            nw00 = *(iqr_g4u)wp0; nw10 = *(iqr_g4u)(wp0 + wp_stride);
+            nw01 = *(iqr_g4u)(wp0 + 1024); nw11 = *(iqr_g4u)(wp0 + 1024 + wp_stride);
+        }
+        auto dot_4x4 = [&](const r2d_u32x4& a, const r2d_u32x4& w, int moff, int noff) {
+#pragma unroll
+            for (int im = 0; im < 4; ++im)
+#pragma unroll
+                for (int in = 0; in < 4; ++in)
+                    tmp[moff + im][noff + in] = r2d_sdot4((int)a[im], (int)w[in], tmp[moff + im][noff + in]);
+        };
+        auto dot_4x4_init = [&](const r2d_u32x4& a, const r2d_u32x4& w, int moff, int noff) {
+#pragma unroll
+            for (int im = 0; im < 4; ++im)
+#pragma unroll
+                for (int in = 0; in < 4; ++in)
+                    tmp[moff + im][noff + in] = iqr_sdot4_init((int)a[im], (int)w[in], kRbBias);
+        };
+#pragma unroll
+        for (uint32_t kg = 0u; kg < 8u; ++kg) {
+            const uint32_t sw = (kg & 3u) << 3;
+            const uint32_t* pa0 = &sA[buf][kg * 4u][a_col0 ^ sw];
+            const uint32_t* pa1 = &sA[buf][kg * 4u][a_col1 ^ sw];
+            const uint32_t* pw0 = &sW[buf][kg * 4u][w_col0 ^ sw];
+            const uint32_t* pw1 = &sW[buf][kg * 4u][w_col1 ^ sw];
+#pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                const r2d_u32x4 w0 = *(const r2d_u32x4*)(pw0 + t * 128u);
+                const r2d_u32x4 w1 = *(const r2d_u32x4*)(pw1 + t * 128u);
+                const r2d_u32x4 a0 = *(const r2d_u32x4*)(pa0 + t * 128u);
+                const r2d_u32x4 a1 = *(const r2d_u32x4*)(pa1 + t * 128u);
+                if (kg == 0u && t == 0u) {
+                    dot_4x4_init(a0, w0, 0, 0);
+                    dot_4x4_init(a0, w1, 0, 4);
+                    dot_4x4_init(a1, w0, 4, 0);
+                    dot_4x4_init(a1, w1, 4, 4);
+                } else {
+                    dot_4x4(a0, w0, 0, 0);
+                    dot_4x4(a0, w1, 0, 4);
+                    dot_4x4(a1, w0, 4, 0);
+                    dot_4x4(a1, w1, 4, 4);
+                }
+            }
+        }
+#pragma unroll
+        for (int im = 0; im < 8; ++im) {
+            const float sb = sbw * sc[im];
+            corr[im] += sb;
+#pragma unroll
+            for (int in = 0; in < 8; ++in)
+                acc[im][in] = __builtin_fmaf(__int_as_float(tmp[im][in]), sb, acc[im][in]);
+        }
+        if (++nflush == kRbFlush) {
+#pragma unroll
+            for (int im = 0; im < 8; ++im) {
+#pragma unroll
+                for (int in = 0; in < 8; ++in)
+                    acc[im][in] = __builtin_fmaf(-kRbBiasF, corr[im], acc[im][in]);
+                corr[im] = 0.0f;
+            }
+            nflush = 0u;
+        }
+        if (has_next) {
+            store_tile(nxt, na00, na10, na01, na11, nw00, nw10, nw01, nw11);
+            lds_barrier();
+        }
+    }
+
+    const float* rbase = (const float*)c.S;
+    const r2d_u32x4 v0 = *(iqr_g4u)(rbase + c.w_row + ncol0);
+    const r2d_u32x4 v1 = *(iqr_g4u)(rbase + c.w_row + ncol1);
+    float rsc[8];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        rsc[k] = __uint_as_float(v0[k]);
+        rsc[k + 4] = __uint_as_float(v1[k]);
+    }
+    if (m0 + wm * 64u + 64u <= M) {
+#pragma unroll
+        for (int im = 0; im < 8; ++im) {
+            const uint32_t m = (im < 4) ? (mbase0 + (uint32_t)im) : (mbase1 + (uint32_t)(im - 4));
+            uint16_t* rp = Y + (size_t)m * N;
+            float v[8];
+#pragma unroll
+            for (int in = 0; in < 8; ++in)
+                v[in] = __builtin_fmaf(-kRbBiasF, corr[im], acc[im][in]) * rsc[in];
+            *(iqr_g2uw)(rp + ncol0) = iqr_v2u{ bf16x2_rne(v[0], v[1]), bf16x2_rne(v[2], v[3]) };
+            *(iqr_g2uw)(rp + ncol1) = iqr_v2u{ bf16x2_rne(v[4], v[5]), bf16x2_rne(v[6], v[7]) };
+        }
+    } else {
+#pragma unroll
+        for (int im = 0; im < 8; ++im) {
+            const uint32_t m = (im < 4) ? (mbase0 + (uint32_t)im) : (mbase1 + (uint32_t)(im - 4));
+            if (m < M) {
+                uint16_t* rp = Y + (size_t)m * N;
+                float v[8];
+#pragma unroll
+                for (int in = 0; in < 8; ++in)
+                    v[in] = __builtin_fmaf(-kRbBiasF, corr[im], acc[im][in]) * rsc[in];
+                *(iqr_g2uw)(rp + ncol0) = iqr_v2u{ bf16x2_rne(v[0], v[1]), bf16x2_rne(v[2], v[3]) };
+                *(iqr_g2uw)(rp + ncol1) = iqr_v2u{ bf16x2_rne(v[4], v[5]), bf16x2_rne(v[6], v[7]) };
+            }
+        }
+    }
+}
+
+template <class F, class CH = R2dUnchained>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 6)))
+void iqr_pf_dot4_k128_kernel(Ctx c, const int8_t* __restrict__ X, const float* __restrict__ XS,
+                             const int8_t* __restrict__ W_i8, uint16_t* __restrict__ Y,
+                             uint32_t M, uint32_t K, uint32_t N, uint32_t x_ld, uint32_t xs_ld,
+                             uint32_t n_off) {
+    if constexpr (CH::on) r2d_chain_wait();
+    constexpr uint32_t kGroupM = 8u;
+    const uint32_t per = kGroupM * gridDim.x, lin = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t first = (lin / per) * kGroupM, rr = lin % per;
+    const uint32_t gm = min((uint32_t)gridDim.y - first, kGroupM);
+    const uint32_t m0 = (first + (rr % gm)) * 128u;
+    const uint32_t n0 = (rr / gm) * 128u;
+    iqr_pf_dot4_k128_core<F>(c, X, XS, W_i8, Y, M, K, N, x_ld, xs_ld, n_off, m0, n0);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+template <class F, class CH = R2dUnchained>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 6)))
+void iqr_pf_dot4_k128_multi_kernel(IqrMultiSlices S, uint32_t M, uint32_t K) {
+    if constexpr (CH::on) r2d_chain_wait();
+    constexpr uint32_t kGroupM = 8u;
+    const uint32_t per = kGroupM * gridDim.x, lin = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t first = (lin / per) * kGroupM, rr = lin % per;
+    const uint32_t gm = min((uint32_t)gridDim.y - first, kGroupM);
+    const uint32_t m0 = (first + (rr % gm)) * 128u;
+    const uint32_t gnt = rr / gm;
+    uint32_t s = 0u, start = 0u;
+    while (s + 1u < S.n && gnt >= S.end_tiles[s]) { start = S.end_tiles[s]; ++s; }
+    const uint32_t n0 = (gnt - start) * 128u;
+    iqr_pf_dot4_k128_core<F>(S.c[s], S.x[s], S.xs[s], S.w[s], S.y[s], M, K, S.N[s], S.x_ld[s],
+                             S.xs_ld[s], 0u, m0, n0);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+template <class F, class CH = R2dUnchained>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 6)))
+void iqr_pf_dot4_128_multi_kernel(IqrMultiSlices S, uint32_t M, uint32_t K) {
+    if constexpr (CH::on) r2d_chain_wait();
+    constexpr uint32_t kGroupM = 8u;
+    const uint32_t per = kGroupM * gridDim.x, lin = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t first = (lin / per) * kGroupM, rr = lin % per;
+    const uint32_t gm = min((uint32_t)gridDim.y - first, kGroupM);
+    const uint32_t m0 = (first + (rr % gm)) * 128u;
+    const uint32_t gnt = rr / gm;
+    uint32_t s = 0u, start = 0u;
+    while (s + 1u < S.n && gnt >= S.end_tiles[s]) { start = S.end_tiles[s]; ++s; }
+    const uint32_t n0 = (gnt - start) * 128u;
+    iqr_pf_dot4_128_core<F>(S.c[s], S.x[s], S.xs[s], S.w[s], S.y[s], M, K, S.N[s], S.x_ld[s],
+                            S.xs_ld[s], 0u, m0, n0);
     if constexpr (CH::on) r2d_chain_done();
 }
 
@@ -1205,7 +1595,7 @@ void iqr_pf_splitk_reduce_kernel(Ctx c, const float* __restrict__ partial, uint1
             s.x += p.x; s.y += p.y; s.z += p.z; s.w += p.w;
         }
         if constexpr (ROWF) {
-            const float4 r = *(const float4*)((const float*)c.S + n_off + c0);
+            const float4 r = *(const float4*)((const float*)c.S + c.w_row + n_off + c0);
             s.x *= r.x; s.y *= r.y; s.z *= r.z; s.w *= r.w;
         }
         *(iqr_g2uw)(Y + (size_t)m * N + n_off + c0) =
@@ -1240,8 +1630,8 @@ void iqr_pf_splitk_reduce_gated_kernel(Ctx c, const float* __restrict__ partial,
         su.x += pu.x; su.y += pu.y; su.z += pu.z; su.w += pu.w;
     }
     if constexpr (ROWF) {
-        const float4 rg = *(const float4*)((const float*)c.S + c0);
-        const float4 ru = *(const float4*)((const float*)c.S + n + c0);
+        const float4 rg = *(const float4*)((const float*)c.S + c.w_row + c0);
+        const float4 ru = *(const float4*)((const float*)c.S + c.w_row + n + c0);
         sg.x *= rg.x; sg.y *= rg.y; sg.z *= rg.z; sg.w *= rg.w;
         su.x *= ru.x; su.y *= ru.y; su.z *= ru.z; su.w *= ru.w;
     }
@@ -1294,63 +1684,9 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
     gc.chain = g.chain && M <= 64u;   /* r2d_chain.h's decode heights */
     if (M >= 33u && (N % 128u) == 0u && g.K >= kFK && (g.K % kFK) == 0 &&
         g.scratch && g.scratch_bytes >= (long long)align256(128LL * g.K)) {
-        int8_t* cached_w = nullptr;
-        uint32_t* cached_flag = nullptr;
-        IqrWCacheInst* cache_inst = nullptr;
-        IqrWCacheKey cache_key{};
-        IqrWCacheEntry pending_ent{};
-        bool cache_miss = false;
-        std::unique_lock<std::mutex> cache_lk;
-        if (g.instance && iqr_wcache_enabled()) {
-            cache_inst = static_cast<IqrWCacheInst*>(g.instance);
-            cache_key = IqrWCacheKey{ c.W, c.S, N, (uint32_t)g.K, g.word };
-            cache_lk = std::unique_lock<std::mutex>(cache_inst->mu);
-            auto it = cache_inst->map.find(cache_key);
-            if (it != cache_inst->map.end()) {
-                bool sync_ok = true;
-                if (!it->second.host_synced && it->second.first_stream != (void*)stream) {
-                    /* Sync under inst->mu so concurrent streams wait until the first
-                     * writer finishes, and avoid dereferencing a possibly destroyed
-                     * stream handle (or skipping nullptr default stream). */
-                    if (hipDeviceSynchronize() == hipSuccess)
-                        it->second.host_synced = true;
-                    else
-                        sync_ok = false;
-                }
-                if (sync_ok) {
-                    cached_w = it->second.ptr;
-                    cached_flag = it->second.done_flag;
-                }
-                cache_lk.unlock();
-            } else {
-                const size_t w_bytes_aligned = align256((size_t)N * (size_t)g.K);
-                const size_t alloc_bytes = w_bytes_aligned + 256;
-                int cur_dev = 0;
-                if (hipGetDevice(&cur_dev) == hipSuccess) {
-                    size_t free_b = 0, tot_b = 0;
-                    if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
-                        free_b >= alloc_bytes + (1536ull << 20)) {
-                        int8_t* ptr = nullptr;
-                        if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
-                            uint32_t* dflag = (uint32_t*)(ptr + w_bytes_aligned);
-                            /* Init on the null stream + sync so it is ordered before `stream`
-                             * without inserting a one-time memset into `stream`'s AQL tape. */
-                            if (hipMemset(dflag, 0, 8) == hipSuccess &&
-                                hipDeviceSynchronize() == hipSuccess) {
-                                pending_ent = IqrWCacheEntry{
-                                    cur_dev, ptr, dflag, alloc_bytes, (void*)stream, false };
-                                cached_w = ptr;
-                                cached_flag = dflag;
-                                cache_miss = true;
-                            } else {
-                                (void)hipFree(ptr);
-                            }
-                        }
-                    }
-                }
-                if (!cache_miss) cache_lk.unlock();
-            }
-        }
+        IqrWSlot slot = iqr_wcache_get(g.instance, c, stream, N, g.K, g.word);
+        int8_t* cached_w = slot.ptr;
+        uint32_t* cached_flag = slot.flag;
         if (cached_w) {
             int8_t* w_i8 = cached_w;
             float* partial = (float*)g.scratch;
@@ -1359,16 +1695,9 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                 using CH = decltype(ch_tag);
                 const uint32_t nunits = (N / 16u) * c.nkb;
                 rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F, CH>), dim3((nunits + 7u) / 8u),
-                              dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits, 0u, cached_flag);
-                if (cache_miss) {
-                    if (rc == RAD_OK) {
-                        cache_inst->map.emplace(cache_key, pending_ent);
-                    } else {
-                        (void)hipFree(pending_ent.ptr);
-                    }
-                    cache_miss = false;
-                    cache_lk.unlock();
-                }
+                              dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits,
+                              (uint32_t)(c.w_row >> 4), cached_flag);
+                iqr_wcache_finish(slot, rc);
                 if (rc != RAD_OK) return R2D_NO(RAD_E_DEVICE);
                 const uint32_t ns = N;
                 const uint32_t n0 = 0u;
@@ -1401,8 +1730,12 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                     const uint32_t g128 = (ns / 128u) * ((M + 127u) / 128u);
                     if (M >= 128u && g128 >= 108u) {
                         const dim3 pgrid(ns / 128u, (M + 127u) / 128u);
-                        rc = R2D_EMIT(stream, (iqr_pf_dot4_128_kernel<F, CH>), pgrid, dim3(256), 0,
-                                      c, x, xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0);
+                        if constexpr (F::SC == kRowF32)
+                            rc = R2D_EMIT(stream, (iqr_pf_dot4_k128_kernel<F, CH>), pgrid, dim3(256), 0,
+                                          c, x, xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0);
+                        else
+                            rc = R2D_EMIT(stream, (iqr_pf_dot4_128_kernel<F, CH>), pgrid, dim3(256), 0,
+                                          c, x, xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0);
                     } else {
                         const dim3 pgrid(ns / 128u, (M + 63u) / 64u);
                         rc = R2D_EMIT(stream, (iqr_pf_dot4_kernel<F, false, CH>), pgrid, dim3(256), 0, c, x,
@@ -1428,7 +1761,8 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                     const uint32_t ns = std::min(n_chunk, N - n0);
                     const uint32_t nunits = (ns / 16u) * c.nkb;
                     rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F, CH>), dim3((nunits + 7u) / 8u),
-                                  dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits, n0 / 16u,
+                                  dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits,
+                                  (uint32_t)(n0 / 16u + (c.w_row >> 4)),
                                   (uint32_t*)nullptr);
                     if (rc != RAD_OK) break;
                     uint32_t sk = iqr_pf_sk(M, ns, c.nkb);
@@ -1461,8 +1795,12 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                         const uint32_t g128 = (ns / 128u) * ((M + 127u) / 128u);
                         if (M >= 128u && g128 >= 108u) {
                             const dim3 pgrid(ns / 128u, (M + 127u) / 128u);
-                            rc = R2D_EMIT(stream, (iqr_pf_dot4_128_kernel<F, CH>), pgrid, dim3(256), 0,
-                                          c, x, xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0);
+                            if constexpr (F::SC == kRowF32)
+                                rc = R2D_EMIT(stream, (iqr_pf_dot4_k128_kernel<F, CH>), pgrid, dim3(256), 0,
+                                              c, x, xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0);
+                            else
+                                rc = R2D_EMIT(stream, (iqr_pf_dot4_128_kernel<F, CH>), pgrid, dim3(256), 0,
+                                              c, x, xs, w_i8, y, M, (uint32_t)g.K, N, a_ld, sa_ld, n0);
                         } else {
                             const dim3 pgrid(ns / 128u, (M + 63u) / 64u);
                             rc = R2D_EMIT(stream, (iqr_pf_dot4_kernel<F, false, CH>), pgrid, dim3(256), 0, c, x,
@@ -1537,6 +1875,30 @@ template <class F>
 int launch_multi_form(const IqrMultiSlices& S, uint32_t total_blocks, uint32_t M, bool chain,
                       RadStream stream) {
     int rc = RAD_E_SHAPE;
+    if (M > 8u) {
+        uint32_t nt = 0u;
+        for (uint32_t s = 0u; s < S.n; ++s) {
+            if ((S.N[s] % 128u) != 0u || !S.w[s]) return R2D_NO(RAD_E_SHAPE);
+            nt += S.N[s] / 128u;
+        }
+        if (nt == 0u) return R2D_NO(RAD_E_SHAPE);
+        const uint32_t K = S.c[0].nkb * kBlock;
+        for (uint32_t s = 0u; s < S.n; ++s) {
+            const uint32_t nunits = (S.N[s] / 16u) * S.c[s].nkb;
+            rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F, R2dUnchained>),
+                          dim3((nunits + 7u) / 8u), dim3(256), 0, S.c[s], S.w[s], K, nunits,
+                          (uint32_t)(S.c[s].w_row >> 4), S.wflag[s]);
+            if (rc != RAD_OK) return R2D_NO(RAD_E_DEVICE);
+        }
+        const dim3 pgrid(nt, (M + 127u) / 128u);
+        if constexpr (F::SC == kRowF32)
+            rc = R2D_EMIT(stream, (iqr_pf_dot4_k128_multi_kernel<F, R2dUnchained>), pgrid, dim3(256), 0,
+                          S, M, K);
+        else
+            rc = R2D_EMIT(stream, (iqr_pf_dot4_128_multi_kernel<F, R2dUnchained>), pgrid, dim3(256), 0,
+                          S, M, K);
+        return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+    }
     const bool wide = total_blocks >= 128u;
 #define R2D_IQR_MGV(mt_, kw_)                                                                    \
     rc = chain                                                                                   \
