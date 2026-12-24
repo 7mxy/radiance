@@ -39,6 +39,7 @@
 #include "rad_mtp_traversal.h"
 #include "../plugin/spechub/spechub.h"
 #include "sched/draft_depth.h"
+#include "sched/mtp_couple_bind.h"
 
 #include <algorithm>
 #include <functional>
@@ -1292,15 +1293,26 @@ TEST(draft_depth_rule_decides_each_round_from_the_rounds_it_may_read) {
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) == 0.6);
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_PATH) < 0);
     {
+        RadMtpCoupleState st1 = st;
+        st1.status = 2; st1.round = 1; st1.x = 5;
         RadMtpCoupleDraw d{};
         d.seed = 7; d.base = 11; d.seq = 1; d.card = 3; d.mode = 0;
-        st.draw = d;
-        std::vector<RadMtpCoupleState> bound;
-        CHECK(mtp_couple_bind_rounds(&st, 1, 1, 0, d, 0, false, 1, &bound));
-        CHECK(bound.size() == 1 && bound[0].status == 2);
-        bound.clear();
-        d.mode = 1; st.draw = d;
-        CHECK(!mtp_couple_bind_rounds(&st, 1, 1, 0, d, 0, true, 1, &bound));
+        st1.draw = d;
+        MtpCoupleBindPoint bp{};
+        bp.found = true; bp.live = true; bp.n_out = 10;
+        StepSlot slot{};
+        slot.tok[1] = 5;
+        RadMtpCoupleState bound[1]{};
+        int n_bound = 0;
+        std::string why;
+        CHECK_EQ(mtp_couple_bind_rounds(bp, d, &st1, 1, 1, slot, 1024, bound, &n_bound, &why), RAD_OK);
+        CHECK_EQ(n_bound, 1);
+        CHECK_EQ(bound[0].status, 2);
+        d.mode = 1; st1.draw = d;
+        n_bound = 0; why.clear();
+        CHECK_EQ(mtp_couple_bind_rounds(bp, d, &st1, 1, 1, slot, 1024, bound, &n_bound, &why), RAD_E_STATE);
+        CHECK_EQ(n_bound, 0);
+        CHECK(!why.empty());
     }
     st.status = 0;
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) < 0);
