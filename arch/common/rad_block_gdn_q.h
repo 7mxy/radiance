@@ -201,11 +201,14 @@ struct GdnQ {
      * (its piece path), asked by a caller that must know before it commits to a schedule. */
     bool takes_pieces(const RadBatch* batch, const ArPieces* pieces,
                       bool need_done = true) const {
+        const bool ck_ok = !pieces || batch->ckpt_cut <= 0 || batch->ckpt_cut >= batch->n_tok ||
+                           batch->ckpt_cut == pieces->rows ||
+                           (batch->ckpt_cut > pieces->rows && pieces->cu_ck != nullptr);
         return pieces && pieces->cu &&
                (need_done ? pieces->cuts(batch->n_tok)
                           : (pieces->rows > 0 && batch->n_tok > pieces->rows)) &&
                batch->n_tok <= 2 * pieces->rows && (ext_in || pieces->in_ready) && !op_add &&
-               batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL;
+               batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL && ck_ok;
     }
     /* Whether a step of T rows issues the all-reduce itself, asked by a caller before taking it
      * over; and that all-reduce over rows [r0, r0 + rows) of the output. */

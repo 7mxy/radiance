@@ -1210,14 +1210,14 @@ static const RadConstraint cHcReadE4m3[] = {
     C_IN("dtype", "bf16"), C_IN("mix", "e4m3"),
 };
 static const RadConstraint cHcWreadArE4m3[] = {
-    C_GE("M", 1), C_LE("M", 16), C_DIV("n", 512), C_LE("n", 7552), C_EQ("hc", 4),
+    C_GE("M", 1), C_LE("M", 16), C_GE("n", 2048), C_LE("n", 2560), C_DIV("n", 512), C_EQ("hc", 4),
     C_GE("lowrank", 256), C_DIV("lowrank", 64), C_LE("lowrank", 320),
     C_DIV("group", 128), C_LE("group", 128), C_LE("inject", 1),
     C_IN("dtype", "bf16"), C_IN("mix", "e4m3"), C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
 };
 static const RadConstraint cHcGwreadArE4m3[] = {
-    C_GE("M", 1), C_LE("M", 16), C_DIV("n", 512), C_LE("n", 7552), C_EQ("hc", 4),
+    C_GE("M", 1), C_LE("M", 16), C_GE("n", 2048), C_LE("n", 2560), C_DIV("n", 512), C_EQ("hc", 4),
     C_GE("lowrank", 256), C_DIV("lowrank", 64), C_LE("lowrank", 320),
     C_DIV("group", 128), C_LE("group", 128), C_LE("inject", 1),
     C_IN("dtype", "bf16"), C_IN("mix", "e4m3"), C_EQ("world_size", 4), C_EQ("wire", 0),
@@ -5001,7 +5001,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 
 { "hc_write_read_ar_e4m3", "hc_write_read_ar", "norm",
   "the four-rank exact decode write fused in front of hc_read_e4m3's normdec in one launch",
-  "M 1..16; n a multiple of 512 and at most 7552; hc 4; lowrank 256 or 320; "
+  "M 1..16; n 2048 or 2560; hc 4; lowrank 256 or 320; "
   "group 0 or 128; exact wire at four ranks, all peer-accessible",
   "as hc_read_e4m3, plus the exact four-rank all-reduce of x and bf16 inj_prev",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
@@ -5012,7 +5012,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 
 { "hc_gather_write_read_ar_e4m3", "hc_gather_write_read_ar", "norm",
   "the four-rank exact decode gather+write fused in front of hc_read_e4m3's normdec in one launch",
-  "M 1..16; n a multiple of 512 and at most 7552; hc 4; lowrank 256 or 320; "
+  "M 1..16; n 2048 or 2560; hc 4; lowrank 256 or 320; "
   "group 0 or 128; top_k 1..64; exact wire at four ranks, all peer-accessible",
   "as hc_read_e4m3, plus MoE gather, exact four-rank all-reduce of x, and bf16 inj_prev",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,

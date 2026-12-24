@@ -486,7 +486,7 @@ inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t ro
     if (g.world == 4 && rows >= 1 && mix_e4m3 && c.hc == 4 &&
         g.n_embd % 512 == 0 && g.n_embd / 8 <= 512 && c.lowrank % 64 == 0 &&
         c.lowrank <= 512 && (c.lowrank == 320 || c.lowrank == 256) &&
-        ar_wide_write_exact(g, 4)) {
+        ar_wide_write_exact(g, 1)) {
         const int64_t nsub = (c.hc * g.n_embd) / 128;
         int s_slices = 0;
         for (int s = 16; s >= 1 && !s_slices; --s)
@@ -557,7 +557,7 @@ inline int HyperConn::declare_gwread_ar(RadBuilder* b, rad_buf inj_prev_, int64_
                                         const GatherSrc& gs) {
     if (!op_wread_ar || !inj_prev_ || inj_prev_ != inj_prev ||
         gs.top_k <= 0 || !gs.ye || !gs.ew || !gs.sorted) return RAD_OK;
-    if (rows < 1 || g.world != 4 || !ar_wide_write_exact(g, 4)) return RAD_OK;
+    if (rows < 1 || g.world != 4 || !ar_wide_write_exact(g, 1)) return RAD_OK;
     if (rows > 16) rows = 16;
     const bool shared = gs.sh && gs.sg;
     const rad_weight wts[4] = { w_norm, w_down, w_up, w_inj };

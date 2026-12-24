@@ -1062,9 +1062,12 @@ extern "C" int r2d_rad_ar_gather_pack_4rank(const RadArgs* a, RadStream s) {
         tot_bytes    += nb_in;
     }
     for (int i = 0; i < nseg; ++i)
-        for (int j = 0; j < nseg; ++j)
+        for (int j = 0; j < nseg; ++j) {
             if (i != j && ip_a[j] < op_a[i] + 4 * nb_a[i] && op_a[i] < ip_a[j] + nb_a[j])
                 return R2D_NO(RAD_E_INVAL);
+            if (i < j && op_a[i] < op_a[j] + 4 * nb_a[j] && op_a[j] < op_a[i] + 4 * nb_a[i])
+                return R2D_NO(RAD_E_INVAL);
+        }
     if (tot_bytes / 16 > in->slot16) return R2D_NO(RAD_E_SCRATCH);
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;

@@ -29,7 +29,7 @@ namespace {
  * last bit of every channel. */
 template <uint32_t NTHR>
 __global__ __launch_bounds__(NTHR) void scale_rows_kernel(
-    const uint16_t* __restrict__ x, const uint16_t* __restrict__ sc,
+    const uint16_t* x, const uint16_t* __restrict__ sc,
     const uint16_t* ad, uint16_t* y,
     uint32_t M, uint32_t n, uint32_t x_ld, uint32_t s_ld, uint32_t a_ld, uint32_t y_ld, int sig) {
     const uint32_t m = blockIdx.x;
@@ -46,7 +46,7 @@ __global__ __launch_bounds__(NTHR) void scale_rows_kernel(
 
 template <uint32_t NTHR>
 __global__ __launch_bounds__(NTHR) void scale_rows_vec8_kernel(
-    const uint16_t* __restrict__ x, const uint16_t* __restrict__ sc,
+    const uint16_t* x, const uint16_t* __restrict__ sc,
     const uint16_t* ad, uint16_t* y,
     uint32_t M, uint32_t n8, uint32_t x_ld8, uint32_t s_ld, uint32_t a_ld8, uint32_t y_ld8, int sig) {
     const uint32_t m = blockIdx.x;

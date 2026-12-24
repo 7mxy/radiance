@@ -290,6 +290,13 @@ int ref_all_gather_pack(const RadArgs* a, RadStream) {
         const int64_t esz = rad_dtype_bytes(x->dtype, 1);
         if (nel <= 0 || numel(y) < nel * world) return RAD_E_SHAPE;
         if (esz <= 0 || y->dtype != x->dtype) return RAD_E_DTYPE;
+    }
+
+    for (int s = 0; s < nseg; ++s) {
+        const RadTensor* x = &a->t[2 * s];
+        const RadTensor* y = &a->t[2 * s + 1];
+        const int64_t nel = numel(x);
+        const int64_t esz = rad_dtype_bytes(x->dtype, 1);
         if (world <= 1) {
             for (int64_t i = 0; i < nel; ++i) {
                 void* dst = (char*)y->data + offlin(y, i) * esz;

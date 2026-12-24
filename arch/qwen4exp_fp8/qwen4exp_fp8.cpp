@@ -3382,7 +3382,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             /* The writes, and the next layer's reads beside the last piece's all-reduce. PLE adds into
              * every row of the stream before the next layer reads it, so there the reads wait. */
             ArPieces nx_pc{};
-            nx_pc.rows = R; nx_pc.done = mix_ar_piece; nx_pc.cu = gcu;
+            nx_pc.rows = R; nx_pc.done = mix_ar_piece; nx_pc.cu = gcu; nx_pc.cu_ck = gcu_ck;
             const bool nx_gdn_pipe = K == 2 && wfuse && nx && !nx->full && !ple_next && !steered &&
                                      m.n_taps == 0 && gcu != nullptr &&
                                      nx->gdn.takes_pieces(batch, &nx_pc) &&
@@ -3513,7 +3513,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
      * wherever anything between would read the stream. */
     const bool wfuse = !m.calib.on && !m.moecfg.calib && !dbg_resid_on();
     const HyperConn* pend = nullptr;
-    const bool wfuse_ar = wfuse && T >= 1 && T <= 16 && g.world == 4 && ar_wide_write_exact(g, 4);
+    const bool wfuse_ar = wfuse && T >= 1 && T <= 16 && g.world == 4 && ar_wide_write_exact(g, T);
     auto wflush = [&] { if (pend) { pend->write(c, T, 0, T); pend = nullptr; } };
     auto wdefer = [&](const HyperConn& hcn) {
         wflush();

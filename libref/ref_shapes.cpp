@@ -2217,6 +2217,7 @@ static int moe_gemm_q_classes(const RadParam* p, int n_p, int operand, const cha
     if (col_off < 0 || col_n < 0 || (col_n == 0 && col_off != 0) ||
         (col_n > 0 && (col_n > N || col_off > N - col_n)))
         return RAD_E_UNSUPPORTED;
+    if (col_n > 0 && (ncls != 4 || GD("parts", 1) != 1)) return RAD_E_UNSUPPORTED;
     const int64_t N_out = col_n > 0 ? col_n : N;
     return o.t(D, { M * k, N_out }).skip().finish(op, operand, out);
 }

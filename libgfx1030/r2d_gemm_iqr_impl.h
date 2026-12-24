@@ -643,11 +643,15 @@ __global__ __launch_bounds__(256)
 void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint32_t nunits,
                              uint32_t rt0, uint32_t* __restrict__ done_flag = nullptr) {
     if constexpr (CH::on) r2d_chain_wait();
-    if (done_flag &&
-        __builtin_amdgcn_readfirstlane(
-            __hip_atomic_load(done_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) != 0u) {
-        if constexpr (CH::on) r2d_chain_done();
-        return;
+    if (done_flag) {
+        __shared__ uint32_t s_done;
+        if (threadIdx.x == 0u)
+            s_done = __hip_atomic_load(done_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        __syncthreads();
+        if (s_done != 0u) {
+            if constexpr (CH::on) r2d_chain_done();
+            return;
+        }
     }
     using D = Dec<F>;
     __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
@@ -1292,48 +1296,59 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
         g.scratch && g.scratch_bytes >= (long long)align256(128LL * g.K)) {
         int8_t* cached_w = nullptr;
         uint32_t* cached_flag = nullptr;
+        IqrWCacheInst* cache_inst = nullptr;
+        IqrWCacheKey cache_key{};
+        IqrWCacheEntry pending_ent{};
+        bool cache_miss = false;
+        std::unique_lock<std::mutex> cache_lk;
         if (g.instance && iqr_wcache_enabled()) {
-            auto* inst = static_cast<IqrWCacheInst*>(g.instance);
-            const IqrWCacheKey key{ c.W, c.S, N, (uint32_t)g.K, g.word };
-            {
-                std::lock_guard<std::mutex> lk(inst->mu);
-                auto it = inst->map.find(key);
-                if (it != inst->map.end()) {
+            cache_inst = static_cast<IqrWCacheInst*>(g.instance);
+            cache_key = IqrWCacheKey{ c.W, c.S, N, (uint32_t)g.K, g.word };
+            cache_lk = std::unique_lock<std::mutex>(cache_inst->mu);
+            auto it = cache_inst->map.find(cache_key);
+            if (it != cache_inst->map.end()) {
+                bool sync_ok = true;
+                if (!it->second.host_synced && it->second.first_stream != (void*)stream) {
+                    /* Sync under inst->mu so concurrent streams wait until the first
+                     * writer finishes, and avoid dereferencing a possibly destroyed
+                     * stream handle (or skipping nullptr default stream). */
+                    if (hipDeviceSynchronize() == hipSuccess)
+                        it->second.host_synced = true;
+                    else
+                        sync_ok = false;
+                }
+                if (sync_ok) {
                     cached_w = it->second.ptr;
                     cached_flag = it->second.done_flag;
-                    if (!it->second.host_synced && it->second.first_stream != (void*)stream) {
-                        /* Sync under inst->mu so concurrent streams wait until the first
-                         * writer finishes, and avoid dereferencing a possibly destroyed
-                         * stream handle (or skipping nullptr default stream). */
-                        if (hipDeviceSynchronize() == hipSuccess)
-                            it->second.host_synced = true;
-                    }
-                } else {
-                    const size_t w_bytes_aligned = align256((size_t)N * (size_t)g.K);
-                    const size_t alloc_bytes = w_bytes_aligned + 256;
-                    int cur_dev = 0;
-                    if (hipGetDevice(&cur_dev) == hipSuccess) {
-                        size_t free_b = 0, tot_b = 0;
-                        if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
-                            free_b >= alloc_bytes + (1536ull << 20)) {
-                            int8_t* ptr = nullptr;
-                            if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
-                                uint32_t* dflag = (uint32_t*)(ptr + w_bytes_aligned);
-                                /* Init on the null stream + sync so it is ordered before `stream`
-                                 * without inserting a one-time memset into `stream`'s AQL tape. */
-                                if (hipMemset(dflag, 0, 8) == hipSuccess &&
-                                    hipDeviceSynchronize() == hipSuccess) {
-                                    inst->map.emplace(key, IqrWCacheEntry{
-                                        cur_dev, ptr, dflag, alloc_bytes, (void*)stream, false });
-                                    cached_w = ptr;
-                                    cached_flag = dflag;
-                                } else {
-                                    (void)hipFree(ptr);
-                                }
+                }
+                cache_lk.unlock();
+            } else {
+                const size_t w_bytes_aligned = align256((size_t)N * (size_t)g.K);
+                const size_t alloc_bytes = w_bytes_aligned + 256;
+                int cur_dev = 0;
+                if (hipGetDevice(&cur_dev) == hipSuccess) {
+                    size_t free_b = 0, tot_b = 0;
+                    if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess &&
+                        free_b >= alloc_bytes + (1536ull << 20)) {
+                        int8_t* ptr = nullptr;
+                        if (hipMalloc((void**)&ptr, alloc_bytes) == hipSuccess && ptr) {
+                            uint32_t* dflag = (uint32_t*)(ptr + w_bytes_aligned);
+                            /* Init on the null stream + sync so it is ordered before `stream`
+                             * without inserting a one-time memset into `stream`'s AQL tape. */
+                            if (hipMemset(dflag, 0, 8) == hipSuccess &&
+                                hipDeviceSynchronize() == hipSuccess) {
+                                pending_ent = IqrWCacheEntry{
+                                    cur_dev, ptr, dflag, alloc_bytes, (void*)stream, false };
+                                cached_w = ptr;
+                                cached_flag = dflag;
+                                cache_miss = true;
+                            } else {
+                                (void)hipFree(ptr);
                             }
                         }
                     }
                 }
+                if (!cache_miss) cache_lk.unlock();
             }
         }
         if (cached_w) {
@@ -1345,6 +1360,15 @@ int launch_form(const Operands& g, RadStream stream, const GatedOut* gout = null
                 const uint32_t nunits = (N / 16u) * c.nkb;
                 rc = R2D_EMIT(stream, (iqr_decode_to_i8_kernel<F, CH>), dim3((nunits + 7u) / 8u),
                               dim3(256), 0, c, w_i8, (uint32_t)g.K, nunits, 0u, cached_flag);
+                if (cache_miss) {
+                    if (rc == RAD_OK) {
+                        cache_inst->map.emplace(cache_key, pending_ent);
+                    } else {
+                        (void)hipFree(pending_ent.ptr);
+                    }
+                    cache_miss = false;
+                    cache_lk.unlock();
+                }
                 if (rc != RAD_OK) return R2D_NO(RAD_E_DEVICE);
                 const uint32_t ns = N;
                 const uint32_t n0 = 0u;
