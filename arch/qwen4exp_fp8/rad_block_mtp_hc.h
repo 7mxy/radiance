@@ -552,7 +552,7 @@ inline void MtpHcBlock::step(RadCtx* c, const RadBatch* batch) const {
         };
         auto wait1 = [&] { rad_lane_join(c, 1, 0); };
         const rad_buf hin_buf = sp_h_direct ? w.src : w.hin;
-        auto sp0 = [&](int p) { return (int64_t)p * sp_piece_cap; };
+        auto sp0 = [&](int p) { return p == 0 ? 0LL : p_sr[0]; };
         auto rp  = [&](int p) { return p_r0[p] + (int64_t)g.rank * p_sr[p]; };
         auto issue_embed_rs = [&](int p, bool ov) {
             RAD_ISSUE_N(c, ov ? op_embed_rs_ov : op_embed_rs, p_rn_pad[p] * g.n_embd,

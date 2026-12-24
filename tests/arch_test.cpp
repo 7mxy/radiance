@@ -21604,3 +21604,137 @@ TEST(gdn_refuses_max_spec_above_15_at_declare) {
         CHECK_EQ(rc, RAD_E_UNSUPPORTED);
     }
 }
+
+/* Under expert_tiered, Engine::probe_arena_levels() re-declares buffers at smaller max_tok levels
+ * (shape_probe), shrinking b_sp_* to 2 * (min(level_rows, full_piece_rows) / 4) rows while runtime
+ * keeps full-declare m.sp_cap / m.mtp.sp_piece_cap. Both MTP and trunk SP-HC must pack piece 1
+ * immediately after piece 0 so every sp_* slice stays inside the active arena level's template. */
+TEST(flashnext_sp_hc_fits_shrunk_shape_probe_arena_levels) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    RadEncoding r8 = fwht_enc(RAD_I8);
+    REQUIRE(rad_enc_valid(&r8));
+
+    auto add_sp_encs = [&](RadBuilder& b) {
+        b.encs = { { "draft_head", u2_head() } };
+        for (const char* name : { "ssm_inz.weight", "attn_qg.weight", "qsa_qk.weight",
+                                  "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                                  "ssm_out.weight", "ffn_gate_up_shexp", "ffn_down_shexp",
+                                  "ffn_gate_up_exps", "ffn_down_exps" })
+            b.encs.push_back({ name, r8 });
+    };
+
+    auto check_sp_bounds = [&](const RadBuilder& full_b, const RadBuilder& probe_b,
+                               const RadCtx& c) -> int {
+        std::map<std::string, RecBuf> probe_by_name;
+        for (const RecBuf& rb : probe_b.bufs) probe_by_name[rb.name] = rb;
+        int rs_count = 0;
+        for (const RecIssue& iss : c.issues) {
+            const RecOp* o = full_b.op_of(iss.op);
+            if (!o) continue;
+            if (o->op == "ar_reduce_scatter") ++rs_count;
+            for (const RadOperand& opd : iss.opd) {
+                if (opd.kind != RAD_OPK_BUF || opd.handle == 0 ||
+                    opd.handle > (rad_buf)full_b.bufs.size())
+                    continue;
+                const RecBuf& fb = full_b.bufs[opd.handle - 1];
+                if (fb.name.rfind("sp_", 0) != 0) continue;
+                auto it = probe_by_name.find(fb.name);
+                CHECK(it != probe_by_name.end());
+                if (it == probe_by_name.end()) continue;
+                const RecBuf& pb = it->second;
+                int64_t numel = 1;
+                for (uint32_t d = 0; d < pb.d.rank; ++d) numel *= pb.d.shape[d];
+                int64_t row_stride = 1;
+                for (uint32_t d = 1; d < pb.d.rank; ++d) row_stride *= pb.d.shape[d];
+                const int64_t r = opd.rows > 0 ? opd.rows : pb.d.shape[0];
+                const int64_t k = opd.cols > 0 ? opd.cols : row_stride;
+                const int64_t end = opd.offset + r * k;
+                CHECK(opd.offset >= 0);
+                CHECK(end <= numel);
+            }
+        }
+        return rs_count;
+    };
+
+    auto reset_pipe_cu = []() {
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = nullptr;
+        m.pipe_cu_tried = false;
+    };
+
+    /* Case A: 4096/2048 full declare + 512-row arena level, 440-token MTP SP-HC history pass. */
+    {
+        RadBuilder full_b, probe_b;
+        add_sp_encs(full_b);
+        add_sp_encs(probe_b);
+        RadBuildCtx ctx = q4_ctx(0, 4, 32);
+        ctx.max_tok = 4096;
+        ctx.max_mixed_tok = 2048;
+        ctx.max_spec = 11;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&full_b, &meta, &ctx); }),
+                   RAD_OK);
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.sp_hc_on);
+        REQUIRE(m.mtp.op_embed_rs != 0);
+        REQUIRE_EQ(m.sp_cap, 512);
+        REQUIRE_EQ(m.mtp.sp_piece_cap, 512);
+
+        RadBuildCtx pctx = ctx;
+        pctx.shape_probe = 1;
+        pctx.max_tok = 512;
+        pctx.max_mixed_tok = 512;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&probe_b, &meta, &pctx); }),
+                   RAD_OK);
+        const RecBuf* pspx = find_b(probe_b, "sp_x");
+        REQUIRE(pspx != nullptr);
+        CHECK_EQ(pspx->d.shape[0], 256);
+
+        const auto pf = kit(full_b, {}, { 440 }, 440);
+        const auto his = history_pass(full_b, *pf);
+        const auto v = run_passes(full_b, qwen4exp_fp8::step, { pf.get(), his.get() }, 0, 4);
+        CHECK_PASSES(full_b, v);
+        CHECK(v[0]->step_fail.empty());
+        CHECK(v[1]->step_fail.empty());
+        const int rs_mtp = check_sp_bounds(full_b, probe_b, *v[1]);
+        CHECK(rs_mtp >= 2);
+        reset_pipe_cu();
+    }
+
+    /* Case B: 8192/4096 full declare + 2048-row arena level, 1500-token trunk SP-HC prefill pass. */
+    {
+        RadBuilder full_b, probe_b;
+        add_sp_encs(full_b);
+        add_sp_encs(probe_b);
+        RadBuildCtx ctx = q4_ctx(0, 4, 32);
+        ctx.max_tok = 8192;
+        ctx.max_mixed_tok = 4096;
+        ctx.max_spec = 11;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&full_b, &meta, &ctx); }),
+                   RAD_OK);
+        qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.sp_hc_on);
+        REQUIRE_EQ(m.sp_cap, 1024);
+
+        RadBuildCtx pctx = ctx;
+        pctx.shape_probe = 1;
+        pctx.max_tok = 2048;
+        pctx.max_mixed_tok = 2048;
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&probe_b, &meta, &pctx); }),
+                   RAD_OK);
+        const RecBuf* pspx = find_b(probe_b, "sp_x");
+        REQUIRE(pspx != nullptr);
+        CHECK_EQ(pspx->d.shape[0], 1024);
+
+        const auto pf = kit(full_b, {}, { 1500 }, 1500);
+        const auto v = run_passes(full_b, qwen4exp_fp8::step, { pf.get() }, 0, 4);
+        /* Note: lint_step flags partial-slice writes to sp_* and repeated ple.step_sp spans,
+         * which are pre-existing in SP-HC; this test asserts step_fail is empty and every sp_*
+         * operand slice fits inside the shrunk 2048-row shape_probe arena level. */
+        CHECK(v[0]->step_fail.empty());
+        const int rs_trunk = check_sp_bounds(full_b, probe_b, *v[0]);
+        CHECK(rs_trunk >= 1);
+        reset_pipe_cu();
+    }
+}

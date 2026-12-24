@@ -2763,7 +2763,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         }
     }
     auto sr  = [&](int64_t p) { return rn_pad(p) / 4; };
-    auto sp0 = [&](int64_t p) { return p * m.sp_cap; };
+    auto sp0 = [&](int64_t p) { return p == 0 ? 0LL : sr(0); };
     auto rp  = [&](int64_t p) { return r0(p) + (int64_t)g.rank * sr(p); };
 
     const int64_t ple_h = (m.ple_layer >= 0) ? m.ple.c.hist() : 0;
@@ -3262,7 +3262,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                         /* Overlap Piece 1 Q/K/V projections + prologue + kv_store with issue_ag_qsa_sel(1). */
                         l.attn.proj_piece(c, T, r0(1), rn(1));
                     }
-                    MixRs mrs{c, &m, m.sp_cap};
+                    MixRs mrs{c, &m, sr(0)};
                     ArPieces pc{};
                     pc.rows = R; pc.done = mix_rs_piece; pc.u = &mrs; pc.cu = gcu;
                     void (*wait_sel1_fn)(void*) = [](void* u) { rad_lane_join((RadCtx*)u, 1, 0); };
