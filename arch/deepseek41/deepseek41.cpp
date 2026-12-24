@@ -431,6 +431,11 @@ struct Model {
      * plane (index_runs()), at most `iparts` runs a step; `kwords` is index_candidates' keep, a bit
      * a block of the candidate layer's width, i32 words a row (0: the model has no candidates). */
     int64_t irows = 0, iparts = 0, kwords = 0;
+    /* Prompt-tail prefill (RADIANCE_DS41_PREFILL_TAIL=1, ptail_setup): the last layer that keeps
+     * state past a sliding window (the highest kv source, 20 on V4.1), and the rows before the end
+     * of a prefill that must run every layer above it. -1 / 0: off. */
+    int ptail_cut = -1;
+    int64_t ptail_rows = 0;
     /* The attention world (geometry()): attention ranks [0, aw), this rank's index `ar` in it and
      * its `gr` output groups; `zero` for an attention-zero rank. */
     int aw = 1, ar = 0;
@@ -2571,6 +2576,8 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
 }
 
 /* ------------------------------------------------------------------ declare */
+static void ptail_setup(RadBuilder* b, Model& m);
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS)
         return RAD_E_INVAL;
@@ -2820,6 +2827,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.dsp.on) DS_TRY(dsp_declare(b, m, ctx));
     /* The vision tower last: its blocks are separate movement units after every language layer. */
     DS_TRY(m.vis.declare(b, meta, ctx, nm, c.n_embd, (int)c.n_layer));
+    if (real) {
+        m.ptail_cut = real->ptail_cut;
+        m.ptail_rows = real->ptail_rows;
+    } else {
+        ptail_setup(b, m);
+    }
     rad_note(b, "DeepSeek-V4.1: %lld layers, hc %lld, window %lld, %zu kv sources, %zu index "
                 "sources, %lld experts top-%lld, Engram at %zu layers",
              (long long)c.n_layer, (long long)c.hc, (long long)c.window, c.kv_src.size(),
@@ -2832,6 +2845,89 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         rad_note(b, "routed experts split unevenly (expert-split): rank %d holds %lld of %lld a layer, from %lld",
                  g.rank, (long long)m.ne_rank, (long long)c.n_expert, (long long)m.ne_base);
     return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ prompt-tail prefill
+ * The layers above the highest kv source keep no per-row state of their own except their sliding
+ * window: their compressed and index keys are the source layer's (YOCO; V4.1's layers 21-39 read
+ * layer 20's), their indexers only score against those keys, and no Engram or compressor tail
+ * lives above it. A row's upper-layer output therefore reaches later rows only through the window,
+ * `window - 1` rows further per layer. Over a prefill whose rows from `start` on run every layer,
+ * rows of the top layer's output from start + n_up * (window - 1) on are exactly what a full
+ * prefill computes (by induction over the layers; the lower layers are untouched). What a decode
+ * step and the drafter read of the prompt is the last `window` rows of every layer's window, and
+ * the drafter's context keys from the top layers' rows over its own window (window + block +
+ * max_spec rows). So a prefill chunk whose rows all lie
+ *     rows = cone + window,   cone = A + n_up * (window - 1),   A = the drafter's (or trunk's)
+ * window rows, or more before the end of the prefill may stop after the cut layer: the final
+ * state, the logits and the drafter's keys are unchanged (one extra window of margin). On
+ * V4.1-1214, cone = 138 + 19 * 127 = 2551 and rows = 2679, 2688 rounded to the quantum; under
+ * --prefix-resume exact the core raises it by an interval so the tail snapshot stays exact. vLLM's "SWA bounded replay" runs only
+ * the last 128 rows and clips the windows (inexact); this keeps the whole cone and is exact in
+ * arithmetic. Bits can still differ where the MoE batches a row with the cone's rows. */
+extern "C" void rad_prefill_tail_register(int64_t rows, int64_t cone) __attribute__((weak));
+extern "C" int  rad_prefill_tail_skip(int64_t step) __attribute__((weak));
+
+static bool ptail_requested() {
+    const char* s = std::getenv("RADIANCE_DS41_PREFILL_TAIL");
+    return s && !std::strcmp(s, "1");
+}
+
+static void ptail_setup(RadBuilder* b, Model& m) {
+    const auto& c = m.c;
+    const auto& g = m.g;
+    m.ptail_cut = -1;
+    m.ptail_rows = 0;
+    if (!ptail_requested()) return;
+    if (!rad_prefill_tail_register || !rad_prefill_tail_skip) {
+        rad_note(b, "prompt-tail prefill requested but this engine has no rad_prefill_tail_* entry "
+                    "points: every prefill row runs every layer");
+        return;
+    }
+    int cut = -1;
+    for (int64_t s : c.kv_src) cut = std::max(cut, (int)s);
+    for (int64_t p : c.ple) cut = std::max(cut, (int)p);
+    if (c.cand >= 0) cut = std::max(cut, (int)c.cand);
+    const char* why = nullptr;
+    if (cut < 0 || cut + 1 >= c.n_layer) why = "no layer above the last kv source";
+    else if (c.window <= 1) why = "no sliding window";
+    for (int l = cut + 1; !why && l < c.n_layer; ++l) {
+        const int64_t r = c.ratio[(size_t)l];
+        if (c.is_src(l) || r > 1) why = "a layer above the cut keeps compressed state";
+        else if (r == 1 && c.src_of[(size_t)l] > cut) why = "a layer above the cut reads its own keys";
+    }
+    if (!why && m.calib_hi > m.calib_lo) why = "--calib-layers taps every layer's prefill rows";
+    if (!why && m.dsp.on)
+        for (int64_t t : m.dsp.taps)
+            if (t <= cut) why = "a drafter tap at or below the cut";
+    if (why) {
+        rad_note(b, "prompt-tail prefill off: %s", why);
+        if (g.rank == 0) rad_prefill_tail_register(0, 0);
+        return;
+    }
+    const int64_t n_up = c.n_layer - 1 - cut;
+    const int64_t a = m.dsp.on ? c.window + m.dsp.block + g.max_spec : c.window + g.max_spec;
+    const int64_t cone = a + n_up * (c.window - 1);
+    int64_t rows = cone + c.window;
+    if (const char* s = std::getenv("RADIANCE_DS41_PREFILL_TAIL_ROWS")) {
+        const long long v = std::atoll(s);
+        if (v > rows) rows = v;          /* a larger margin only; never below the cone */
+    }
+    rows = (rows + 15) / 16 * 16;
+    m.ptail_cut = cut;
+    m.ptail_rows = rows;
+    rad_prefill_tail_register(rows, cone);
+    rad_note(b, "prompt-tail prefill: prefill chunks %lld or more rows before their end stop after "
+                "layer %d (%lld upper layers, window %lld, drafter window %lld, cone %lld); opt-in, "
+                "exact in arithmetic", (long long)rows, cut, (long long)n_up, (long long)c.window,
+             (long long)a, (long long)cone);
+}
+
+/* Whether this trunk step runs only up to m.ptail_cut. */
+static bool ptail_step(const Model& m, const RadBatch* batch) {
+    return m.ptail_cut >= 0 && batch->draft_pass == 0 && batch->n_out == 0 && batch->n_seq == 1 &&
+           batch->n_seq_decode == 0 && batch->n_spec == 0 && rad_prefill_tail_skip &&
+           rad_prefill_tail_skip(batch->step) != 0;
 }
 
 /* ------------------------------------------------------------------ step */
@@ -3163,9 +3259,12 @@ static void step(RadCtx* x, const RadBatch* batch) {
                         RAD_NONE);
     }
 
+    /* A prompt-tail step (ptail_setup): only the layers up to the cut; nothing past them is read. */
+    const bool tail_cut = ptail_step(m, batch);
     for (auto& L : m.layers) {
         const int l = L.l;
         const int64_t r = L.r;
+        if (tail_cut && l > m.ptail_cut) break;
         if (L.e_ids) {
             const int64_t H = c.ple_heads;
             /* T rows of operands; the gather's band is T * H, one table row per head per token,
@@ -3526,7 +3625,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, L.post_f, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T));
     }
-    if (m.pcn_fin) {
+    if (m.pcn_fin || tail_cut) {
     } else if (m.cn_fin) {
         RAD_ISSUE_N(x, m.cn_fin, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                     RAD_W(m.final_gain), brows(m.final_hidden, T));

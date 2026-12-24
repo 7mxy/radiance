@@ -634,6 +634,8 @@ struct FakePC : IPrefixCache {
     }
     std::vector<int64_t> committed;
     void commit_checkpoint(const Request&, int64_t pos) override { committed.push_back(pos); }
+    std::vector<int64_t> partial;   /* mark_checkpoint_partial's positions (prompt-tail prefill) */
+    void mark_checkpoint_partial(const Request&, int64_t pos) override { partial.push_back(pos); }
     int reserve_checkpoint(const Request&, int64_t, int32_t* slot_out) override {
         ++reserved;
         *slot_out = next_slot++;
