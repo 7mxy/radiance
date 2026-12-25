@@ -289,7 +289,8 @@ public:
      * lookup stats, or taking over session snapshots. */
     CacheHit probe_hit(const std::vector<int32_t>& tokens,
                        const std::vector<MMContentKey>& mm,
-                       const HitCap* cap = nullptr) const;
+                       const HitCap* cap = nullptr,
+                       bool include_host = false) const;
 
     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
      * cached_groups()[i]. Takes a KV reference on every newly indexed block. */
@@ -475,8 +476,13 @@ public:
      *
      * A hit or publish stamps every block of the chain with one clock, so a prefix is never older
      * than what follows it: conversations expire from the tip inwards and a shared system prompt
-     * outlives its readers. Returns how many entries went. */
-    int64_t expire(uint64_t now_ns, uint64_t ttl_ns);
+     * outlives its readers. Returns how many entries went. With `keep_last` (the
+     * --prefix-cache-ttl-stop form) the last cached conversation is kept rather than dropped and
+     * `*stopped` is set when it was already past the cutoff; every other expired conversation
+     * still goes. The engine then leaves that last conversation for the fleet's graceful unload
+     * to save. */
+    int64_t expire(uint64_t now_ns, uint64_t ttl_ns, bool keep_last = false,
+                   bool* stopped = nullptr);
 
     /* ---------------- release on request ----------------
      *
@@ -657,6 +663,9 @@ private:
         bool      partial = false;
         bool      partial_next = false;   /* the save in flight is partial: becomes `partial` at
                                            * commit, dropped at abort (the slot keeps its old flag) */
+        /* Marked for retirement by clear() / drop_vram() while pinned in handed_ or reserved_:
+         * invisible to lookups and retired as soon as the pin clears (commit/abort or begin_step). */
+        bool      doomed = false;
     };
 
     std::vector<BlockHash> chain_all(const std::vector<int32_t>& tokens,
@@ -688,6 +697,8 @@ private:
      * session index is left to the caller. */
     void retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator it,
                      bool free_slot = true);
+    /* Retire any doomed checkpoints whose step pins (handed_ / reserved_) have cleared. */
+    void retire_doomed();
     /* Move every snapshot on the chain `hs` at or below `upto` tokens under `session`. A
      * conversation's snapshots belong to its latest turn: sessions are request ids, so otherwise
      * each earlier turn's deepest snapshot would stay a protected tip, and a running turn would be
