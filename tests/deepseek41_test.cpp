@@ -483,10 +483,13 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
         for (const auto* layer : { &m.layers[0], &m.dsp.st[0] }) {
             const auto& moe = layer->moe;
             if (mx && layer == &m.dsp.st[0]) {
+                /* gfx1030: MXFP4 DSpark experts read the group-128 E4M3 pair the drafter's
+                 * quant_act_fp8 writes (libgfx1030 has no MXFP8 activation quantiser). */
                 CHECK(layer->expert_order.empty());
-                CHECK(moe.op_hq != 0);
+                CHECK(moe.op_hq == 0);
+                CHECK(m.dsp.ffn_q != 0);
                 CHECK(moe.gq_exp.op_quant != 0);
-                CHECK_EQ(moe.gin_g, rad::arch::RAD_MX_GROUP);
+                CHECK_EQ(moe.gin_g, rad::arch::RAD_SCALE_GROUP);
                 continue;
             }
             REQUIRE_EQ(layer->expert_order.size(), (size_t)72);
@@ -507,6 +510,122 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
             }
         }
     }
+}
+
+/* Regression (gfx1030 after the v2.13.0 sync): a layer that ep_order_build dealt from an expert
+ * profile keeps that dealing. Upstream's rate relabelling (expert_labels) used to run over it and
+ * replace it, which on DeepSeek V4.1 1214 with its live profile left a rank a three-expert cohort
+ * at four classes, refused by MoeQ::declare. Here the profile is skewed so heat, not rate, orders
+ * each rank's share; the trunk must read its router in ep_order and every cohort must be one the
+ * grouped GEMM takes (even, or four or more at four classes). */
+TEST(ds41_profiled_layers_keep_the_heat_dealing_over_rate_labels) {
+    unsetenv("RADIANCE_DS41_EXPERT_RATES");
+    auto trellis = [](int bits) {
+        RadEncoding e{};
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_add_plane(&e, "codes", bits == 1 ? RAD_U1 : bits == 2 ? RAD_U2 : RAD_U3, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << (bits == 3 ? 16 : 15), 1);
+        e.plane[t].block[0] = 512;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(e.transform, "fwht128");
+        return e;
+    };
+    for (int world : { 2, 4 }) for (int rank = 0; rank < world; ++rank) {
+        Ds41Meta dm(2, false, true);
+        dm.meta.n_expert = 72;
+        for (size_t i = 0; i < dm.k.size(); ++i) {
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "72";
+            if (dm.k[i] == "deepseek41.expert_feed_forward_length") dm.vp[i] = "2304";
+        }
+        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
+        c.max_spec = 3;
+        RadBuilder b;
+        b.kv_block = 2;
+        for (int i = 0; i < 72; ++i)
+            b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", trellis(1 + i % 3));
+        b.encs.emplace_back("shexp.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
+        for (int l = 0; l < 4; ++l) {
+            std::vector<float> share(72);
+            for (int e = 0; e < 72; ++e) share[(size_t)e] = 1.0f / (1.0f + (float)((e * 7 + l) % 72));
+            b.expert_profile[l] = share;
+        }
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &c); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        REQUIRE(!m.ep_order.empty());
+        const auto& L = m.layers[0];
+        REQUIRE(!m.ep_order[0].empty());
+        CHECK(L.expert_order.empty());   /* no rate relabelling over the dealt order */
+        const auto& moe = L.moe;
+        bool four = false;
+        for (const auto& co : moe.cohorts) four = four || (co.len % 2 != 0);
+        for (const auto& co : moe.cohorts) CHECK(four ? co.len >= 4 : co.len >= 2);
+        for (int64_t i = 0; i < m.ne_rank; ++i)
+            CHECK_EQ(moe.gid(i), (long long)m.ep_order[0][(size_t)(m.ne_base + i)]);
+    }
+}
+
+/* Regression (gfx1030 after the v2.13.0 sync): libgfx1030's quant_act_fp8 takes group 128 only.
+ * Upstream's MXFP8 input path (group 32, UE8M0) for MXFP4 experts resolved to no kernel at startup
+ * on the DSpark stages, so no DeepSeek41 declare may ask for another group. */
+TEST(ds41_fp8_activation_quant_keeps_the_gfx1030_group) {
+    unsetenv("RADIANCE_DS41_EXPERT_RATES");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    for (int world : { 1, 3 }) {
+        Ds41Meta dm(2, false, true);
+        RadBuildCtx c = ds41_ctx(RAD_BF16, 0, world);
+        c.max_tok = 2048;
+        c.max_seqs = 8;
+        c.max_spec = 3;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        b.encs.insert(b.encs.begin(), { "blk.3.ffn_down_exps", mx });
+        b.encs.insert(b.encs.begin(), { "blk.3.ffn_gate_up_exps", mx });
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        int n = 0;
+        for (const auto& o : b.ops)
+            if (o.op == "quant_act_fp8") {
+                ++n;
+                CHECK_EQ(pint(&o, "group"), 128);
+            }
+        CHECK(n > 0);
+    }
+}
+
+/* Regression (gfx1030 after the v2.13.0 sync): with rate detection off, MXFP4 DSpark experts take
+ * the drafter's own quant_act_fp8 path, which declared dspark_expert_ff.q/s a second time after
+ * dsp_declare had ("buffer declared twice") and refused the drafter. */
+TEST(ds41_dspark_mxfp4_without_rate_labels_declares_each_buffer_once) {
+    struct Env {
+        const char* key = "RADIANCE_DS41_EXPERT_RATES";
+        bool existed = std::getenv(key) != nullptr;
+        std::string old = existed ? std::getenv(key) : "";
+        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
+    } env;
+    setenv(env.key, "0", 1);
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    Ds41Meta dm(2, false, true);
+    RadBuildCtx c = ds41_ctx(RAD_BF16, 0, 1);
+    c.max_tok = 2048;
+    c.max_seqs = 8;
+    c.max_spec = 3;
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    b.encs.insert(b.encs.begin(), { "blk.3.ffn_down_exps", mx });
+    b.encs.insert(b.encs.begin(), { "blk.3.ffn_gate_up_exps", mx });
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &c); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK(err.find("declared twice") == std::string::npos);
+    REQUIRE(deepseek41::models[0]->dsp.on);
+    CHECK(deepseek41::models[0]->dsp.ffn_q != 0);
 }
 
 /* The core compares a sizing declare's ops with the real declare's: the same op at every index, and
@@ -668,10 +787,13 @@ TEST(ds41_dspark_mxfp4_experts_declare_and_shape_probe) {
         REQUIRE(real != nullptr);
         REQUIRE(real->dsp.on);
         REQUIRE_EQ(real->dsp.st.size(), (size_t)1);
-        CHECK(real->dsp.st[0].moe.op_hq != 0);
+        /* gfx1030: the drafter's quant_act_fp8 (group 128) feeds the MXFP4 experts, not MoeQ's
+         * MXFP8 input quantiser, which libgfx1030 has no kernel for. */
+        CHECK(real->dsp.st[0].moe.op_hq == 0);
+        CHECK(real->dsp.ffn_q != 0);
 
-        /* Declared ops (upstream v2.13.0 declare_experts): MoeQ handles quant_act_fp8 on
-         * dspark_moe_input and dspark_moe_ff plus 2x moe_gemm_q mxfp4a8. */
+        /* Declared ops: quant_act_fp8 on dspark_ffn_normed and dspark_expert_ff plus
+         * 2x moe_gemm_q mxfp4a8. */
         int n_qact = 0, n_mx = 0;
         for (const auto& o : full.ops) {
             if (o.op == "quant_act_fp8")
