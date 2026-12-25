@@ -482,10 +482,13 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
         for (const auto* layer : { &m.layers[0], &m.dsp.st[0] }) {
             const auto& moe = layer->moe;
             if (mx && layer == &m.dsp.st[0]) {
+                /* gfx1030: MXFP4 DSpark experts read the group-128 E4M3 pair the drafter's
+                 * quant_act_fp8 writes (libgfx1030 has no MXFP8 activation quantiser). */
                 CHECK(layer->expert_order.empty());
-                CHECK(moe.op_hq != 0);
+                CHECK(moe.op_hq == 0);
+                CHECK(m.dsp.ffn_q != 0);
                 CHECK(moe.gq_exp.op_quant != 0);
-                CHECK_EQ(moe.gin_g, rad::arch::RAD_MX_GROUP);
+                CHECK_EQ(moe.gin_g, rad::arch::RAD_SCALE_GROUP);
                 continue;
             }
             REQUIRE_EQ(layer->expert_order.size(), (size_t)72);
@@ -667,10 +670,13 @@ TEST(ds41_dspark_mxfp4_experts_declare_and_shape_probe) {
         REQUIRE(real != nullptr);
         REQUIRE(real->dsp.on);
         REQUIRE_EQ(real->dsp.st.size(), (size_t)1);
-        CHECK(real->dsp.st[0].moe.op_hq != 0);
+        /* gfx1030: the drafter's quant_act_fp8 (group 128) feeds the MXFP4 experts, not MoeQ's
+         * MXFP8 input quantiser, which libgfx1030 has no kernel for. */
+        CHECK(real->dsp.st[0].moe.op_hq == 0);
+        CHECK(real->dsp.ffn_q != 0);
 
-        /* Declared ops (upstream v2.13.0 declare_experts): MoeQ handles quant_act_fp8 on
-         * dspark_moe_input and dspark_moe_ff plus 2x moe_gemm_q mxfp4a8. */
+        /* Declared ops: quant_act_fp8 on dspark_ffn_normed and dspark_expert_ff plus
+         * 2x moe_gemm_q mxfp4a8. */
         int n_qact = 0, n_mx = 0;
         for (const auto& o : full.ops) {
             if (o.op == "quant_act_fp8")
