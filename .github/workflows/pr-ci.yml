@@ -20,7 +20,7 @@ concurrency:
 jobs:
   static-hygiene:
     name: Static & Hygiene
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - name: Check out PR source
@@ -100,7 +100,7 @@ jobs:
 
   host-build-test:
     name: Host Build & Fast Tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Check out PR source
@@ -177,7 +177,7 @@ jobs:
 
   hip-gfx1030-build:
     name: HIP gfx1030 Build & Audits
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - name: Free runner disk space for ROCm image
