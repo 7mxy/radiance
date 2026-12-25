@@ -110,6 +110,7 @@ jobs:
           persist-credentials: false
 
       - name: Install host build dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -172,7 +173,9 @@ jobs:
           RAD_TEST_CPU_BUDGET_SCALE: 5
         run: |
           set -euo pipefail
-          sudo sysctl -w vm.overcommit_memory=1
+          if [ "${{ runner.environment }}" = "github-hosted" ]; then
+            sudo sysctl -w vm.overcommit_memory=1
+          fi
           ctest --test-dir build -L '^fast$' -j"$(( ($(nproc) + 1) / 2 ))" --timeout 600 --repeat until-pass:2 --no-tests=error --output-on-failure
 
   hip-gfx1030-build:
@@ -181,7 +184,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Free runner disk space for ROCm image
-        if: ${{ !env.ACT }}
+        if: ${{ !env.ACT && runner.environment == 'github-hosted' }}
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h
