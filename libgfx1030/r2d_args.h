@@ -381,4 +381,22 @@ int  r2d_cfg_rmsq8_reg(const RadArgs*);
 
 }  /* extern "C" */
 
+
+static inline bool r2d_i32_ok(long long v) {
+    return v >= (long long)INT32_MIN && v <= (long long)INT32_MAX;
+}
+static inline bool r2d_mul_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_mul_overflow(a, b, out);
+}
+static inline bool r2d_u32_ok(long long v) {
+    return v >= 0 && v <= (long long)UINT32_MAX;
+}
+static inline bool r2d_add_ok(long long a, long long b, long long* out) {
+    return a >= 0 && b >= 0 && !__builtin_add_overflow(a, b, out);
+}
+static inline bool r2d_mul3_ok(long long a, long long b, long long c, long long* out) {
+    long long ab = 0;
+    return r2d_mul_ok(a, b, &ab) && r2d_mul_ok(ab, c, out);
+}
+
 #endif  /* R2D_ARGS_H */
