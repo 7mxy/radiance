@@ -101,7 +101,7 @@ Stored store(const RadKernelInfo* row,const std::vector<RadParam>& params,int op
 std::vector<RadParam> params(const Projection& p,int e) {
     return {integer("M",Mtok),integer("N",p.n),integer("K",p.k),integer("N_odd",p.n),integer("K_odd",p.k),
             integer("group",128),integer("a_group",128),integer("top_k",TopK),integer("n_expert",e),integer("parts",p.parts),
-            integer("skip_tail",1),string("dtype","i8a8h"),string("a_order",p.sorted?"sorted":"token")};
+            integer("no_zero_tail",1),string("dtype","i8a8h"),string("a_order",p.sorted?"sorted":"token")};
 }
 RadTensor table_tensor(void* data,uint32_t dtype,int cnt,int n,int k) {
     RadTensor t{};t.data=data;t.dtype=dtype;t.rank=3;t.shape[0]=cnt;t.shape[1]=n;t.shape[2]=k;
