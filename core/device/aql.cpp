@@ -6149,6 +6149,15 @@ int chains(void* stream) {
     return s && rad_dev_chain_enabled() && s->chain_ctr && s->chain_ok;
 }
 
+int chain_counters(void* stream, uint64_t* issued, uint64_t* completed) {
+    Stream* s = ours(stream);
+    if (!s || !s->chain_ctr) return RAD_E_UNSUPPORTED;
+    RAD_TRY(stream_drain(s));
+    if (issued) *issued = __atomic_load_n(&s->chain_issued, __ATOMIC_ACQUIRE);
+    if (completed) *completed = *reinterpret_cast<const volatile uint64_t*>(s->chain_ctr);
+    return RAD_OK;
+}
+
 bool chain_env_off() {
     static const bool off = [] {
         const char* e = std::getenv("RADIANCE_AQL_CHAIN");
@@ -6646,6 +6655,7 @@ int64_t signals_made() { return 0; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 int chains(void*) { return 0; }
+int chain_counters(void*, uint64_t*, uint64_t*) { return RAD_E_UNSUPPORTED; }
 bool chain_env_off() { return false; }
 const char* chain_blocked_why() { return nullptr; }
 int chain_asks(void*, const void*, void*, uint64_t, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
