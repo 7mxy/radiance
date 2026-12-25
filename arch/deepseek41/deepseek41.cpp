@@ -327,6 +327,7 @@ struct Layer {
     std::vector<rad_op> i_runs;
     rad_op attn = 0, o_rope = 0, o_q = 0, o_b = 0, post_a = 0, attn_fill = 0, ar_attn = 0;
     std::vector<rad_op> o_a, o_a_copy;
+    rad_op attn_materialize = 0, attn_materialized = 0;
     rad_op i_decode_score = 0, i_decode_topk = 0, i_decode_gather = 0;
     /* The fused chains (fused()), each 0 where its chain above is declared instead: kv_n + kv_rope
      * + kv_q, k_norm + k_rope + k_q, o_rope + o_q, l_rope + l_q, i_rope + i_qq, col_a + norm_a,
@@ -458,6 +459,7 @@ struct Model {
      * a block of the candidate layer's width, i32 words a row (0: the model has no candidates). */
     int64_t irows = 0, iparts = 0, kwords = 0;
     bool index_pos = false;
+    bool attn_materialize_requested = false, attn_materialize_ready = false, attn_materialize_trace = false;
     bool index_decode_shardq = false;
     bool index_decode_shardq_trace = false;
     rad_op index_decode_fill = 0;
@@ -479,6 +481,7 @@ struct Model {
     rad_buf sel_part = 0;
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
     rad_buf pos_pairs = 0, pos_allpairs = 0;
+    rad_buf mat_latent = 0, mat_table = 0, mat_sel = 0;
     rad_buf decode_sel_part = 0;
     rad_buf ctok = 0, emb = 0, embd = 0, ekv = 0, ekv_part = 0;
     rad_buf final_hidden = 0, logit_input = 0, logits = 0;
@@ -1226,6 +1229,30 @@ static bool index_pos_requested() {
     const char* s = std::getenv("RADIANCE_DS41_INDEX_POS_SHARD");
     return s && !std::strcmp(s, "1") && (!chain || std::strcmp(chain, "1"));
 }
+/* Selected-key widening is useful on the measured M5 target verification band.
+ * Its cache and index selections are unchanged across each adjacent source run;
+ * every new step and source boundary rematerializes its own scratch rows. */
+static constexpr int64_t kAttnMaterializeRows = 5;
+static constexpr int64_t kAttnMaterializeTop = 512;
+static bool attn_materialize_requested() {
+    const char* s = std::getenv("RADIANCE_DS41_ATTN_MATERIALIZE");
+    const char* chain = std::getenv("RADIANCE_DS41_CHAIN");
+    return s && !std::strcmp(s, "1") && (!chain || std::strcmp(chain, "1"));
+}
+static bool attn_materialize_eligible(const RadBatch* b) {
+    return b->phase == RAD_PHASE_DECODE && b->n_seq == 1 && b->n_tok == kAttnMaterializeRows &&
+           b->n_spec == kAttnMaterializeRows - 1 && b->draft_pass == 0 &&
+           b->max_ctx_len >= 4096 && b->max_ctx_len <= 65536;
+}
+static bool attn_materialize_start(const Cfg& c, int l) {
+    return c.src_of[(size_t)l] == l || c.idx_of[(size_t)l] == l;
+}
+static bool attn_materialize_first_trace(int rank, int64_t ctx) {
+    static std::mutex lock;
+    static std::set<std::pair<int, bool>> seen;
+    std::lock_guard<std::mutex> guard(lock);
+    return seen.emplace(rank, ctx >= 16384).second;
+}
 /* Long decode and target verification have a small, independent row for each
  * token. Give each rank an equal-width contiguous slice, then gather only the
  * ordered I32 selections. Padded rows have no valid query; never read their
@@ -1564,6 +1591,12 @@ static int buffers(RadBuilder* b, Model& m) {
     if (m.index_pos) {
         m.pos_pairs = decl_b(b, nm.f("index_pos_pairs"), RAD_I32, { 1, 1024 });
         m.pos_allpairs = decl_b(b, nm.f("index_pos_allpairs"), RAD_I32, { 1, 4096 });
+    }
+    if (m.attn_materialize_requested) {
+        const int64_t slots = kAttnMaterializeRows * kAttnMaterializeTop;
+        m.mat_latent = decl_b(b, nm.f("attn_mat_latent"), RAD_BF16, { slots, 1, 1, c.head_dim });
+        m.mat_table = decl_b(b, nm.f("attn_mat_table"), RAD_I32, { 1, slots });
+        m.mat_sel = decl_b(b, nm.f("attn_mat_sel"), RAD_I32, { kAttnMaterializeRows, kAttnMaterializeTop });
     }
     if (!c.ple.empty()) {
         m.ctok = decl_b(b, nm.f("engram_tokens"), RAD_I32, { T });
@@ -2356,6 +2389,24 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                     r > 0 ? std::initializer_list<rad_buf>{ m.q, m.sel }
                           : std::initializer_list<rad_buf>{ m.q },
                     { m.o });
+        if (m.attn_materialize_requested && (r == 1 || r == 2)) {
+            if (attn_materialize_start(c, l))
+                L.attn_materialize = fused(b, "attn_sparse_materialize_fp8_bf16",
+                    { RAD_INT("M", kAttnMaterializeRows), RAD_INT("ratio", r),
+                      RAD_INT("dim", hd), RAD_INT("topk", c.itopk),
+                      RAD_INT("width", g.max_ctx / r + 1), RAD_STR("latent_format", "e4m3_e4m3_16") },
+                    {}, { m.sel }, { m.mat_latent, m.mat_table, m.mat_sel });
+            /* The remapped cache is canonical ratio1, cbs1. With a slot ID instead
+             * of a global selected position, the native compressed pointer formula
+             * addresses its exact widened row. Q, window, positions and sinks are
+             * the same operands as the original attention. */
+            L.attn_materialized = fused(b, "attn_sparse_sink",
+                { RAD_INT("M", kAttnMaterializeRows), RAD_INT("heads", g.n_head),
+                  RAD_INT("dim", hd), RAD_INT("window", c.window), RAD_INT("ratio", 1),
+                  RAD_INT("topk", c.itopk), RAD_F64("scale", 1.0 / std::sqrt((double)hd)),
+                  RAD_STR("dtype", "bf16"), RAD_STR("latent_format", "bf16") },
+                { L.sinks }, { m.q, m.mat_latent, m.mat_table, m.mat_sel }, { m.o });
+        }
         L.o_f = rope_rt(b, m, T, g.n_head, hd, 1, 32, "fp8_e4m3", "ue8m0", m.o, cs);
         if (!L.o_f) {
             L.o_rope = rope_rows(b, m, T, g.n_head, hd, 1, m.o, cs);
@@ -3150,6 +3201,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.index_pos && !real)
         rad_note(b, "index position shard opt-in: rank %d, TP4 P2P only; M1 no-spec >=200K, candidate source replicated",
                  g.rank);
+    m.attn_materialize_requested = real ? real->attn_materialize_requested :
+        (attn_materialize_requested() && g.world == 4 && m.aw == g.world && g.wire_exact &&
+         g.n_head == 16 && c.head_dim == 512 && c.window == 128 && c.itopk == kAttnMaterializeTop &&
+         g.max_spec == 5 && g.max_ctx >= 4096 && m.lat_kvf == RAD_KVF_E4M3_E4M3_16 &&
+         rad_op_declared(b, "attn_sparse_materialize_fp8_bf16"));
+    if (real) m.attn_materialize_trace = real->attn_materialize_trace;
+    else if (m.attn_materialize_requested)
+        if (const char* trace = std::getenv("RADIANCE_DS41_ATTN_MATERIALIZE_TRACE"))
+            m.attn_materialize_trace = !std::strcmp(trace, "1");
     m.index_decode_shardq = real ? real->index_decode_shardq :
         (index_decode_shardq_requested() && g.world == kIndexDecodeShardRanks && m.aw == g.world &&
          c.ih == 32 && c.idim == 128 && c.itopk == 512 && g.max_tok >= kIndexDecodeShardRanks &&
@@ -3309,6 +3369,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.calib_hi = ctx->calib_layer_hi > ctx->calib_layer_lo ? ctx->calib_layer_hi : (int)c.n_layer;
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
+    if (m.attn_materialize_requested) {
+        // A source run must be complete: on any unsupported layer or absent native
+        // row, the whole step retains the original FP8 attention graph.
+        bool ready = m.mat_latent && m.mat_table && m.mat_sel;
+        int runs = 0, consumers = 0;
+        for (int l = 0; l < c.n_layer; ++l) {
+            if (c.ratio[(size_t)l] <= 0) continue;
+            const auto& L = m.layers[(size_t)l];
+            ++consumers;
+            ready = ready && L.attn_materialized != 0;
+            if (attn_materialize_start(c, l)) {
+                ++runs;
+                ready = ready && L.attn_materialize != 0;
+            }
+        }
+        m.attn_materialize_ready = ready && runs > 0 && consumers > 0;
+        if (m.attn_materialize_ready && !real)
+            rad_note(b, "sparse materialize enabled rank=%d runs=%d consumers=%d", g.rank, runs, consumers);
+    }
     /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
      * skips its own all-reduce only while the step is inside that form's row cap, so a wide
      * prefill still reduces on its own and the plain post_collapse_norm runs. */
@@ -3608,6 +3687,23 @@ static void step(RadCtx* x, const RadBatch* batch) {
     const auto& c = m.c;
     const auto& g = m.g;
     const int64_t T = batch->n_tok, S = batch->n_seq, D = c.n_embd;
+    bool use_materialized = m.attn_materialize_ready && attn_materialize_eligible(batch);
+    if (use_materialized) {
+        // The builder already checked full FP8 groups of the original ratio and
+        // declared a contiguous [rows,512] selection. Confirm this step's paged
+        // operands have the qualified direct view. These fields are part of the
+        // core's tape key, together with max_ctx_len and the verification shape.
+        for (const auto& [ratio, group] : m.comp) {
+            const auto* cb = kv_batch(batch, group);
+            if (!cb || !cb->block_table || cb->stream || cb->block_size != ratio ||
+                cb->block_table_pitch <= 0 || cb->block_table_pitch > INT32_MAX ||
+                cb->max_blocks != cb->block_table_pitch) {
+                use_materialized = false;
+                break;
+            }
+        }
+    }
+    int mat_runs = 0, mat_consumers = 0;
     int64_t decode_shardq_runs = 0, decode_shardq_rows = 0, decode_shardq_pad = 0;
     const int64_t HD = g.n_head * c.head_dim, hd = c.head_dim;
     const RadOperand pos = praw(batch->positions, RAD_I32, T);
@@ -3998,10 +4094,25 @@ static void step(RadCtx* x, const RadBatch* batch) {
             if (r > 0) {
                 const int src = c.src_of[(size_t)l];
                 const auto* cb = kv_batch(batch, m.comp[r]);
-                RAD_ISSUE_N(x, L.attn, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused,
-                            kv_cache(m.comp[r], src),
-                            praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch), brows(m.sel, T),
-                            pos, cu, RAD_W(L.sinks), brows(m.o, T));
+                if (use_materialized) {
+                    // The original source-store and i_score above have finished
+                    // producing the cache and ascending selections at a boundary.
+                    if (L.attn_materialize) {
+                        RAD_ISSUE_N(x, L.attn_materialize, T, kv_cache(m.comp[r], src),
+                                    praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
+                                    brows(m.sel, T), RAD_B(m.mat_latent), RAD_B(m.mat_table), RAD_B(m.mat_sel));
+                        ++mat_runs;
+                    }
+                    RAD_ISSUE_N(x, L.attn_materialized, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused,
+                                RAD_B(m.mat_latent), RAD_B(m.mat_table), RAD_B(m.mat_sel),
+                                pos, cu, RAD_W(L.sinks), brows(m.o, T));
+                    ++mat_consumers;
+                } else {
+                    RAD_ISSUE_N(x, L.attn, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused,
+                                kv_cache(m.comp[r], src),
+                                praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch), brows(m.sel, T),
+                                pos, cu, RAD_W(L.sinks), brows(m.o, T));
+                }
             } else {
                 RAD_ISSUE_N(x, L.attn, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused, RAD_NONE,
                             RAD_NONE, RAD_NONE, pos, cu, RAD_W(L.sinks), brows(m.o, T));
@@ -4099,6 +4210,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
         RAD_ISSUE_N(x, m.contract, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
         RAD_ISSUE_N(x, m.fnorm, T, brows(m.xcol, T), RAD_W(m.final_gain), brows(m.final_hidden, T));
     }
+    if (m.attn_materialize_trace && mat_runs > 0 &&
+        attn_materialize_first_trace(g.rank, batch->max_ctx_len))
+        fprintf(stderr, "sparse materialize first issue rank=%d step=%d rows=%lld sequences=%lld ctx=%lld n_spec=%d runs=%d consumers=%d\n",
+                g.rank, batch->step, (long long)T, (long long)S, (long long)batch->max_ctx_len,
+                batch->n_spec, mat_runs, mat_consumers);
     if (m.index_decode_shardq_trace && decode_shardq_runs > 0 &&
         index_decode_shardq_first_trace(g.rank, T, S, batch->max_ctx_len, batch->n_spec))
         fprintf(stderr, "decode index ShardQ first issue rank=%d step=%d rows=%lld sequences=%lld ctx=%lld n_spec=%d runs=%lld selected_rows=%lld padding=%lld\n",

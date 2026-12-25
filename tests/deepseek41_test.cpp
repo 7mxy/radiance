@@ -2058,6 +2058,159 @@ TEST(ds41_decode_index_shardq_exact_row_mapping) {
 }
 
 namespace {
+struct MatEnv {
+    std::map<std::string,std::pair<bool,std::string>> prior;
+    MatEnv(){
+        for(const char* k:{"RADIANCE_DS41_ATTN_MATERIALIZE","RADIANCE_DS41_CHAIN"}){
+            const char* p=std::getenv(k);prior[k]={p!=nullptr,p?p:""};
+        }
+        setenv("RADIANCE_DS41_CHAIN","0",1);
+    }
+    ~MatEnv(){for(auto& [k,v]:prior)if(v.first)setenv(k.c_str(),v.second.c_str(),1);else unsetenv(k.c_str());}
+};
+void mat_meta(MetaKV& mk,int ratio){
+    std::string ratios="0,0";
+    for(int l=2;l<40;++l)ratios+=","+std::to_string(ratio);
+    mk.set("deepseek41.attention.compress_ratios",ratios.c_str());
+    mk.set("deepseek41.attention.kv_source_layers","2,8,14,20");
+    mk.set("deepseek41.attention.indexer.source_layers","2,8,14,20,24,28,32,36");
+    mk.set("deepseek41.attention.indexer.candidate_source_layer","20");
+    mk.set("deepseek41.attention.indexer.candidate_top_k_blocks","2048");
+    mk.set("deepseek41.attention.indexer.candidate_block_size","8");
+    mk.set("deepseek41.attention.indexer.head_count","32");
+    mk.set("deepseek41.attention.indexer.top_k","512");
+    mk.set("deepseek41.attention.head_count","64");mk.m.n_head=64;
+    mk.set("deepseek41.attention.output_group_count","4");
+    mk.set("deepseek41.expert_count","16");mk.m.n_expert=16;
+}
+RadBuildCtx mat_build(int rank){
+    RadBuildCtx c=ds41_ctx(RAD_F8E4M3,rank,4);
+    c.max_spec=5;c.max_ctx=450560;c.max_tok=2048;c.max_seqs=8;
+    return c;
+}
+std::unique_ptr<Kit> mat_kit(RadBuilder& b,int ctx,const std::vector<int>& dq={5},
+                            const std::vector<int>& pq={}){
+    auto k=kit(b,dq,pq,ctx);
+    int delta=ctx-k->b.max_ctx_len;
+    for(auto& v:k->pos)v+=delta;
+    for(auto& v:k->ctxl)v+=delta;
+    for(auto& v:k->used)v+=delta;
+    k->b.max_ctx_len=ctx;
+    return k;
+}
+}
+
+TEST(ds41_materialized_source_runs_exact_graph){
+    MatEnv env;
+    const std::set<int> start{2,8,14,20,24,28,32,36};
+    for(int ratio:{1,2})for(int rank=0;rank<4;++rank){
+        Ds41Meta dm(ratio,false,false,40);MetaKV mk(dm.meta);mat_meta(mk,ratio);
+        auto build=mat_build(rank);
+        auto configure=[&](RadBuilder& b){b.kv_block=ratio;ds41_encs(b);};
+        setenv("RADIANCE_DS41_ATTN_MATERIALIZE","0",1);
+        RadBuilder off;configure(off);
+        REQUIRE_EQ(deepseek41::declare(&off,mk.meta(),&build),RAD_OK);
+        CHECK(!deepseek41::models[rank]->attn_materialize_requested);
+        CHECK_EQ(deepseek41::models[rank]->mat_latent,rad_buf(0));
+        const auto off_hash=rad_fake::graph_hash(off);
+        auto fallback_inputs=[&](RadBuilder& b){
+            std::vector<std::unique_ptr<Kit>> v;
+            v.push_back(mat_kit(b,4095));
+            v.push_back(mat_kit(b,65537));
+            v.push_back(mat_kit(b,32814,{6}));
+            v.push_back(mat_kit(b,8177,{5,5,5,5}));
+            v.push_back(mat_kit(b,8177,{4},{1}));
+            v.push_back(mat_kit(b,8177,{}, {5}));
+            v.push_back(mat_kit(b,8177,{5}));v.back()->b.n_spec=0;
+            return v;
+        };
+        auto off_fallback=fallback_inputs(off);std::vector<const Kit*> off_kits;
+        for(auto& k:off_fallback)off_kits.push_back(k.get());
+        auto off_steps=run_passes(off,deepseek41::step,off_kits,rank,4);
+        REQUIRE(steps_ok(off_steps));
+        const auto fallback_hash=rad_fake::issue_hash(off,off_steps,off_kits);
+        setenv("RADIANCE_DS41_ATTN_MATERIALIZE","1",1);
+        setenv("RADIANCE_DS41_CHAIN","1",1);
+        RadBuilder chained;configure(chained);
+        REQUIRE_EQ(deepseek41::declare(&chained,mk.meta(),&build),RAD_OK);
+        CHECK_EQ(rad_fake::graph_hash(chained),off_hash);
+        setenv("RADIANCE_DS41_CHAIN","0",1);
+        RadBuilder missing;configure(missing);missing.undeclared.insert("attn_sparse_materialize_fp8_bf16");
+        REQUIRE_EQ(deepseek41::declare(&missing,mk.meta(),&build),RAD_OK);
+        CHECK_EQ(rad_fake::graph_hash(missing),off_hash);
+        RadBuilder unresolved;configure(unresolved);unresolved.refuse.insert("attn_sparse_materialize_fp8_bf16");
+        REQUIRE_EQ(deepseek41::declare(&unresolved,mk.meta(),&build),RAD_OK);
+        CHECK(!deepseek41::models[rank]->attn_materialize_ready);
+        RadBuilder b;configure(b);
+        REQUIRE_EQ(deepseek41::declare(&b,mk.meta(),&build),RAD_OK);
+        const auto& model=*deepseek41::models[rank];
+        REQUIRE(model.attn_materialize_ready);
+        REQUIRE_EQ(model.g.n_head,16);
+        const auto& mg=b.bufs[model.mat_latent-1].d;
+        CHECK_EQ(mg.dtype,(uint32_t)RAD_BF16);CHECK_EQ(mg.rank,4);
+        CHECK_EQ(mg.shape[0],2560);CHECK_EQ(mg.shape[1],1);CHECK_EQ(mg.shape[2],1);CHECK_EQ(mg.shape[3],512);
+        CHECK_EQ(b.bufs[model.mat_table-1].d.shape[1],2560);
+        CHECK_EQ(b.bufs[model.mat_sel-1].d.shape[0],5);CHECK_EQ(b.bufs[model.mat_sel-1].d.shape[1],512);
+        const auto& cache=b.kv_groups[model.comp.at(ratio)-1].d;
+        CHECK_EQ(cache.dtype,(uint32_t)RAD_F8E4M3);CHECK_EQ(cache.n_head_kv,1);CHECK_EQ(cache.head_dim,544/ratio/2);
+        for(int l=0;l<40;++l){
+            CHECK_EQ(bool(model.layers[l].attn_materialize),bool(start.count(l)));
+            CHECK_EQ(bool(model.layers[l].attn_materialized),l>=2);
+        }
+        auto a=mat_kit(b,4096),z=mat_kit(b,8177),q=mat_kit(b,32814,{5}),high=mat_kit(b,65536);
+        std::vector<const Kit*> eligible{a.get(),z.get(),q.get(),high.get()};
+        auto passes=run_passes(b,deepseek41::step,eligible,rank,4);
+        REQUIRE(steps_ok(passes));
+        for(size_t i=0;i<passes.size();++i){
+            const auto& calls=passes[i]->issues;int runs=0,consumers=0;
+            for(int l=2;l<40;++l){
+                const auto& L=model.layers[l];int seen=0;
+                for(size_t j=0;j<calls.size();++j){
+                    const auto& c=calls[j];
+                    if(L.attn_materialize&&c.op==L.attn_materialize){
+                        ++runs;CHECK_EQ(c.n,5);
+                        REQUIRE(j+1<calls.size());CHECK_EQ(calls[j+1].op,L.attn_materialized);
+                        CHECK_EQ(c.opd[0].kind,(uint8_t)RAD_OPK_KV);
+                        CHECK_EQ(c.opd[0].handle,model.comp.at(ratio));
+                        CHECK_EQ(c.opd[0].offset,model.c.src_of[l]);
+                        CHECK_EQ(c.opd[1].kind,(uint8_t)RAD_OPK_RAW);
+                        CHECK_EQ(c.opd[1].rows,1);
+                        CHECK_EQ(c.opd[2].handle,model.sel);CHECK_EQ(c.opd[2].rows,5);
+                        CHECK_EQ(c.opd[3].handle,model.mat_latent);CHECK_EQ(c.opd[4].handle,model.mat_table);
+                        CHECK_EQ(c.opd[5].handle,model.mat_sel);
+                    }
+                    if(c.op==L.attn_materialized){
+                        ++seen;++consumers;
+                        CHECK_EQ(c.n,5);CHECK_EQ(c.opd[0].handle,model.q);
+                        CHECK_EQ(c.opd[1].handle,model.win);CHECK_EQ(c.opd[1].offset,l);
+                        CHECK_EQ(c.opd[4].handle,model.mat_latent);CHECK_EQ(c.opd[5].handle,model.mat_table);
+                        CHECK_EQ(c.opd[6].handle,model.mat_sel);
+                        CHECK(c.opd[7].raw==eligible[i]->pos.data());CHECK(c.opd[8].raw==eligible[i]->cu.data());
+                        CHECK_EQ(c.opd[9].handle,L.sinks);CHECK_EQ(c.opd[10].handle,model.o);
+                    }
+                }
+                CHECK_EQ(seen,1);
+            }
+            CHECK_EQ(runs,8);CHECK_EQ(consumers,38);
+        }
+        auto fb=fallback_inputs(b);std::vector<const Kit*> fb_kits;
+        for(auto& k:fb)fb_kits.push_back(k.get());
+        auto steps=run_passes(b,deepseek41::step,fb_kits,rank,4);
+        REQUIRE(steps_ok(steps));CHECK_EQ(rad_fake::issue_hash(b,steps,fb_kits),fallback_hash);
+        for(auto& step:steps)CHECK_EQ(count_issued(issued_ops(b,*step),"attn_sparse_materialize_fp8_bf16"),0);
+        // Unsupported table geometry is keyed and retains the original step path.
+        auto invalid=mat_kit(b,8177);
+        for(auto& k:invalid->kv)if(k.group==model.comp.at(ratio))++k.max_blocks;
+        auto invalid_step=run_passes(b,deepseek41::step,{invalid.get()},rank,4);
+        REQUIRE(steps_ok(invalid_step));CHECK_EQ(count_issued(issued_ops(b,*invalid_step[0]),"attn_sparse_materialize_fp8_bf16"),0);
+        RadBatch draft=a->b;draft.draft_pass=1;CHECK(!deepseek41::attn_materialize_eligible(&draft));
+        auto probe=build;probe.shape_probe=1;probe.max_tok=256;RadBuilder small;configure(small);
+        REQUIRE_EQ(deepseek41::declare(&small,mk.meta(),&probe),RAD_OK);
+        CHECK_EQ(ops_differing(b,small,256),0);
+    }
+}
+
+namespace {
 struct RouteRun {
     RadBuilder b;
     rad::arch::GlmRouter router;

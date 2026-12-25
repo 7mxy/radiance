@@ -23,5 +23,7 @@ int r2d_rad_ds41_index_pos_merge(const RadArgs*, RadStream);
 int r2d_shape_index_score_pos(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_index_pos_pairs(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_index_pos_merge(const RadParam*, int, int, RadOpdDesc*);
+int r2d_rad_ds41_attn_materialize(const RadArgs*, RadStream);
+int r2d_shape_attn_sparse_materialize(const RadParam*, int, int, RadOpdDesc*);
 
 #endif

@@ -130,3 +130,22 @@ extern "C" int r2d_shape_index_pos_merge(const RadParam* p, int n_p, int operand
     const RadOpdDesc l[] = { opd((uint32_t)RAD_I32, 1, 4096), opd((uint32_t)RAD_I32, 1, 512) };
     R2D_PICK(l);
 }
+extern "C" int r2d_shape_attn_sparse_materialize(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), ratio = pi(p, n_p, "ratio");
+    const int64_t width = pi(p, n_p, "width"), dim = pi(p, n_p, "dim"), topk = pi(p, n_p, "topk");
+    const RadParam* fmt = rad_param_find(p, n_p, "latent_format");
+    if (M != 5 || dim != 512 || topk != 512 || (ratio != 1 && ratio != 2) ||
+        width < 1 || width > 1073741823 || !fmt || fmt->kind != RAD_P_STR ||
+        rad_kvf_parse(fmt->sval) != RAD_KVF_E4M3_E4M3_16)
+        return RAD_E_UNSUPPORTED;
+    const int64_t slots = M * topk, ncb = width + 1;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F8E4M3, ncb, 1, ratio, 544 / ratio),
+        opd_idx(1, ncb, ncb),
+        opd_idx(M, topk, ncb),
+        opd((uint32_t)RAD_BF16, slots, 1, 1, dim),
+        opd((uint32_t)RAD_I32, 1, slots),
+        opd((uint32_t)RAD_I32, M, topk),
+    };
+    R2D_PICK(l);
+}
