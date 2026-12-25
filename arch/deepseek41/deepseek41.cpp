@@ -480,6 +480,8 @@ struct Model {
     MoeQ::Wire mw{};
     MoeQ::Config moe_cfg0{};
     std::vector<std::vector<int32_t>> ep_order;
+    /* Per layer: ep_order_build dealt it by an expert profile (decode or prefill heat). */
+    std::vector<char> ep_heat;
     /* KV groups */
     rad_kvgroup win = 0, tok = 0;
     std::map<int64_t, rad_kvgroup> comp, index, tail;
@@ -1274,6 +1276,7 @@ static void copy_probed_moe(const MoeQ::Config& from, MoeQ::Config* to) {
  * while balancing prefill + decode traffic across ranks via paired 2D LPT. */
 static int ep_order_build(RadBuilder* b, Model& m, const char* split_spec) {
     m.ep_order.clear();
+    m.ep_heat.clear();
     const Geom& g = m.g;
     const auto& c = m.c;
     const int world = g.world;
@@ -1419,6 +1422,8 @@ static int ep_order_build(RadBuilder* b, Model& m, const char* split_spec) {
         }
         if (m.ep_order.empty()) m.ep_order.assign((size_t)c.n_layer, {});
         std::vector<int32_t>& o = m.ep_order[(size_t)l];
+        if (m.ep_heat.empty()) m.ep_heat.assign((size_t)c.n_layer, 0);
+        m.ep_heat[(size_t)l] = st_dc != RAD_E_NOTFOUND || st_pf != RAD_E_NOTFOUND;
         o.assign((size_t)c.n_expert, -1);
         for (int r = 0; r < world; ++r)
             for (size_t i = 0; i < held[(size_t)r].size(); ++i)
@@ -1767,11 +1772,20 @@ static int declare_experts(RadBuilder* b, Model& m, Layer& L, int l, MoeQ::Src& 
         RadEncoding enc{};
         if (weight_enc(b, nm.f("blk.%d.ffn_gate_up_exps.0.weight", l), &enc)) {
             const auto* codes = rad_enc_plane(&enc, "codes");
+            /* gfx1030: MXFP4 DSpark experts stay on the group-128 E4M3 activation path below;
+             * libgfx1030 has no MXFP8 (group 32, UE8M0) activation quantiser for them. */
             enabled = rad_enc_is(&enc, "trellis") ||
                       (rad_enc_is(&enc, "affine") && codes &&
-                       (codes->dtype == RAD_FP4E2M1 || codes->dtype == RAD_I8));
+                       ((codes->dtype == RAD_FP4E2M1 && !draft) || codes->dtype == RAD_I8));
         }
         if (!draft && !m.trunk_order.empty()) enabled = true;
+        /* gfx1030: a layer the expert profile dealt (ep_order_build's heat-balanced 2D dealing)
+         * already keeps each rate cohort contiguous and even per rank; relabelling it by rate
+         * would undo that and can leave a rank a cohort the grouped GEMM refuses (three experts
+         * at four classes, DeepSeek-V4.1 1214 layer 2 with its live profile). */
+        if (!draft && cfg.router_order && m.trunk_order.empty() && (size_t)l < m.ep_heat.size() &&
+            m.ep_heat[(size_t)l])
+            enabled = false;
     }
     cfg.allow_mxfp4 = 1;
     if (enabled) {
@@ -1831,19 +1845,25 @@ static int declare_experts(RadBuilder* b, Model& m, Layer& L, int l, MoeQ::Src& 
             auto& d = m.dsp;
             const int64_t Q = d.Q, D = m.c.n_embd;
             d.act.group = RAD_SCALE_GROUP;
-            d.act.q = decl_b(b, nm.f("dspark_ffn.q"), RAD_F8E4M3, { Q, D }, RAD_BUF_TRANSIENT);
-            d.act.s = decl_b(b, nm.f("dspark_ffn.s"), RAD_F32,
-                             { Q, (D + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP }, RAD_BUF_TRANSIENT);
+            /* dsp_declare may already hold the pair (dspark_ffn_normed.q/s); reuse it. */
+            if (!d.act.q || !d.act.s) {
+                d.act.q = decl_b(b, nm.f("dspark_ffn.q"), RAD_F8E4M3, { Q, D }, RAD_BUF_TRANSIENT);
+                d.act.s = decl_b(b, nm.f("dspark_ffn.s"), RAD_F32,
+                                 { Q, (D + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP },
+                                 RAD_BUF_TRANSIENT);
+            }
             if (!d.act.q || !d.act.s) return RAD_E_INVAL;
             w.h.group = d.act.group;
             w.h.q = d.act.q;
             w.h.s = d.act.s;
             w.eff.group = RAD_SCALE_GROUP;
-            w.eff.q = decl_b(b, nm.f("dspark_expert_ff.q"), RAD_F8E4M3, { Q * d.top_k, m.c.n_ff },
-                             RAD_BUF_TRANSIENT);
-            w.eff.s = decl_b(b, nm.f("dspark_expert_ff.s"), RAD_F32,
-                             { Q * d.top_k, (m.c.n_ff + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP },
-                             RAD_BUF_TRANSIENT);
+            if (!w.eff.q || !w.eff.s) {
+                w.eff.q = decl_b(b, nm.f("dspark_expert_ff.q"), RAD_F8E4M3, { Q * d.top_k, m.c.n_ff },
+                                 RAD_BUF_TRANSIENT);
+                w.eff.s = decl_b(b, nm.f("dspark_expert_ff.s"), RAD_F32,
+                                 { Q * d.top_k, (m.c.n_ff + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP },
+                                 RAD_BUF_TRANSIENT);
+            }
             if (!w.eff.q || !w.eff.s) return RAD_E_INVAL;
             d.ffn_q = op(b, "quant_act_fp8",
                          { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("group", RAD_SCALE_GROUP),
