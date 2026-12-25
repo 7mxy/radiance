@@ -1570,11 +1570,10 @@ inline bool chain_bare(const Stream* s) {
  * once. Nothing advances from there: Qwen3.8-27B prefilling beside Gemma 4 12B decoding, both on
  * the same two R9700, stopped within 12 s.
  *
- * So a chained packet keeps its barrier bit while a collective's packet may be running on its
- * queue. Only the collectives' own blocks then wait on the card for another card; everything else
- * waiting there waits for kernels that finish by themselves. Those need no bound on how many slots
- * the waiting blocks take: the packet processor launches a queue's packets in order, so by the time
- * a chained block holds a slot, every block it waits for already holds one or has finished. */
+ * So on a card that more than one engine has claimed (a_cards_claim), a chained packet
+ * keeps its barrier bit while a collective's packet may be running on its queue. Only the
+ * collectives' own blocks then wait on the card for another card; everything else waiting there
+ * waits for kernels that finish by themselves. An engine alone on its cards pays nothing. */
 std::atomic<int> g_card_claims[kMaxDevices];
 inline bool card_shared(const Stream* s) {
     return s->ord < kMaxDevices && g_card_claims[s->ord].load(std::memory_order_relaxed) > 1;
@@ -1726,11 +1725,11 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
                                                                 : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
      * the bit, since its completion must cover everything before it. Also keep the bit behind a
-     * peer collective (so downstream spinning blocks cannot starve a collective waiting on peers),
-     * or once `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg
-     * slot. */
+     * peer collective on a shared card (so downstream spinning blocks cannot starve another
+     * engine's collective waiting on peers), or once `unbarred` reaches kChainUnbarredMax so
+     * reserve() never wraps onto a live kernarg slot. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !s->peer_inflight && s->unbarred < kChainUnbarredMax);
+                        !(s->peer_inflight && card_shared(s)) && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
@@ -1883,9 +1882,9 @@ struct PlayRun {
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
         if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
-        /* Keep a barrier behind any peer collective (single- or multi-engine) so downstream
-         * spinning blocks cannot starve it. */
-        if (chain && s->peer_inflight) ordered = true;
+        /* Keep a barrier behind a peer collective on a shared card so downstream spinning blocks
+         * cannot starve another engine's collective waiting on peers. */
+        if (chain && s->peer_inflight && card_shared(s)) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
