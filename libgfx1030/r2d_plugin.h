@@ -1146,7 +1146,9 @@ int     r2d_shape_engram_gate             (const RadParam*, int, int, RadOpdDesc
 int     r2d_shape_engram_gate_ihc_attn    (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_rad_dfly_sel                  (const RadArgs*, RadStream);
 int     r2d_shape_dfly_sel                (const RadParam*, int, int, RadOpdDesc*);
+int     r2d_rad_engram_ids                (const RadArgs*, RadStream);
 int     r2d_rad_engram_ids_multi          (const RadArgs*, RadStream);
+int     r2d_shape_engram_ids              (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_engram_ids_multi        (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_engram_norm             (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_gate_mul                (const RadParam*, int, int, RadOpdDesc*);

@@ -20,7 +20,9 @@
 // reads the last row and is never stored), on `mb` (token tiles a wave, a rad-tune axis), on the
 // column tiles a wave takes, on `stage` (expand's staged kernel below or kvp_body's) or on the
 // grid. A different sum order from the scalar kernel this replaced (an fma chain): within one
-// bf16 ulp of libref's, as that one was.
+// bf16 ulp of libref's, as that one was. On gfx1030, absorb at decode heights (M <= 8)
+// dispatches kv_absorb_gemv_kernel (coalesced ascending fmaf chain, within 1 bf16 ULP of the
+// M > 8 WMMA/DPP path) for decode HBM bandwidth efficiency.
 //
 // Fragments (gfx12 wave32): a lane holds row (A) / column (B) lane % 16 and the eight k
 // 8 * (lane / 16) + e. Absorb's A is the key block read across its rows, Wk[c][col] at c along

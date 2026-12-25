@@ -687,6 +687,9 @@ extern "C" int r2d_rad_engram_ids(const RadArgs* a, RadStream s) {
         !r2d_contig(off) || !r2d_contig(mask) || (nacc && !r2d_contig(nacc)) ||
         (sidx && !r2d_contig(sidx)))
         return R2D_NO(RAD_E_STRIDE);
+    const long long n_seq = cu->shape[0] - 1;
+    if ((nacc && r2d_numel(nacc) < n_seq) || (sidx && r2d_numel(sidx) < n_seq))
+        return R2D_NO(RAD_E_SHAPE);
     EngramIds p{};
     p.tok = (const int32_t*)tok->data;
     p.state = (const int32_t*)st->data;
@@ -756,21 +759,27 @@ extern "C" int r2d_rad_engram_ids_multi(const RadArgs* a, RadStream s) {
     const long long ctx = ngram - 1;
     if (ahead && (ahead->rank != 2 || ahead->shape[0] < n_layers ||
                   (ahead->shape[0] % n_layers) != 0 || ahead->shape[1] != heads ||
-                  ahead->stride[1] != 1))
+                  ahead->stride[1] != 1 || ahead->stride[0] < heads))
         return R2D_NO(RAD_E_SHAPE);
     const long long A = ahead ? ahead->shape[0] / n_layers : 0;
     const long long M = r2d_numel(tok) - A;
     if (tok->rank < 1 || M < 1 || M > INT32_MAX / 64 || n_layers > INT32_MAX / M ||
         (A > 0 && (M + A > INT32_MAX / 64 || n_layers > INT32_MAX / A)) ||
         !r2d_contig(tok) || !r2d_contig(cu) || cu->rank != 1 || cu->shape[0] < 2 ||
+        cu->shape[0] - 1 > INT32_MAX ||
         r2d_numel(pos) < M || r2d_numel(mask) < M ||
+        (nacc && r2d_numel(nacc) < cu->shape[0] - 1) ||
+        (sidx && r2d_numel(sidx) < cu->shape[0] - 1) ||
         map->rank != 2 || map->shape[0] < n_layers || map->shape[1] < msize || map->stride[1] != 1 ||
         mult->rank != 2 || mult->shape[0] < n_layers || mult->shape[1] < ngram || mult->stride[1] != 1 ||
         vsz->rank != 2 || vsz->shape[0] < n_layers || vsz->shape[1] < heads || vsz->stride[1] != 1 ||
         off->rank != 2 || off->shape[0] < n_layers || off->shape[1] < heads || off->stride[1] != 1 ||
-        st->rank < 2 || st->rank > 3 || (st->rank == 3 && st->shape[1] != 1) ||
+        st->rank < 2 || st->rank > 3 || st->shape[0] < 1 ||
+        (st->rank == 3 && (st->shape[1] != 1 || st->stride[1] < 0)) ||
         st->shape[st->rank - 1] < ctx || st->stride[st->rank - 1] != 1 ||
-        ids->rank != 2 || ids->shape[0] < n_layers * M || ids->shape[1] != heads || ids->stride[1] != 1)
+        st->stride[0] < st->shape[st->rank - 1] || !r2d_i32_ok(st->shape[st->rank - 1]) ||
+        ids->rank != 2 || ids->shape[0] < n_layers * M || ids->shape[1] != heads ||
+        ids->stride[1] != 1 || ids->stride[0] < heads)
         return R2D_NO(RAD_E_SHAPE);
     if (!r2d_contig(pos) || !r2d_contig(mask) || (nacc && !r2d_contig(nacc)) ||
         (sidx && !r2d_contig(sidx)) ||
@@ -980,7 +989,7 @@ extern "C" int r2d_rad_engram_gate_ihc_attn(const RadArgs* a, RadStream s) {
     if (M < 1 || M > 65535 || mk != M || mv != M || mxn != M || r2d_numel(mask) < M ||
         r2d_numel(wk) != W || r2d_numel(wq) != W || r2d_numel(wv) != n || r2d_numel(wb) != W)
         return R2D_NO(RAD_E_SHAPE);
-    if (fn->rank != 2 || fn->shape[0] != rows || fn->shape[1] != W || fn->stride[1] != 1)
+    if (fn->rank != 2 || fn->shape[0] != rows || fn->shape[1] != W || fn->stride[1] != 1 || fn->stride[0] < W)
         return R2D_NO(RAD_E_SHAPE);
     if (r2d_numel(sc) != (has_post ? 2 : 1) || r2d_numel(bs) != rows || r2d_numel(wn) != n)
         return R2D_NO(RAD_E_SHAPE);

@@ -578,8 +578,12 @@ static int drafter(RadBuilder* b, Model& m) {
         { "dfly.fusion_hidden_norm.weight", "mtp_fusion.hnorm.weight", true, E, 0, false, RAD_SHARD_NONE },
         { "dfly.fusion_gate", "mtp_fusion.gate", true, E, 0, false, RAD_SHARD_NONE },
         { "dfly.output_norm.weight", "final_norm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.confidence.bias", "confidence_head.proj.bias", true, 1, 0, false, RAD_SHARD_NONE },
     };
+    if (m.df.enable_conf) {
+        const int64_t conf_in = E + (m.df.conf_with_lc ? cd_out : 0);
+        one.push_back({ "dfly.confidence.weight", "confidence_head.proj.weight", false, 1, conf_in, false, RAD_SHARD_NONE });
+        one.push_back({ "dfly.confidence.bias", "confidence_head.proj.bias", true, 1, 0, false, RAD_SHARD_NONE });
+    }
     if (m.df.fuse012) {
         one.push_back({ "dfly.fusion_gate1", "mtp_fusion.gate1", true, E, 0, false, RAD_SHARD_NONE });
         one.push_back({ "dfly.fusion_gate2", "mtp_fusion.gate2", true, E, 0, false, RAD_SHARD_NONE });
@@ -592,14 +596,12 @@ static int drafter(RadBuilder* b, Model& m) {
         one.push_back({ "dfly.correct_down.weight", "logit_correction.down_proj.weight", false, cd_out, cw, true, chain_col });
         if (m.df.lc_slots > 0)
             one.push_back({ "dfly.correct_slot_scale", "logit_correction.slot_scale", true, m.df.lc_slots, 0, false, RAD_SHARD_NONE });
-        one.push_back({ "dfly.confidence.weight", "confidence_head.proj.weight", false, 1, E + cd_out, false, RAD_SHARD_NONE });
     } else {
         one.push_back({ "dfly.correct_embed_norm.weight", "hidden_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
         one.push_back({ "dfly.correct_hidden_norm.weight", "hidden_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
         one.push_back({ "dfly.correct_gate.weight", "hidden_correction.gate_proj.weight", false, E, 2 * E, true, chain_row });
         one.push_back({ "dfly.correct_up.weight", "hidden_correction.up_proj.weight", false, E, 2 * E, true, chain_row });
         one.push_back({ "dfly.correct_down.weight", "hidden_correction.down_proj.weight", false, E, E, true, chain_col });
-        one.push_back({ "dfly.confidence.weight", "confidence_head.proj.weight", false, 1, E, false, RAD_SHARD_NONE });
     }
     for (const auto& w : one) {
         const char* name = nm.f("%s", w.name);

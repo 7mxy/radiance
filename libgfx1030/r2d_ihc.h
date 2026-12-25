@@ -193,9 +193,9 @@ __device__ __forceinline__ void collapse8(const uint16_t* __restrict__ hr, const
 // `[add] -> [all_reduce] -> rmsnorm -> ihc_post -> [ihc_pre -> rmsnorm]` over one token row, at
 // kThreads threads, the unfused rows' bytes:
 //
-//   * both norms are rmsnorm_bf16's (r2d_model_bf16.hip): the sum of squares in kR4dSumLanes'
-//     partition (r2d_lanes_sumsq), the wave butterfly, the waves from 0.0f in order (norm_sum, a
-//     copy of its block_sum: the waves past the eighth add 0.0f there and nothing here), rsqrtf,
+//   * both norms use a fixed 256-lane partition (r2d_lanes_sumsq, matching libr4d's kR4dSumLanes)
+//     followed by wave butterfly + ordered wave sum (norm_sum) and rsqrtf; on gfx1030 this is
+//     within 1 bf16 ULP of standalone rmsnorm_bf16 (which varies THR via r2d_act_threads(M, n)),
 //     then `x * s * (g + wadd) * mult` per element (wadd 0 and mult 1 passed at run time, as the
 //     standalone norm gets them), rounded once. The norm reads its input as stored: the raw row
 //     here is held in LDS as the bf16 the chain stores.

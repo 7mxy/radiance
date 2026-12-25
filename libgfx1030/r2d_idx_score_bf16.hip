@@ -314,6 +314,19 @@ extern "C" int r2d_rad_idx_score(const RadArgs* a, RadStream stream) {
         o->shape[0] != M || o->shape[1] < 1)
         return R2D_NO(RAD_E_SHAPE);
     const long long cols = bt->shape[1] < o->shape[1] ? bt->shape[1] : o->shape[1];
+    if (((uintptr_t)q->data & 7u) != 0 || (q->stride[0] % 4) != 0 ||
+        ((uintptr_t)k->data & 7u) != 0 || (key_ld % 4) != 0)
+        return R2D_NO(RAD_E_ALIGN);
+    {
+        hipPointerAttribute_t attr{};
+        if (hipPointerGetAttributes(&attr, r2d_p(cu)) == hipSuccess &&
+            attr.type != hipMemoryTypeDevice) {
+            const int32_t* cuh = (const int32_t*)r2d_p(cu);
+            if (cuh[0] != 0 || cuh[nseq] != M) return R2D_NO(RAD_E_INVAL);
+            for (long long i = 0; i < nseq; ++i)
+                if (cuh[i + 1] < cuh[i]) return R2D_NO(RAD_E_INVAL);
+        }
+    }
     const long long out_cols = o->shape[1];
     if (out_cols > (1ll << 20) || !r2d_i32_ok(cols)) return R2D_NO(RAD_E_SHAPE);
     const float wscale = (float)(std::pow((double)H, -0.5) * std::pow((double)n, -0.5));

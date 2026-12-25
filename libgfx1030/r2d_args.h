@@ -160,7 +160,10 @@ static inline long long r2d_rows_pitch(const RadTensor* t, long long n, long lon
     if (t->rank == 1) return n;
     if (t->shape[t->rank - 1] == n) {
         if (t->stride[t->rank - 1] != 1) return -1;
-        return t->rank >= 2 ? t->stride[t->rank - 2] : n;
+        if (t->rank < 2) return n;
+        int ax = (int)t->rank - 2;
+        while (ax > 0 && t->shape[ax] == 1) --ax;
+        return t->stride[ax] >= n ? t->stride[ax] : -1;
     }
     if (rad_tensor_is_contiguous(t)) return n;
     long long trail = 1;

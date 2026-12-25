@@ -179,6 +179,8 @@ static int pool_entry(const RadArgs* a, RadStream stream, bool fp8, bool i8 = fa
                t->stride[0] == n;
     };
     if (!dense(wv, n) || !dense(wg, n) || !dense(ap, ratio)) return R2D_NO(RAD_E_SHAPE);
+    if (((uintptr_t)r2d_p(wv) & 15u) != 0 || ((uintptr_t)r2d_p(wg) & 15u) != 0)
+        return R2D_NO(RAD_E_ALIGN);
     if (gn->rank != 1 || gn->shape[0] != n || gn->stride[0] != 1) return R2D_NO(RAD_E_SHAPE);
     long long pos_ld = 0;
     if (imrope) {
@@ -228,6 +230,18 @@ static int pool_entry(const RadArgs* a, RadStream stream, bool fp8, bool i8 = fa
     /* libref's n^-0.5 in f32. */
     const float norm = 1.0f / std::sqrt((float)kN);
 
+    if (pg && W > 1) {
+        hipPointerAttribute_t attr{};
+        if (hipPointerGetAttributes(&attr, r2d_p(pg)) == hipSuccess &&
+            attr.type != hipMemoryTypeDevice) {
+            const int32_t* pgh = (const int32_t*)r2d_p(pg);
+            for (long long i = 0; i < W; ++i) {
+                if (pgh[i] < 0) continue;
+                for (long long j = i + 1; j < W; ++j)
+                    if (pgh[j] == pgh[i]) return R2D_NO(RAD_E_INVAL);
+            }
+        }
+    }
     const int gain_bf16 = gn->dtype == RAD_BF16;
     const bool chain = r2d_geti_or(a, "chain", 0) != 0;
     const bool wide = W >= kWideMinW;

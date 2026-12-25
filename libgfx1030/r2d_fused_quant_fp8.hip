@@ -1430,7 +1430,7 @@ __global__ __launch_bounds__(1024) void swiglu_clamped_had_quant_i8g_kernel(
             for (int j = 0; j < 4; ++j) {
                 const float g = fminf(bf2f(gb[j]), limit);
                 const float u = fmaxf(-limit, fminf(bf2f(ub[j]), limit));
-                const float a = g / (1.0f + __expf(-g));
+                const float a = g / (1.0f + expf(-g));
                 const uint16_t h = f2bf(a * u);
                 if (yr) yr[c0[0] + j] = h;
                 v[0][j] = bf2f(h);
@@ -1460,8 +1460,16 @@ extern "C" int r2d_rad_swiglu_clamped_had_quant_i8g(const RadArgs* a, RadStream 
     if (y && (y->rank != 2 || y->shape[0] != M || y->shape[1] != K)) return R2D_NO(RAD_E_SHAPE);
     const long long gp = r2d_row_pitch(gu), qp = r2d_row_pitch(q), sp = r2d_row_pitch(sc);
     const long long yp = y ? r2d_row_pitch(y) : 0;
-    if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R2D_NO(RAD_E_STRIDE);
-    const float limit = (float)r2d_getf(a, "limit", 10.0);
+    if (gp < 2 * K || qp < K || sp < nkb || (y && yp < K)) return R2D_NO(RAD_E_STRIDE);
+    if (gp > UINT32_MAX || qp > UINT32_MAX || sp > UINT32_MAX || yp > UINT32_MAX ||
+        K > UINT32_MAX || nkb > UINT32_MAX)
+        return R2D_NO(RAD_E_SHAPE);
+    if (((uintptr_t)r2d_addr(gu) & 7u) != 0 || (gp % 4) != 0 ||
+        ((uintptr_t)r2d_addr(q) & 3u) != 0 || (qp % 4) != 0)
+        return R2D_NO(RAD_E_ALIGN);
+    const double limit_d = r2d_getf(a, "limit", 10.0);
+    if (!std::isfinite(limit_d) || limit_d <= 0.0) return R2D_NO(RAD_E_INVAL);
+    const float limit = (float)limit_d;
     const int thr = min((int)r2d_act_threads((int)M, (int)K), (int)(nkb * kWave));
     const bool chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
     if (chain) {

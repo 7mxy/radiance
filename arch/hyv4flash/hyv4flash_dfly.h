@@ -82,6 +82,8 @@ struct Dfly {
     bool sample_from_anchor = false;/* DFly2.1: dfly_sample_from_anchor (slots 0..depth-1 predict 0..depth-1) */
     bool logit_corr = false;        /* DFly2.1: dfly_enable_logit_correction (low-rank logit residual) */
     bool own_lm_head = false;       /* DFly2.1: dfly_has_own_lm_head (model.dfly_layers.lm_head) */
+    bool enable_conf = true;        /* dfly_enable_confidence_head (default true for DFly2.0) */
+    bool conf_with_lc = false;      /* DFly2.1: dfly_confidence_head_with_lc */
     int64_t lc_rank = 128;          /* DFly2.1: dfly_logit_correction_rank */
     int64_t lc_ff = 0;              /* DFly2.1: dfly_logit_correction_intermediate_size */
     int64_t lc_slots = 0;           /* DFly2.1: dfly_logit_correction_num_slots */
@@ -127,6 +129,8 @@ struct Dfly {
         lc_rank = rad_meta_geti(m, "dfly_logit_correction_rank", 128);
         lc_ff = rad_meta_geti(m, "dfly_logit_correction_intermediate_size", 0);
         lc_slots = rad_meta_geti(m, "dfly_logit_correction_num_slots", 0);
+        enable_conf = rad_meta_geti(m, "dfly_enable_confidence_head", 1) != 0;
+        conf_with_lc = logit_corr && rad_meta_geti(m, "dfly_confidence_head_with_lc", 0) != 0;
         auto ids = [&](const char* key, std::vector<int>& out) {
             out.clear();
             for_each_token(rad_meta_gets(m, key, ""), [&](const char* t, size_t) {
@@ -173,6 +177,10 @@ struct Dfly {
         if (logit_corr && lc_slots > 0 && depth > lc_slots)
             no("--num-speculative-tokens %d exceeds dfly_logit_correction_num_slots (%lld)",
                (int)depth, (long long)lc_slots);
+        const int64_t cw = logit_corr ? (lc_ff > 0 ? lc_ff : s.n_embd) : s.n_embd;
+        if (s.world > 1 && cw % s.world)
+            no("dfly correction intermediate size %lld does not divide world %lld",
+               (long long)cw, (long long)s.world);
         /* The draft's heads are the sparse layers' (split_ranks splits those too); its MLP width
          * is the checkpoint's and is checked in the manifest (hyv4flash.cpp drafter()). */
         if (s.world > 1 && s.sparse.heads % s.world)

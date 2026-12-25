@@ -219,6 +219,31 @@ extern "C" int r2d_shape_rmsnorm_ihc_junction(const RadParam* p, int n_p, int op
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_engram_ids(const RadParam* p, int n_p, int operand,
+                                    RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), heads = pi(p, n_p, "heads"), ngram = pi(p, n_p, "ngram"),
+                  msize = pi(p, n_p, "map_size");
+    if (ngram < 2 || ngram > 8 || heads < 1 || heads % (ngram - 1) || msize < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t ctx = ngram - 1, depth = ctx - 1 + M;
+    auto idx64 = [](int64_t n0, int64_t max, int64_t konst) {
+        RadOpdDesc d = opd((uint32_t)RAD_I64, n0);
+        d.fill = RAD_FILL_INDEX;
+        d.idx_max = max;
+        d.idx_const = konst;
+        return d;
+    };
+    const RadOpdDesc l[] = {
+        opd_idx(M, 0, msize), opd_idx(1, depth, msize),
+        opd_idx(2, 0, M, -1, RAD_OPD_F_IDX_CU), opd_idx(M, 0, 0, 1 << 20),
+        opd_idx(msize, 0, 1000), idx64(ngram, 0, 1000003),
+        idx64(heads, 0, 997), idx64(heads, 0, -1),
+        opd_idx(1, 0, 0, M), opd_none(),
+        opd((uint32_t)RAD_I32, M, heads), opd((uint32_t)RAD_I32, M), opd_none()
+    };
+    R2D_PICK(l);
+}
+
 extern "C" int r2d_shape_engram_ids_multi(const RadParam* p, int n_p, int operand,
                                           RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), heads = pi(p, n_p, "heads"), ngram = pi(p, n_p, "ngram"),

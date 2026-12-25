@@ -97,7 +97,7 @@ struct Args {
     const int*      cuk;
     const float*    sinks;                         /* [heads] */
     float qscale;                                  /* softmax scale * log2(e) */
-    int   n_seq, n_keys, window;
+    int   n_seq, n_rows, n_keys, window;
 };
 
 __device__ __forceinline__ float shfl_xor(float v, int m) {
@@ -199,10 +199,12 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
     const int rg = wave / NS, sl = wave - rg * NS;
     const int tile = (int)blockIdx.x, head = (int)blockIdx.y;
 
+    if (A.cuq[0] != 0 || A.cuq[A.n_seq] != A.n_rows) return;
     int s = -1, lt = 0;
     find_tile<BQ>(A.cuq, A.n_seq, tile, s_scan, s_res, s, lt);
     if (s < 0) return;                               /* uniform across the block */
-    const int qb = A.cuq[s], m = A.cuq[s + 1] - qb;
+    const int qb = A.cuq[s], qe = A.cuq[s + 1], m = qe - qb;
+    if (qb < 0 || qe < qb || qe > A.n_rows) return;
     const int kb = A.cuk[s], n = A.cuk[s + 1] - kb;
     const int pfirst = lt * BQ;
     const int npos = imax(0, imin(BQ, m - pfirst));
@@ -220,7 +222,7 @@ __global__ __launch_bounds__(Tile<BQ>::threads) void attn_kv_sink_kernel(Args A)
     /* ---- this lane's query row: column nn of every S^T and O^T tile */
     const int nn = lane & 15, h = lane >> 4;
     const int p = rg * 16 + nn;
-    const bool rval = p < npos;
+    const bool rval = p < npos && (tok0 + p) < A.n_rows;
     const int pos = qbase + p;
 
     v8s qf[kDQ / 16];
@@ -468,7 +470,7 @@ static int launch(const RadArgs* a, RadStream stream) {
     A.cuk = (const int*)ck->data;
     A.sinks = (const float*)sk->data;
     A.qscale = (float)(scale * 1.4426950408889634);
-    A.n_seq = (int)n_seq;
+    A.n_seq = (int)n_seq; A.n_rows = (int)rows;
     A.n_keys = (int)nk;
     A.window = (int)window;
     const dim3 grid((unsigned)nt, (unsigned)H, 1u);

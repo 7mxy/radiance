@@ -17,6 +17,10 @@ static const RadConstraint cEngramGateIhcAttn[] = {
 };
 static const RadConstraint cDflySel[] = { C_GE("M", 1), C_GE("ratio", 1), C_GE("blocks", 1),
                                           C_GE("blocks_in", 1) };
+static const RadConstraint cEngramIds[] = {
+    C_GE("M", 1), C_GE("heads", 1), C_GE("ngram", 2), C_LE("ngram", 8),
+    C_GE("map_size", 1),
+};
 static const RadConstraint cEngramIdsMulti[] = { C_GE("M", 1), C_GE("ngram", 2), C_LE("ngram", 8),
                                                  C_GE("heads", 1), C_GE("n_layers", 1) };
 static const RadConstraint cEngramNorm[] = { C_GE("M", 1), C_GE("heads", 1), C_GE("n", 1),
@@ -162,6 +166,13 @@ static const RadTunable tMlaSink[] = {
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cDflySel), NOTUNE,
   nullptr, nullptr, r2d_rad_dfly_sel, nullptr, nullptr, nullptr,
   r2d_shape_dfly_sel },
+{ "engram_ids_i32", "engram_ids", "vocab",
+  "Engram hash ids and mask, one thread a (row, head) (gfx1030)",
+  "ngram 2..8, heads a multiple of ngram-1; ids i32 or i64",
+  "i32 tokens, positions, map, state and mask; i64 multipliers, vocabulary sizes and offsets",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cEngramIds), NOTUNE,
+  nullptr, nullptr, r2d_rad_engram_ids, nullptr, nullptr, nullptr,
+  r2d_shape_engram_ids },
 { "engram_ids_multi_i32", "engram_ids_multi", "vocab",
   "Engram hash ids across n_layers tables (gfx1030)",
   "n_layers >= 1, ngram 2..8, heads a multiple of ngram-1; ids i32 or i64",
